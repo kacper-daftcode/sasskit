@@ -1,6 +1,10 @@
-"""sasskit CLI entry point: python -m sasskit <command> [args]"""
+"""CLI entry point for `python -m sasskit`."""
+
+from __future__ import annotations
+
 import sys
-from sasskit.recolor.cli import main
+
+from sasskit.cli import main
 
 if __name__ == "__main__":
     sys.exit(main())

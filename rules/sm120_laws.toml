@@ -1,0 +1,88 @@
+# Declarative silicon-law thresholds for NVIDIA Blackwell GB202 (SM120 / SM121a).
+# Empirically derived from blackwellsmatter.com Notes #003-#015 and cubit/tables/*_sm120.json.
+
+[meta]
+arch = "sm_120"
+family = "gb202"
+aliases = ["sm_120", "sm_120a", "sm_121a"]
+reg_granule = 8
+max_regs_per_thread = 255
+unified_l1_smem_bytes = 131072   # 128 KB unified L1/SMEM
+smem_max_bytes = 101376          # 99 KB max opt-in SMEM
+warps_per_sm_max = 48
+vrm_ramp_us = 175                # #011: 175 us VRM ramp on RTX 5090
+warmup_min_us = 250
+tdp_watts = 600
+
+[common]
+# COM-001: Granule Regcount Gap
+reg_granule = 8
+reg_headroom = 2                 # peak_live_r + 2 rounded to granule of 8
+
+# COM-002: L1/SMEM Unified Spill Cliff (#014)
+spill_cliff_multiplier = 3.25
+spill_cliff_smem_bytes = 65536   # >= 64 KB SMEM leaves minimal L1 on 128 KB GB202
+spill_cliff_regs = 64
+spill_density_threshold = 0.03
+spill_high_density_threshold = 0.10
+min_spill_ops = 4
+setmaxnreg_min_spills = 4
+
+# COM-003: Over-stalled ALU / Guard vs Silicon Floor
+overstall_excess_threshold = 4
+default_alu_floor = 4
+default_guard_floor = 13
+default_uguard_floor = 10
+default_pred_operand_floor = 4
+default_uniform_floor = 6
+
+# COM-004: Dead / Missing .reuse (#011)
+reuse_window_insns = 6
+reuse_min_opportunities = 3
+
+# COM-005: Scoreboard Pressure / Phantom RB / Barrier Starvation
+sb_phantom_lds_threshold = 1
+sb_wait_ratio_threshold = 0.28
+sb_multiwait_min_bars = 3
+sb_multiwait_min_count = 3
+sb_unbatched_load_ratio = 0.70
+sb_min_loads = 4
+
+# COM-006: Silent Traps & OPEX
+opex_stall_min = 12
+forbid_ldcu_256 = true
+forbid_isetp_ge_in_qmma_loop = true
+
+[s120_001]
+# Port B Overload (#005): SMSP integrates ALU classes in 8-32 op windows
+port_b_ops = ["LOP3", "PRMT"]
+threshold_ratio = 0.33
+window_min = 8
+window_max = 32
+min_port_b_ops = 4
+max_alu_gain_pct = 20.0
+
+[s120_002]
+# Missing .ENL2 on LDG.E.EF.{64,128} (#014, ptxas 13.3 silent bug)
+widths = ["64", "128"]
+l2_compression_ratio = 2.5
+max_gemv_speedup = 2.04
+
+[s120_003]
+# Streaming Weights without L2::evict_first (#004)
+evict_first_desc = "0x12f00000"
+min_streaming_loads = 4
+e2e_decode_gain_pct = 7.0
+
+[s120_004]
+# Warp-Specialized HMMA Yield Polarization (#005)
+min_hmma_y0 = 2
+min_co_alu_ops = 4
+quadrant_skew_pct = 26.0
+polarized_skew_pct = 0.02
+
+[s120_005]
+# L1 I-Cache Cliff (#003)
+icache_cliff_bytes = 131072      # 128 KB
+insn_size_bytes = 16
+icache_cliff_insns = 8192

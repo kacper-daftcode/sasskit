@@ -1,0 +1,990 @@
+"""4-Gate Certification Funnel (Gates 0 -> 1 -> 2 -> 3) for `sasskit` v2.
+
+Gate 0: Assemble & Silicon Guards (cubit asm_template / asm_standalone; 0 OPEX, 0 bugs).
+Gate 1: Formal Legality Oracle (legality_report(flow=True) + legality_diff == 0 + roundtrip_strict).
+Gate 2: Cost-Model Triage & SHA-256(.text) Dedup (cost_{sm120,sm103a}.json + KernelIR / prof_cubin).
+Gate 3: Silicon Verification & AB/BA (via pluggable BenchExecutor: local CUDA or NVL-os Zone B).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from sasskit.backend.cubit_bridge import CubitBridge, canonical_arch
+from sasskit.certify.bench_local import AbbaResult, BenchExecutor
+from sasskit.ir.model import KernelIR, SassInsn, parse_frozen_sass
+
+_SM120_PORT_B_OPS = frozenset({"LOP3", "PRMT"})
+_SM120_ALU_OPS = frozenset({
+    "IADD3", "IMAD", "LOP3", "SHF", "PRMT", "LEA", "SGXT", "SEL", "ISETP",
+    "FFMA", "FMUL", "FADD", "HFMA2", "HADD2", "HMUL2", "MOV", "FSEL",
+})
+
+
+@dataclass
+class GateResult:
+    """Result from a single certification gate (Gate 0, 1, 2, or 3)."""
+
+    gate: str
+    ok: bool
+    elapsed_ms: float
+    detail: str
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gate": self.gate,
+            "ok": self.ok,
+            "elapsed_ms": round(self.elapsed_ms, 3),
+            "detail": self.detail,
+            "metrics": dict(self.metrics),
+        }
+
+
+@dataclass
+class CandidateCert:
+    """Full certification certificate for one candidate schedule/kernel."""
+
+    candidate_id: str
+    kernel_name: str
+    arch: str
+    text_sha256: str
+    config: dict[str, Any]
+    gates: list[GateResult]
+    accepted: bool
+    cost_seed: float | None
+    cost_cand: float | None
+    abba: AbbaResult | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": "sasskit-cert-1",
+            "candidate_id": self.candidate_id,
+            "kernel_name": self.kernel_name,
+            "arch": self.arch,
+            "text_sha256": self.text_sha256,
+            "config": dict(self.config),
+            "gates": [g.to_dict() for g in self.gates],
+            "accepted": self.accepted,
+            "cost_seed": self.cost_seed,
+            "cost_cand": self.cost_cand,
+            "abba": self.abba.to_dict() if self.abba is not None else None,
+        }
+
+
+def _lookup_credit(ins: SassInsn, credits: dict[str, float], default_credit: float) -> float:
+    """Look up instruction resource credit in ``cost_*.json`` (most-specific opcode first)."""
+    full = ins.opcode_full.upper()
+    if full in credits:
+        return float(credits[full])
+    # Check opcode + first modifier combinations (e.g. IMAD.WIDE, LDTM.16x256b, MOV.64)
+    if ins.modifiers:
+        base = ins.base_op.upper()
+        for m in ins.modifiers:
+            key = f"{base}.{m}"
+            if key in credits:
+                return float(credits[key])
+            key_u = f"{base}.{m.upper()}"
+            if key_u in credits:
+                return float(credits[key_u])
+        prefix = f"{base}.{ins.modifiers[0]}"
+        if prefix in credits:
+            return float(credits[prefix])
+    base = ins.base_op.upper()
+    if base in credits:
+        return float(credits[base])
+    return default_credit
+
+
+def score_kernel_ir_cost(
+    kernel: KernelIR,
+    cost_table: dict[str, Any] | None,
+    *,
+    arch: str | None = None,
+) -> tuple[float, dict[str, Any]]:
+    """Score a parsed ``KernelIR`` using ``cost_{sm120,sm103a}.json`` physics.
+
+    Combines:
+    - Weighted hardware stall cycles (``max(hw_stall, credit)``; loop bodies weighted by depth).
+    - Barrier wait overhead (``wait_mask`` popcount).
+    - B300 / table-driven ``anti_pairing`` d=1 serialization penalties (e.g. ``FFMA2 x IMAD``).
+    - SM120 Port B local saturation penalty (``(LOP3+PRMT)/ALU > 0.33`` in 8-32 op loop windows).
+    - Blackwell dead ``.reuse`` on ``Y=0`` penalty (Note #011).
+    """
+    resolved_arch = canonical_arch(arch or kernel.arch)
+    credits_raw = (cost_table or {}).get("credits", {})
+    credits = {str(k).upper(): float(v) for k, v in credits_raw.items()}
+    # Preserve case-sensitive keys like LDTM.16dp256bit / LDTM.16x256b too
+    for k, v in credits_raw.items():
+        credits[str(k)] = float(v)
+    default_credit = float((cost_table or {}).get("credits_default", 1.0))
+
+    anti_rules: list[tuple[frozenset[str], frozenset[str], float]] = []
+    for rule in (cost_table or {}).get("anti_pairing", ()):
+        a_set = frozenset(str(x).upper() for x in rule.get("a", ()))
+        b_set = frozenset(str(x).upper() for x in rule.get("b", ()))
+        pen = float(rule.get("penalty_cy", 0.0))
+        if a_set and b_set and pen > 0.0:
+            anti_rules.append((a_set, b_set, pen))
+
+    tail = kernel.tail if kernel.tail > 0 else len(kernel.insns)
+    insns = kernel.insns[:tail]
+    if not insns:
+        return 0.0, {"n_insns": 0, "hw_cycles": 0, "total_stall": 0}
+
+    # Build per-instruction loop-depth weights (hot loops dominate runtime)
+    depth_of = [0] * tail
+    for lp in kernel.loops:
+        for idx in lp.body_insns:
+            if 0 <= idx < tail and lp.depth > depth_of[idx]:
+                depth_of[idx] = lp.depth
+
+    weights = [1.0 + 9.0 * float(d) for d in depth_of]
+
+    total_cost = 0.0
+    raw_hw_cycles = 0
+    raw_stalls = 0
+    raw_credits = 0.0
+    wait_bits = 0
+    anti_pair_hits = 0
+    anti_pair_penalty = 0.0
+    dead_reuse_count = 0
+
+    for i, ins in enumerate(insns):
+        w = weights[i]
+        credit = _lookup_credit(ins, credits, default_credit)
+        raw_credits += credit
+        if ins.ctrl is not None:
+            hw_st = ins.ctrl.hw_stall()
+            raw_hw_cycles += hw_st
+            raw_stalls += ins.ctrl.stall
+            wb = bin(ins.ctrl.wait_mask).count("1")
+            wait_bits += wb
+            op_cost = max(float(hw_st), credit) + 0.35 * float(wb)
+            if ins.has_reuse and not ins.ctrl.yield_flag:
+                dead_reuse_count += 1
+                op_cost += 0.5
+        else:
+            raw_hw_cycles += int(round(credit))
+            raw_stalls += 1
+            op_cost = credit
+        total_cost += w * op_cost
+
+    # Adjacent d=1 anti-pairing penalties within basic blocks
+    if anti_rules:
+        for blk in kernel.blocks:
+            b_end = min(blk.end, tail)
+            for i in range(blk.start, max(blk.start, b_end - 1)):
+                op_a = insns[i].base_op.upper()
+                op_b = insns[i + 1].base_op.upper()
+                for set_a, set_b, pen in anti_rules:
+                    if (op_a in set_a and op_b in set_b) or (op_a in set_b and op_b in set_a):
+                        anti_pair_hits += 1
+                        w_pair = 0.5 * (weights[i] + weights[i + 1])
+                        anti_pair_penalty += w_pair * pen
+                        total_cost += w_pair * pen
+
+    # SM120 Port B saturation check over sliding 16-op windows inside hot loops
+    port_b_penalty = 0.0
+    if resolved_arch in ("sm_120", "sm_121a"):
+        win_sz = 16
+        for lp in kernel.loops:
+            body = [idx for idx in lp.body_insns if 0 <= idx < tail]
+            if len(body) < 8:
+                continue
+            step = max(4, win_sz // 2)
+            for pos in range(0, len(body), step):
+                chunk = body[pos : pos + win_sz]
+                if len(chunk) < 8:
+                    continue
+                alu = 0
+                port_b = 0
+                for idx in chunk:
+                    op = insns[idx].base_op.upper()
+                    if op in _SM120_ALU_OPS:
+                        alu += 1
+                        if op in _SM120_PORT_B_OPS:
+                            port_b += 1
+                if alu >= 6:
+                    ratio = port_b / alu
+                    if ratio > 0.33:
+                        excess = (ratio - 0.33) * float(alu)
+                        pen = excess * 0.5 * (1.0 + 9.0 * float(lp.depth))
+                        port_b_penalty += pen
+                        total_cost += pen
+
+    return total_cost, {
+        "n_insns": tail,
+        "hw_cycles": raw_hw_cycles,
+        "total_stall": raw_stalls,
+        "total_credits": round(raw_credits, 3),
+        "wait_bits": wait_bits,
+        "anti_pair_hits": anti_pair_hits,
+        "anti_pair_penalty": round(anti_pair_penalty, 3),
+        "port_b_penalty": round(port_b_penalty, 3),
+        "dead_reuse_count": dead_reuse_count,
+    }
+
+
+def score_sass_cost(
+    sass_text: str,
+    cost_table: dict[str, Any] | None,
+    *,
+    arch: str = "sm_120",
+    kernel_name: str | None = None,
+    cubin_bytes: bytes | None = None,
+    bridge: CubitBridge | None = None,
+    use_prof_cubin: bool = False,
+) -> tuple[float, dict[str, Any]]:
+    """Score SASS text (and optionally enrich with ``cubit.prof_cubin``)."""
+    cfg_reports = None
+    if bridge is not None and bridge.has_func("cfg_analyze"):
+        try:
+            cfg_reports = bridge.cfg_analyze(sass_text, arch=arch)
+        except Exception:
+            cfg_reports = None
+
+    kernels = parse_frozen_sass(sass_text, arch=arch, cfg_reports=cfg_reports)
+    if not kernels:
+        return 0.0, {"n_insns": 0}
+    target = kernels[0]
+    if kernel_name:
+        for k in kernels:
+            if k.name == kernel_name:
+                target = k
+                break
+
+    cost, metrics = score_kernel_ir_cost(target, cost_table, arch=arch)
+
+    if use_prof_cubin and cubin_bytes and bridge is not None and bridge.has_func("prof_cubin"):
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as tf:
+                tf.write(cubin_bytes)
+                tmp_path = Path(tf.name)
+            try:
+                profs = bridge.prof_cubin(tmp_path, arch=arch)
+                for p in profs:
+                    if not kernel_name or p.get("name") == kernel_name:
+                        metrics["prof_n_unknown"] = int(p.get("n_unknown", 0))
+                        metrics["prof_credits_defaulted"] = int(p.get("credits_defaulted", 0))
+                        break
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    return cost, metrics
+
+
+def _pick_kernel_entry(entries: list[dict[str, Any]], kernel_name: str, key: str = "kernel") -> dict[str, Any]:
+    for entry in entries:
+        if entry.get(key) == kernel_name:
+            return entry
+    if entries:
+        return entries[0]
+    raise ValueError(f"Kernel {kernel_name!r} not found in cubit report")
+
+
+class CertificationFunnel:
+    """4-Gate fail-closed certification funnel for post-compilation SASS candidates."""
+
+    def __init__(
+        self,
+        bridge: CubitBridge,
+        seed_cubin: bytes,
+        seed_sass: str,
+        kernel_name: str,
+        arch: str,
+        executor: BenchExecutor | None = None,
+    ) -> None:
+        self.bridge = bridge
+        self.seed_cubin = seed_cubin
+        self.seed_sass = seed_sass
+        self.kernel_name = kernel_name
+        self.arch = canonical_arch(arch)
+        self.executor = executor
+
+        if self.bridge.available and self.arch not in ("auto", "unknown"):
+            self.bridge.select_table(self.arch)
+
+        self.cost_table = self.bridge.load_cost_table(self.arch)
+
+        # Cache disassembled frozen SASS of seed_cubin so post-ELF padding matches cand_cubin
+        self._seed_cubin_frozen_sass: str | None = None
+        if self.seed_cubin and self.bridge.has_func("disassemble_frozen"):
+            try:
+                kmap = self.bridge.disassemble_frozen(
+                    self.seed_cubin, kernel=self.kernel_name, arch=self.arch
+                )
+                self._seed_cubin_frozen_sass = kmap.get(self.kernel_name) or next(iter(kmap.values()), None)
+            except Exception:
+                self._seed_cubin_frozen_sass = None
+
+        # Precompute seed legality reports lazily keyed by (use_cubin_frozen, sync_classes)
+        # and eagerly populate the default seed_legality attribute.
+        self._legality_lock = threading.Lock()
+        self._seed_legality_cache: dict[tuple[bool, bool], dict[str, Any]] = {}
+        self.seed_legality: dict[str, Any] = self._get_seed_legality(
+            use_cubin_frozen=False, sync_classes=False
+        )
+        if self._seed_cubin_frozen_sass is not None:
+            self._get_seed_legality(use_cubin_frozen=True, sync_classes=False)
+
+        # Precompute seed cost once
+        scored_seed_sass = self._seed_cubin_frozen_sass or self.seed_sass
+        self.seed_cost, self.seed_cost_metrics = score_sass_cost(
+            scored_seed_sass,
+            self.cost_table,
+            arch=self.arch,
+            kernel_name=self.kernel_name,
+            bridge=self.bridge,
+        )
+
+        # Thread-safe dedup & frozen-SASS caches across candidates
+        self._seen_lock = threading.Lock()
+        self._seen_text_sha256: dict[str, dict[str, Any]] = {}
+        self._frozen_cache: dict[str, str] = {}
+        self._cand_counter = 0
+
+    def _next_candidate_id(self) -> str:
+        with self._seen_lock:
+            self._cand_counter += 1
+            return f"cand_{self._cand_counter:04d}"
+
+    def reset_seen(self) -> None:
+        """Clear Gate 2 SHA-256 deduplication table."""
+        with self._seen_lock:
+            self._seen_text_sha256.clear()
+
+    def mark_seen(self, text_sha256: str, info: dict[str, Any] | None = None) -> None:
+        """Mark a ``text_sha256`` digest as already seen for Gate 2 dedup."""
+        with self._seen_lock:
+            self._seen_text_sha256[text_sha256] = dict(info or {})
+
+    def get_cached_frozen_sass(self, text_sha256: str) -> str | None:
+        """Return cached post-assembly frozen SASS for ``text_sha256`` if available."""
+        with self._seen_lock:
+            return self._frozen_cache.get(text_sha256)
+
+    def _get_seed_legality(
+        self,
+        *,
+        use_cubin_frozen: bool,
+        sync_classes: bool,
+    ) -> dict[str, Any]:
+        key = (use_cubin_frozen, sync_classes)
+        with self._legality_lock:
+            cached = self._seed_legality_cache.get(key)
+            if cached is not None:
+                return cached
+        src = (
+            self._seed_cubin_frozen_sass
+            if (use_cubin_frozen and self._seed_cubin_frozen_sass is not None)
+            else self.seed_sass
+        )
+        cfg = {"sync_classes": True} if sync_classes else None
+        reps = self.bridge.legality_report(src, config=cfg, flow=True, arch=self.arch)
+        rep = _pick_kernel_entry(reps, self.kernel_name, key="kernel")
+        with self._legality_lock:
+            self._seed_legality_cache[key] = rep
+        return rep
+
+    # ─────────────────────────── Gate 0: Assemble ───────────────────────────
+
+    def gate0_assemble(
+        self,
+        cand_sass: str,
+        config: dict[str, Any] | None = None,
+        *,
+        allow_regcount_change: bool = False,
+        allow_stale_metadata: bool = False,
+        standalone: bool = False,
+        driver_abi: int = 13,
+    ) -> tuple[GateResult, bytes | None, dict[str, Any] | None]:
+        """Gate 0: Assemble candidate via ``cubit`` fail-closed guards (0 OPEX, 0 bugs)."""
+        t0 = time.perf_counter()
+        use_standalone = standalone or not self.seed_cubin
+        try:
+            if use_standalone:
+                cubin_bytes, meta = self.bridge.asm_standalone(
+                    cand_sass,
+                    config=config,
+                    driver_abi=driver_abi,
+                    arch=self.arch,
+                )
+            else:
+                cubin_bytes, meta = self.bridge.asm_template(
+                    cand_sass,
+                    self.seed_cubin,
+                    config=config,
+                    kernel=self.kernel_name,
+                    allow_regcount_change=allow_regcount_change,
+                    allow_stale_metadata=allow_stale_metadata,
+                    driver_abi=driver_abi,
+                    arch=self.arch,
+                )
+            kmeta = _pick_kernel_entry(meta.get("kernels", []), self.kernel_name, key="name")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            metrics = {
+                "arch": meta.get("arch", self.arch),
+                "n_insns": int(kmeta.get("n_insns", 0)),
+                "regcount": int(kmeta.get("regcount", 0)),
+                "text_sha256": str(kmeta.get("text_sha256", "")),
+                "cubin_bytes": len(cubin_bytes),
+                "standalone": use_standalone,
+            }
+            return (
+                GateResult(
+                    gate="gate0_assemble",
+                    ok=True,
+                    elapsed_ms=elapsed_ms,
+                    detail=(
+                        f"assembled OK ({metrics['n_insns']} insns, "
+                        f"regs={metrics['regcount']}, sha={metrics['text_sha256'][:12]})"
+                    ),
+                    metrics=metrics,
+                ),
+                cubin_bytes,
+                meta,
+            )
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return (
+                GateResult(
+                    gate="gate0_assemble",
+                    ok=False,
+                    elapsed_ms=elapsed_ms,
+                    detail=f"assemble failed: {exc}",
+                    metrics={"standalone": use_standalone},
+                ),
+                None,
+                None,
+            )
+
+    # ─────────────────────────── Gate 1: Legality ───────────────────────────
+
+    def gate1_legality(
+        self,
+        cand_sass: str,
+        cand_cubin: bytes | None,
+        config: dict[str, Any] | None = None,
+        *,
+        nvl_verify_bin: str | Path | None = None,
+    ) -> GateResult:
+        """Gate 1: Formal legality oracle (flow=True, legality_diff==0, roundtrip_strict)."""
+        t0 = time.perf_counter()
+        metrics: dict[str, Any] = {}
+        try:
+            cand_frozen_sass: str | None = None
+            roundtrip_ok = True
+            text_sha256 = ""
+
+            # Step A: roundtrip_strict check on assembled cubin (and extract exact frozen SASS)
+            if cand_cubin is not None:
+                kmap = self.bridge.disassemble_frozen(
+                    cand_cubin, kernel=self.kernel_name, arch=self.arch
+                )
+                cand_frozen_sass = kmap.get(self.kernel_name)
+                if cand_frozen_sass is None:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    return GateResult(
+                        gate="gate1_legality",
+                        ok=False,
+                        elapsed_ms=elapsed_ms,
+                        detail=f"roundtrip_strict failed: kernel {self.kernel_name!r} missing from cubin",
+                        metrics={"roundtrip_strict": False},
+                    )
+                rt_bytes, rt_meta = self.bridge.asm_template(
+                    cand_frozen_sass,
+                    cand_cubin,
+                    kernel=self.kernel_name,
+                    arch=self.arch,
+                )
+                rt_kmeta = _pick_kernel_entry(rt_meta.get("kernels", []), self.kernel_name, key="name")
+                text_sha256 = str(rt_kmeta.get("text_sha256", ""))
+                # Re-disassemble the re-assembled bytes to confirm 100% roundtrip parity
+                rt_kmap = self.bridge.disassemble_frozen(
+                    rt_bytes, kernel=self.kernel_name, arch=self.arch
+                )
+                roundtrip_ok = (rt_bytes == cand_cubin) or (rt_kmap.get(self.kernel_name) == cand_frozen_sass)
+                metrics["roundtrip_strict"] = roundtrip_ok
+                metrics["text_sha256"] = text_sha256
+                if text_sha256:
+                    with self._seen_lock:
+                        self._frozen_cache[text_sha256] = cand_frozen_sass
+                if not roundtrip_ok:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    return GateResult(
+                        gate="gate1_legality",
+                        ok=False,
+                        elapsed_ms=elapsed_ms,
+                        detail="roundtrip_strict failed: re-assembled cubin differs from candidate",
+                        metrics=metrics,
+                    )
+
+            # Step B: cubit.legality_report(flow=True) + legality_diff(seed, cand)
+            use_cubin_frozen = cand_frozen_sass is not None and self._seed_cubin_frozen_sass is not None
+            report_src = cand_frozen_sass if use_cubin_frozen else cand_sass
+            cand_reps = self.bridge.legality_report(
+                report_src, config=config, flow=True, arch=self.arch
+            )
+            cand_rep = _pick_kernel_entry(cand_reps, self.kernel_name, key="kernel")
+            sc_flag = bool(cand_rep.get("sync_classes", False))
+            seed_rep = self._get_seed_legality(
+                use_cubin_frozen=use_cubin_frozen,
+                sync_classes=sc_flag,
+            )
+
+            diff = self.bridge.legality_diff(seed_rep, cand_rep)
+            diff_ok = bool(diff.get("ok", False))
+            new_findings = diff.get("new", [])
+            closer_findings = diff.get("closer", [])
+            not_comp = diff.get("not_comparable")
+
+            sb = cand_rep.get("scoreboard", {})
+            fl = cand_rep.get("flow", {})
+            dep = cand_rep.get("dep", {})
+            reuse = cand_rep.get("reuse", {})
+            metrics.update({
+                "legality_ok": diff_ok,
+                "verdict": diff.get("verdict", "unknown"),
+                "not_comparable": not_comp,
+                "new_count": len(new_findings),
+                "closer_count": len(closer_findings),
+                "sync_classes": sc_flag,
+                "scoreboard_raw": int(sb.get("raw", 0)),
+                "flow_raw": int(fl.get("raw", 0)),
+                "dep_below_cell": int(dep.get("below_cell", 0)),
+                "reuse_flags": int(reuse.get("flags", 0)),
+                "roundtrip_strict": roundtrip_ok,
+            })
+
+            if not diff_ok:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                sample = (new_findings + closer_findings)[:2]
+                sample_txt = "; ".join(str(x.get("text", x.get("key", ""))) for x in sample)
+                reason = (
+                    f"not-comparable ({not_comp})"
+                    if not_comp
+                    else f"verdict={diff.get('verdict')} new={len(new_findings)} closer={len(closer_findings)}"
+                )
+                detail = f"legality_diff REJECTED: {reason}" + (f" [{sample_txt}]" if sample_txt else "")
+                return GateResult(
+                    gate="gate1_legality",
+                    ok=False,
+                    elapsed_ms=elapsed_ms,
+                    detail=detail,
+                    metrics=metrics,
+                )
+
+            # Step C: optional nvl-verify V1-V6 check
+            if nvl_verify_bin is not None and cand_cubin is not None:
+                nvl_bin = Path(nvl_verify_bin)
+                if not nvl_bin.is_file():
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    return GateResult(
+                        gate="gate1_legality",
+                        ok=False,
+                        elapsed_ms=elapsed_ms,
+                        detail=f"nvl-verify binary not found: {nvl_bin}",
+                        metrics={**metrics, "nvl_verify_ok": False},
+                    )
+                with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as tf:
+                    tf.write(cand_cubin)
+                    tmp_cubin = Path(tf.name)
+                try:
+                    proc = subprocess.run(
+                        [str(nvl_bin), str(tmp_cubin)],
+                        capture_output=True,
+                        text=True,
+                        timeout=30.0,
+                        check=False,
+                    )
+                    nvl_ok = proc.returncode == 0
+                    metrics["nvl_verify_ok"] = nvl_ok
+                    if not nvl_ok:
+                        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                        return GateResult(
+                            gate="gate1_legality",
+                            ok=False,
+                            elapsed_ms=elapsed_ms,
+                            detail=f"nvl-verify REJECTED (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}",
+                            metrics=metrics,
+                        )
+                finally:
+                    tmp_cubin.unlink(missing_ok=True)
+
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return GateResult(
+                gate="gate1_legality",
+                ok=True,
+                elapsed_ms=elapsed_ms,
+                detail=(
+                    f"legality PASS (verdict=clean, new=0, closer=0, "
+                    f"flow_raw={metrics['flow_raw']}, roundtrip_strict={roundtrip_ok})"
+                ),
+                metrics=metrics,
+            )
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return GateResult(
+                gate="gate1_legality",
+                ok=False,
+                elapsed_ms=elapsed_ms,
+                detail=f"legality check error: {exc}",
+                metrics=metrics,
+            )
+
+    # ─────────────────────────── Gate 2: Cost Triage & Dedup ───────────────────────────
+
+    def gate2_cost_triage(
+        self,
+        cand_sass: str,
+        cand_cubin: bytes | None,
+        text_sha256: str,
+        *,
+        max_regression_pct: float = 5.0,
+        deduplicate: bool = True,
+    ) -> GateResult:
+        """Gate 2: SHA-256(.text) deduplication and ``cost_*.json`` regression filter."""
+        t0 = time.perf_counter()
+        digest = text_sha256 or hashlib.sha256(cand_cubin or cand_sass.encode("utf-8")).hexdigest()
+
+        if deduplicate:
+            with self._seen_lock:
+                if digest in self._seen_text_sha256:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    prev = self._seen_text_sha256[digest]
+                    return GateResult(
+                        gate="gate2_cost_triage",
+                        ok=False,
+                        elapsed_ms=elapsed_ms,
+                        detail=f"duplicate text_sha256={digest[:12]} (already evaluated)",
+                        metrics={
+                            "duplicate": True,
+                            "text_sha256": digest,
+                            "cost_seed": self.seed_cost,
+                            "cost_cand": prev.get("cost_cand"),
+                        },
+                    )
+
+        scored_sass = self.get_cached_frozen_sass(digest)
+        if scored_sass is None and cand_cubin is not None and self.bridge.has_func("disassemble_frozen"):
+            try:
+                kmap = self.bridge.disassemble_frozen(
+                    cand_cubin, kernel=self.kernel_name, arch=self.arch
+                )
+                scored_sass = kmap.get(self.kernel_name) or next(iter(kmap.values()), None)
+                if scored_sass is not None:
+                    with self._seen_lock:
+                        self._frozen_cache[digest] = scored_sass
+            except Exception:
+                scored_sass = None
+        if scored_sass is None:
+            scored_sass = cand_sass
+
+        cand_cost, cost_metrics = score_sass_cost(
+            scored_sass,
+            self.cost_table,
+            arch=self.arch,
+            kernel_name=self.kernel_name,
+            cubin_bytes=cand_cubin,
+            bridge=self.bridge,
+        )
+
+        if self.seed_cost > 0.0:
+            regression_pct = (cand_cost - self.seed_cost) / self.seed_cost * 100.0
+        else:
+            regression_pct = 0.0
+        improvement_pct = -regression_pct
+        ok = regression_pct <= max_regression_pct
+
+        # Atomic check-and-insert under lock for thread safety
+        if deduplicate:
+            with self._seen_lock:
+                if digest in self._seen_text_sha256:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    return GateResult(
+                        gate="gate2_cost_triage",
+                        ok=False,
+                        elapsed_ms=elapsed_ms,
+                        detail=f"duplicate text_sha256={digest[:12]} (concurrently evaluated)",
+                        metrics={
+                            "duplicate": True,
+                            "text_sha256": digest,
+                            "cost_seed": self.seed_cost,
+                            "cost_cand": cand_cost,
+                        },
+                    )
+                self._seen_text_sha256[digest] = {
+                    "cost_cand": cand_cost,
+                    "regression_pct": regression_pct,
+                }
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        metrics = {
+            "duplicate": False,
+            "text_sha256": digest,
+            "cost_seed": round(self.seed_cost, 3),
+            "cost_cand": round(cand_cost, 3),
+            "regression_pct": round(regression_pct, 3),
+            "improvement_pct": round(improvement_pct, 3),
+            **cost_metrics,
+        }
+        if ok:
+            detail = (
+                f"cost PASS: {self.seed_cost:.1f} -> {cand_cost:.1f} "
+                f"({improvement_pct:+.2f}%, max_reg={max_regression_pct:.1f}%)"
+            )
+        else:
+            detail = (
+                f"cost REJECTED: regression {regression_pct:+.2f}% > {max_regression_pct:.1f}% "
+                f"({self.seed_cost:.1f} -> {cand_cost:.1f})"
+            )
+        return GateResult(
+            gate="gate2_cost_triage",
+            ok=ok,
+            elapsed_ms=elapsed_ms,
+            detail=detail,
+            metrics=metrics,
+        )
+
+    # ─────────────────────────── Gate 3: Silicon AB/BA ───────────────────────────
+
+    def gate3_silicon(
+        self,
+        cand_cubin: bytes,
+        *,
+        reps: int = 15,
+        min_wins: int = 13,
+        min_gain_pct: float = 1.0,
+        power_mode: str = "iso-clock",
+        warmup_us: float = 250.0,
+        l2_flush_mb: int = 128,
+        determinism_runs: int = 3,
+    ) -> tuple[GateResult, AbbaResult | None]:
+        """Gate 3: Run silicon verification and counter-ordered AB/BA measurement."""
+        t0 = time.perf_counter()
+        if self.executor is None:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return (
+                GateResult(
+                    gate="gate3_silicon",
+                    ok=False,
+                    elapsed_ms=elapsed_ms,
+                    detail="no BenchExecutor configured for Gate 3 silicon certification",
+                    metrics={},
+                ),
+                None,
+            )
+
+        try:
+            abba = self.executor.run_abba(
+                self.seed_cubin,
+                cand_cubin,
+                self.kernel_name,
+                reps=reps,
+                min_wins=min_wins,
+                min_gain_pct=min_gain_pct,
+                power_mode=power_mode,
+                warmup_us=warmup_us,
+                l2_flush_mb=l2_flush_mb,
+                determinism_runs=determinism_runs,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            metrics: dict[str, Any] = {
+                "wins": abba.wins,
+                "reps": abba.reps,
+                "seed_median_us": round(abba.seed_median_us, 3),
+                "cand_median_us": round(abba.cand_median_us, 3),
+                "speedup": round(abba.speedup, 4),
+                "gain_pct": round(abba.gain_pct, 3),
+                "power_mode": abba.power_mode,
+                "bit_exact": abba.correctness.bit_exact if abba.correctness else None,
+                "deterministic_runs": abba.correctness.deterministic_runs if abba.correctness else 0,
+            }
+            return (
+                GateResult(
+                    gate="gate3_silicon",
+                    ok=abba.accepted,
+                    elapsed_ms=elapsed_ms,
+                    detail=abba.detail,
+                    metrics=metrics,
+                ),
+                abba,
+            )
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return (
+                GateResult(
+                    gate="gate3_silicon",
+                    ok=False,
+                    elapsed_ms=elapsed_ms,
+                    detail=f"silicon execution failed: {exc}",
+                    metrics={},
+                ),
+                None,
+            )
+
+    # ─────────────────────────── Combined Entrypoints ───────────────────────────
+
+    def evaluate_cpu_gates(
+        self,
+        cand_sass: str,
+        config: dict[str, Any] | None = None,
+        *,
+        candidate_id: str | None = None,
+        allow_regcount_change: bool = False,
+        allow_stale_metadata: bool = False,
+        standalone: bool = False,
+        driver_abi: int = 13,
+        nvl_verify_bin: str | Path | None = None,
+        max_regression_pct: float = 5.0,
+        deduplicate: bool = True,
+    ) -> tuple[CandidateCert, bytes | None]:
+        """Run CPU Gates 0 -> 1 -> 2 fail-closed; never touches the GPU."""
+        cid = candidate_id or self._next_candidate_id()
+        cfg = dict(config or {})
+        gates: list[GateResult] = []
+
+        # Gate 0
+        g0, cubin_bytes, meta = self.gate0_assemble(
+            cand_sass,
+            config=cfg or None,
+            allow_regcount_change=allow_regcount_change,
+            allow_stale_metadata=allow_stale_metadata,
+            standalone=standalone,
+            driver_abi=driver_abi,
+        )
+        gates.append(g0)
+        if not g0.ok or cubin_bytes is None:
+            return (
+                CandidateCert(
+                    candidate_id=cid,
+                    kernel_name=self.kernel_name,
+                    arch=self.arch,
+                    text_sha256="",
+                    config=cfg,
+                    gates=gates,
+                    accepted=False,
+                    cost_seed=self.seed_cost,
+                    cost_cand=None,
+                    abba=None,
+                ),
+                None,
+            )
+
+        text_sha256 = str(g0.metrics.get("text_sha256", ""))
+        if not text_sha256 and meta:
+            kmeta = _pick_kernel_entry(meta.get("kernels", []), self.kernel_name, key="name")
+            text_sha256 = str(kmeta.get("text_sha256", ""))
+
+        # Gate 1
+        g1 = self.gate1_legality(
+            cand_sass,
+            cubin_bytes,
+            config=cfg or None,
+            nvl_verify_bin=nvl_verify_bin,
+        )
+        gates.append(g1)
+        if not g1.ok:
+            return (
+                CandidateCert(
+                    candidate_id=cid,
+                    kernel_name=self.kernel_name,
+                    arch=self.arch,
+                    text_sha256=text_sha256,
+                    config=cfg,
+                    gates=gates,
+                    accepted=False,
+                    cost_seed=self.seed_cost,
+                    cost_cand=None,
+                    abba=None,
+                ),
+                None,
+            )
+
+        # Gate 2
+        g2 = self.gate2_cost_triage(
+            cand_sass,
+            cubin_bytes,
+            text_sha256,
+            max_regression_pct=max_regression_pct,
+            deduplicate=deduplicate,
+        )
+        gates.append(g2)
+        cost_cand = g2.metrics.get("cost_cand")
+        return (
+            CandidateCert(
+                candidate_id=cid,
+                kernel_name=self.kernel_name,
+                arch=self.arch,
+                text_sha256=text_sha256,
+                config=cfg,
+                gates=gates,
+                accepted=g2.ok,
+                cost_seed=self.seed_cost,
+                cost_cand=float(cost_cand) if cost_cand is not None else None,
+                abba=None,
+            ),
+            cubin_bytes if g2.ok else None,
+        )
+
+    def certify(
+        self,
+        cand_sass: str,
+        config: dict[str, Any] | None = None,
+        *,
+        candidate_id: str | None = None,
+        allow_regcount_change: bool = False,
+        allow_stale_metadata: bool = False,
+        standalone: bool = False,
+        driver_abi: int = 13,
+        nvl_verify_bin: str | Path | None = None,
+        max_regression_pct: float = 5.0,
+        deduplicate: bool = True,
+        reps: int = 15,
+        min_wins: int = 13,
+        min_gain_pct: float = 1.0,
+        power_mode: str = "iso-clock",
+        warmup_us: float = 250.0,
+        l2_flush_mb: int = 128,
+        determinism_runs: int = 3,
+    ) -> tuple[CandidateCert, bytes | None]:
+        """Run full 4-Gate Certification Funnel (Gates 0 -> 1 -> 2 -> 3)."""
+        cert, cubin_bytes = self.evaluate_cpu_gates(
+            cand_sass,
+            config=config,
+            candidate_id=candidate_id,
+            allow_regcount_change=allow_regcount_change,
+            allow_stale_metadata=allow_stale_metadata,
+            standalone=standalone,
+            driver_abi=driver_abi,
+            nvl_verify_bin=nvl_verify_bin,
+            max_regression_pct=max_regression_pct,
+            deduplicate=deduplicate,
+        )
+        if not cert.accepted or cubin_bytes is None:
+            return cert, None
+
+        g3, abba = self.gate3_silicon(
+            cubin_bytes,
+            reps=reps,
+            min_wins=min_wins,
+            min_gain_pct=min_gain_pct,
+            power_mode=power_mode,
+            warmup_us=warmup_us,
+            l2_flush_mb=l2_flush_mb,
+            determinism_runs=determinism_runs,
+        )
+        cert.gates.append(g3)
+        cert.abba = abba
+        cert.accepted = g3.ok
+        return cert, (cubin_bytes if cert.accepted else None)

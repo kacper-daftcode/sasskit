@@ -1,0 +1,63 @@
+"""NVL-OS MegaVM `.nvlop` Tasklet Factory (`T14`): Builder, V1–V6 Fixer, and Ed25519 Canary."""
+
+from sasskit.nvlop.builder import (
+    ConstBankViolationError,
+    NvlopBuildConfig,
+    NvlopBuildError,
+    NvlopBuildResult,
+    assemble_tasklet_sass_text,
+    build_tasklet_sass,
+    check_const_bank_whitelist,
+    disassemble_raw_tasklet,
+    encode_ret_abs_nodec,
+    encode_syncs_cctl_iv,
+    is_const_mem_allowed,
+    is_ret_abs_nodec,
+    is_syncs_cctl_iv,
+    pack_ctrl_hi,
+    pack_word_u64,
+    unpack_ctrl_hi,
+    unpack_word_u64,
+)
+from sasskit.nvlop.canary import (
+    CanaryRunner,
+    CanaryVerdict,
+    sign_and_certify_nvlop,
+    verify_nvlop_package,
+)
+from sasskit.nvlop.fixer import (
+    FAIL_CLOSED_EXACT_RULES,
+    FixResult,
+    FixStep,
+    NvlopFixer,
+    is_fail_closed_rule,
+)
+
+__all__ = [
+    "FAIL_CLOSED_EXACT_RULES",
+    "CanaryRunner",
+    "CanaryVerdict",
+    "ConstBankViolationError",
+    "FixResult",
+    "FixStep",
+    "NvlopBuildConfig",
+    "NvlopBuildError",
+    "NvlopBuildResult",
+    "NvlopFixer",
+    "assemble_tasklet_sass_text",
+    "build_tasklet_sass",
+    "check_const_bank_whitelist",
+    "disassemble_raw_tasklet",
+    "encode_ret_abs_nodec",
+    "encode_syncs_cctl_iv",
+    "is_const_mem_allowed",
+    "is_fail_closed_rule",
+    "is_ret_abs_nodec",
+    "is_syncs_cctl_iv",
+    "pack_ctrl_hi",
+    "pack_word_u64",
+    "sign_and_certify_nvlop",
+    "unpack_ctrl_hi",
+    "unpack_word_u64",
+    "verify_nvlop_package",
+]

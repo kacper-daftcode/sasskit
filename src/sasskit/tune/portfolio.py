@@ -1,0 +1,733 @@
+"""Stage 1 Portfolio Search: silicon-grounded `SchedConfig` + RA sweeps across threads."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import os
+import re
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from sasskit.audit.engine import SM103A_FAMILY, SM120_FAMILY, load_profile
+from sasskit.backend.cubit_bridge import CubitBridge, canonical_arch, table_spec_for_arch
+from sasskit.certify.funnel import CandidateCert, CertificationFunnel
+
+_CTRL_PREFIX_RE = re.compile(r"\[B[0-5-]{6}:R[0-5-]:W[0-5-]:[Y-]:S\d{2}\]\s*")
+_INLINE_LABEL_RE = re.compile(r"^(\s*[A-Za-z_.][A-Za-z0-9_.$]*:\s*)(.+)$")
+_GUARD_RE = re.compile(r"^@!?U?P(?:[0-6]|T)\s+(.*)$")
+
+# Valid SchedConfig keys accepted by cubit PyO3 (matches cubit/src/sched_config.rs)
+_VALID_SCHED_CONFIG_KEYS = frozenset({
+    "sync_classes",
+    "sb_share",
+    "sb_long_keep",
+    "rb_chain",
+    "mma_src_rb",
+    "guarded_reader_settles",
+    "waw_wait",
+    "wait_policy",
+    "load_cover",
+    "const_alone",
+    "wait_drained",
+    "sb_kind",
+    "load_top",
+    "sb_apart",
+    "sb_near",
+    "sb_dealias",
+    "sb_sm120",
+    "sb_no_early_alias",
+    "rb_skip_immutable",
+    "rb_early",
+    "elide_membar_fence_rb",
+    "sched2",
+    "sched2_lat",
+    "sched2_strict",
+    "mma_ptxas",
+    "sched2_memstall",
+    "sched2_lower",
+    "sched2_pace",
+    "sched_tier2",
+    "sm120_preset",
+    "yield_hold",
+    "yield_hold_frame",
+    "tensor_yield",
+    "flag_rule",
+    "dep_uniform_forms",
+    "bsync_settle",
+    "cell_rows",
+    "verify_flow",
+})
+
+
+@dataclass(frozen=True)
+class PortfolioEntry:
+    """One Stage 1 portfolio configuration (``SchedConfig`` dict + RA mode)."""
+
+    name: str
+    arch: str
+    config: dict[str, Any]
+    ra_mode: str = "orig"  # "orig" | "ra_full" | "ra_no_share"
+    description: str = ""
+    tags: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "arch": self.arch,
+            "config": dict(self.config),
+            "ra_mode": self.ra_mode,
+            "description": self.description,
+            "tags": list(self.tags),
+        }
+
+
+@dataclass
+class PortfolioSpec:
+    """Declarative specification for a Stage 1 portfolio sweep."""
+
+    arch: str
+    profile: str | None = None
+    entries: list[PortfolioEntry] = field(default_factory=list)
+    include_ra_variants: bool = True
+
+
+@dataclass
+class PortfolioCandidate:
+    """One Gate 0-2 passing candidate returned by Stage 1 portfolio search."""
+
+    entry: PortfolioEntry
+    cert: CandidateCert
+    cubin_bytes: bytes
+    sass_text: str
+    frozen_sass: str | None = None
+
+
+def _extract_base_opcode(rest: str) -> str:
+    s = rest.strip()
+    mg = _GUARD_RE.match(s)
+    if mg:
+        s = mg.group(1).strip()
+    tok = s.split(None, 1)[0] if s else ""
+    return tok.split(".", 1)[0].upper()
+
+
+def strip_control_codes(
+    frozen_sass: str,
+    *,
+    keep_indices: set[int] | None = None,
+    keep_opcodes: set[str] | None = None,
+) -> str:
+    """Strip ``[B......:R.:W.:.:S..]`` control-word prefixes from frozen SASS.
+
+    Preserves labels (both standalone and inline ``L_xxx:  [B...] OP ;``), directives,
+    comments, and any instruction whose index is in ``keep_indices`` or whose base opcode
+    is in ``keep_opcodes``.
+    """
+    keep_idx = keep_indices or set()
+    keep_ops = {op.upper() for op in (keep_opcodes or set())}
+
+    out_lines: list[str] = []
+    in_kernel = False
+    insn_idx = 0
+
+    for line in frozen_sass.splitlines():
+        stripped = line.strip()
+        if stripped.startswith((".entry ", ".func ")):
+            in_kernel = True
+            insn_idx = 0
+            out_lines.append(line)
+            continue
+        if stripped in (".endentry", ".endfunc") or stripped.startswith((".endentry ", ".endfunc ")):
+            in_kernel = False
+            out_lines.append(line)
+            continue
+
+        if not in_kernel or not stripped or stripped.startswith(("//", "#", ";;")):
+            out_lines.append(line)
+            continue
+
+        # Check for directives or standalone labels
+        if stripped.startswith(".") and not _CTRL_PREFIX_RE.search(line):
+            out_lines.append(line)
+            continue
+
+        # Check if this line carries a frozen control word `[B...:S..]`
+        m_ctrl = _CTRL_PREFIX_RE.search(line)
+        if m_ctrl is None:
+            # Unfrozen instruction or standalone label
+            if not stripped.endswith(":") and not stripped.startswith("."):
+                insn_idx += 1
+            out_lines.append(line)
+            continue
+
+        # Determine if this instruction is anchored / pinned by caller
+        after_ctrl = line[m_ctrl.end() :]
+        base_op = _extract_base_opcode(after_ctrl)
+        preserve = (insn_idx in keep_idx) or (base_op in keep_ops)
+        insn_idx += 1
+
+        if preserve:
+            out_lines.append(line)
+        else:
+            # Remove only the `[B......:R.:W.:.:S..] ` token, preserving indentation and inline labels
+            new_line = line[: m_ctrl.start()] + after_ctrl
+            out_lines.append(new_line)
+
+    trailing_nl = "\n" if frozen_sass.endswith("\n") else ""
+    return "\n".join(out_lines) + trailing_nl
+
+
+def _sm120_portfolio() -> list[PortfolioEntry]:
+    """~24 silicon-grounded SM120 (GB202 / RTX 5090 / PRO 6000) SchedConfig + RA entries."""
+    base_s2: dict[str, Any] = {
+        "sync_classes": True,
+        "wait_policy": True,
+        "sched2": True,
+        "sched2_lat": "sm120",
+        "sched2_memstall": "table",
+    }
+    base_lower: dict[str, Any] = {**base_s2, "sched2_lower": True}
+    v5_base: dict[str, Any] = {**base_lower, "sb_sm120": "v5"}
+    preset_v5: dict[str, Any] = {**v5_base, "sm120_preset": "1"}
+
+    specs: list[tuple[str, dict[str, Any], str, str, tuple[str, ...]]] = [
+        (
+            "sm120_sc_baseline",
+            dict(base_s2),
+            "orig",
+            "Baseline sync_classes + wait_policy + sched2(sm120, table)",
+            ("baseline", "safe"),
+        ),
+        (
+            "sm120_sc_lower",
+            dict(base_lower),
+            "orig",
+            "Baseline + sched2_lower fixed-latency stall tightening",
+            ("baseline", "alu", "crypto"),
+        ),
+        (
+            "sm120_preset_v5",
+            dict(preset_v5),
+            "orig",
+            "SM120 Beat-Vendor preset=1 + sb_sm120=v5 + sched2_lower",
+            ("preset", "llm", "crypto"),
+        ),
+        (
+            "sm120_preset_beat",
+            {**v5_base, "sm120_preset": "beat"},
+            "orig",
+            "SM120 preset=beat + sb_sm120=v5 + sched2_lower",
+            ("preset",),
+        ),
+        (
+            "sm120_v5_only",
+            dict(v5_base),
+            "orig",
+            "sb_sm120=v5 without full preset overrides",
+            ("sb",),
+        ),
+        (
+            "sm120_v5_dealias",
+            {**v5_base, "sb_dealias": True},
+            "orig",
+            "sb_sm120=v5 + 2-pass latency-class sb_dealias",
+            ("sb", "llm"),
+        ),
+        (
+            "sm120_dealias_lower",
+            {**base_lower, "sb_dealias": True},
+            "orig",
+            "sb_dealias + sched2_lower without v5 colorer",
+            ("sb", "safe"),
+        ),
+        (
+            "sm120_load_cover_1",
+            {**v5_base, "load_cover": "1"},
+            "orig",
+            "sb_sm120=v5 + load_cover=1",
+            ("mem", "llm"),
+        ),
+        (
+            "sm120_load_cover_all",
+            {**v5_base, "load_cover": "all"},
+            "orig",
+            "sb_sm120=v5 + load_cover=all",
+            ("mem", "llm"),
+        ),
+        (
+            "sm120_sb_near_1",
+            {**v5_base, "sb_near": "1"},
+            "orig",
+            "sb_sm120=v5 + sb_near=1",
+            ("sb",),
+        ),
+        (
+            "sm120_sb_near_all",
+            {**v5_base, "sb_near": "all"},
+            "orig",
+            "sb_sm120=v5 + sb_near=all",
+            ("sb",),
+        ),
+        (
+            "sm120_load_top",
+            {**v5_base, "load_top": True},
+            "orig",
+            "sb_sm120=v5 + loop-top load wait placement (load_top)",
+            ("mem", "llm"),
+        ),
+        (
+            "sm120_wait_drained_head",
+            {**base_lower, "wait_drained": "head"},
+            "orig",
+            "wait_drained=head drain policy + sched2_lower",
+            ("sb", "safe"),
+        ),
+        (
+            "sm120_wait_drained_paths",
+            {**base_lower, "wait_drained": "paths"},
+            "orig",
+            "wait_drained=paths flow-aware drain + sched2_lower",
+            ("sb", "safe"),
+        ),
+        (
+            "sm120_tier2_v5",
+            {**preset_v5, "sched_tier2": True},
+            "orig",
+            "SM120 Tier-2 load-hoisting list scheduler + preset v5",
+            ("tier2", "crypto", "llm"),
+        ),
+        (
+            "sm120_tier2_dealias",
+            {**base_lower, "sb_dealias": True, "sched_tier2": True},
+            "orig",
+            "SM120 Tier-2 list scheduler + sb_dealias",
+            ("tier2", "crypto"),
+        ),
+        (
+            "sm120_tensor_yield_auto",
+            {**preset_v5, "tensor_yield": "auto"},
+            "orig",
+            "preset v5 + tensor_yield=auto",
+            ("yield", "mma"),
+        ),
+        (
+            "sm120_tensor_yield_holds",
+            {**preset_v5, "tensor_yield": "holds"},
+            "orig",
+            "preset v5 + tensor_yield=holds",
+            ("yield", "mma"),
+        ),
+        (
+            "sm120_yield_hold_1n_nodiv",
+            {**v5_base, "yield_hold": "1n:nodiv"},
+            "orig",
+            "sb_sm120=v5 + yield_hold=1n:nodiv in non-divergent nests",
+            ("yield", "crypto"),
+        ),
+        (
+            "sm120_yield_hold_2n_nodiv",
+            {**v5_base, "yield_hold": "2n:nodiv"},
+            "orig",
+            "sb_sm120=v5 + yield_hold=2n:nodiv in non-divergent nests",
+            ("yield", "crypto"),
+        ),
+        (
+            "sm120_flag_rule_1",
+            {**base_lower, "flag_rule": "1"},
+            "orig",
+            "flag_rule=1 + sched2_lower",
+            ("yield", "safe"),
+        ),
+        (
+            "sm120_flag_rule_alu",
+            {**base_lower, "flag_rule": "alu"},
+            "orig",
+            "flag_rule=alu (ALU-targeted yield policy) + sched2_lower",
+            ("yield", "crypto"),
+        ),
+        (
+            "sm120_flag_rule_none",
+            {**base_lower, "flag_rule": "none"},
+            "orig",
+            "flag_rule=none + sched2_lower",
+            ("yield",),
+        ),
+        (
+            "sm120_ra_full_v5",
+            dict(preset_v5),
+            "ra_full",
+            "cubit ra --mode full + SM120 preset v5 + sched2_lower",
+            ("ra", "crypto", "llm"),
+        ),
+        (
+            "sm120_ra_no_share_v5",
+            dict(preset_v5),
+            "ra_no_share",
+            "cubit ra --mode full --no-share + SM120 preset v5 + sched2_lower",
+            ("ra", "crypto"),
+        ),
+    ]
+
+    return [
+        PortfolioEntry(name=n, arch="sm_120", config=c, ra_mode=rm, description=desc, tags=tags)
+        for n, c, rm, desc, tags in specs
+    ]
+
+
+def _sm103a_portfolio() -> list[PortfolioEntry]:
+    """~20 silicon-grounded SM103a (B300 SXM6) Mode A SchedConfig entries."""
+    mode_a_base: dict[str, Any] = {
+        "sync_classes": True,
+        "wait_policy": True,
+        "sched2": True,
+        "sched2_lat": "sm103a",
+        "sched2_memstall": "table",
+    }
+    mode_a: dict[str, Any] = {**mode_a_base, "sched2_lower": True}
+
+    specs: list[tuple[str, dict[str, Any], str, str, tuple[str, ...]]] = [
+        (
+            "sm103a_mode_a_base",
+            dict(mode_a_base),
+            "orig",
+            "B300 Mode A baseline (sync_classes + wait_policy + sched2 sm103a table)",
+            ("baseline", "safe"),
+        ),
+        (
+            "sm103a_mode_a_lower",
+            dict(mode_a),
+            "orig",
+            "B300 Mode A + sched2_lower",
+            ("baseline", "attn", "safe"),
+        ),
+        (
+            "sm103a_no_early_alias",
+            {**mode_a, "sb_no_early_alias": True},
+            "orig",
+            "Mode A + P0-4e sb_no_early_alias=True",
+            ("sb", "attn"),
+        ),
+        (
+            "sm103a_early_alias_off",
+            {**mode_a, "sb_no_early_alias": False},
+            "orig",
+            "Mode A + sb_no_early_alias=False",
+            ("sb",),
+        ),
+        (
+            "sm103a_bsync_settle_13",
+            {**mode_a, "bsync_settle": 13},
+            "orig",
+            "Mode A + bsync_settle=13 (strict BSYNC settle floor)",
+            ("sync", "attn"),
+        ),
+        (
+            "sm103a_bsync_settle_8",
+            {**mode_a, "bsync_settle": 8},
+            "orig",
+            "Mode A + bsync_settle=8",
+            ("sync",),
+        ),
+        (
+            "sm103a_elide_membar_rb",
+            {**mode_a, "elide_membar_fence_rb": True},
+            "orig",
+            "Mode A + elide_membar_fence_rb=True",
+            ("mem", "attn"),
+        ),
+        (
+            "sm103a_flag_rule_1",
+            {**mode_a, "flag_rule": "1"},
+            "orig",
+            "Mode A + flag_rule=1",
+            ("yield", "attn"),
+        ),
+        (
+            "sm103a_flag_rule_alu",
+            {**mode_a, "flag_rule": "alu"},
+            "orig",
+            "Mode A + flag_rule=alu",
+            ("yield",),
+        ),
+        (
+            "sm103a_flag_rule_none",
+            {**mode_a, "flag_rule": "none"},
+            "orig",
+            "Mode A + flag_rule=none",
+            ("yield",),
+        ),
+        (
+            "sm103a_pace_tensor",
+            {**mode_a, "sched2_pace": "tensor"},
+            "orig",
+            "Mode A + sched2_pace=tensor (tcgen05 MMA pacing)",
+            ("mma", "attn"),
+        ),
+        (
+            "sm103a_sb_kind_wide",
+            {**mode_a, "sb_kind": "wide"},
+            "orig",
+            "Mode A + sb_kind=wide scoreboard partitioning",
+            ("sb", "attn"),
+        ),
+        (
+            "sm103a_sb_kind_narrow",
+            {**mode_a, "sb_kind": "narrow"},
+            "orig",
+            "Mode A + sb_kind=narrow scoreboard partitioning",
+            ("sb",),
+        ),
+        (
+            "sm103a_wait_drained_paths",
+            {**mode_a, "wait_drained": "paths"},
+            "orig",
+            "Mode A + wait_drained=paths flow-aware draining",
+            ("sb", "safe"),
+        ),
+        (
+            "sm103a_wait_drained_head",
+            {**mode_a, "wait_drained": "head"},
+            "orig",
+            "Mode A + wait_drained=head draining",
+            ("sb",),
+        ),
+        (
+            "sm103a_sb_apart",
+            {**mode_a, "sb_apart": True},
+            "orig",
+            "Mode A + sb_apart=True (separate short/long uses)",
+            ("sb",),
+        ),
+        (
+            "sm103a_dealias_paths",
+            {**mode_a, "sb_dealias": True, "wait_drained": "paths", "sb_no_early_alias": True},
+            "orig",
+            "Mode A + sb_dealias + wait_drained=paths + sb_no_early_alias",
+            ("sb", "attn"),
+        ),
+        (
+            "sm103a_rb_skip_imm_elide",
+            {**mode_a, "rb_skip_immutable": True, "elide_membar_fence_rb": True},
+            "orig",
+            "Mode A + rb_skip_immutable + elide_membar_fence_rb",
+            ("mem", "coexec"),
+        ),
+        (
+            "sm103a_yh_1n_nodiv_flag1",
+            {**mode_a, "yield_hold": "1n:nodiv", "flag_rule": "1"},
+            "orig",
+            "Mode A + yield_hold=1n:nodiv + flag_rule=1",
+            ("yield", "attn"),
+        ),
+        (
+            "sm103a_wide_tensor_auto",
+            {**mode_a, "sb_kind": "wide", "sched2_pace": "tensor", "tensor_yield": "auto", "flag_rule": "1"},
+            "orig",
+            "Mode A + wide SB + tensor pacing + tensor_yield=auto",
+            ("mma", "attn", "nvlop"),
+        ),
+    ]
+
+    return [
+        PortfolioEntry(name=n, arch="sm_103a", config=c, ra_mode=rm, description=desc, tags=tags)
+        for n, c, rm, desc, tags in specs
+    ]
+
+
+def _profile_entry(arch: str, profile: str) -> PortfolioEntry | None:
+    try:
+        prof = load_profile(profile)
+    except FileNotFoundError:
+        return None
+    raw_cfg = prof.get("cubit_config", {})
+    if not isinstance(raw_cfg, dict):
+        return None
+    filtered = {k: v for k, v in raw_cfg.items() if k in _VALID_SCHED_CONFIG_KEYS}
+    # Normalize boolean flag_rule in profile TOML to cubit string mode ("1"/"0")
+    if isinstance(filtered.get("flag_rule"), bool):
+        filtered["flag_rule"] = "1" if filtered["flag_rule"] else "0"
+    if not filtered:
+        return None
+    return PortfolioEntry(
+        name=f"profile_{profile}",
+        arch=canonical_arch(arch),
+        config=filtered,
+        ra_mode="orig",
+        description=f"Profile preset from rules/profiles/{profile}.toml",
+        tags=("profile",),
+    )
+
+
+def build_portfolio(
+    arch: str,
+    profile: str | None = None,
+    *,
+    include_ra_variants: bool = True,
+) -> list[PortfolioEntry]:
+    """Build a silicon-grounded ``SchedConfig`` (+ RA) portfolio for ``arch``."""
+    canon = canonical_arch(arch)
+    if canon in SM103A_FAMILY:
+        entries = _sm103a_portfolio()
+    elif canon in SM120_FAMILY or canon in ("auto", "unknown"):
+        entries = _sm120_portfolio()
+    else:
+        entries = _sm103a_portfolio()
+
+    if not include_ra_variants:
+        entries = [e for e in entries if e.ra_mode == "orig"]
+
+    if profile:
+        prof_e = _profile_entry(canon, profile)
+        if prof_e is not None:
+            entries = [prof_e, *entries]
+
+    return entries
+
+
+def _apply_ra_variant(
+    bridge: CubitBridge,
+    sass_text: str,
+    ra_mode: str,
+    arch: str,
+) -> str | None:
+    """Apply requested RA variant (`orig` / `ra_full` / `ra_no_share`); returns None if unsupported."""
+    if ra_mode == "orig":
+        return sass_text
+    if ra_mode == "ra_full":
+        if not bridge.has_func("ra_full"):
+            return None
+        try:
+            out_text, _reps = bridge.ra_full(sass_text, arch=arch)
+            return out_text
+        except Exception:
+            return None
+    if ra_mode == "ra_no_share":
+        cli = bridge._find_cli_binary()
+        if cli is not None:
+            with tempfile.TemporaryDirectory(prefix="sasskit_ra_") as tmpdir:
+                in_p = Path(tmpdir) / "in.sass"
+                out_p = Path(tmpdir) / "out.sass"
+                in_p.write_text(sass_text, encoding="utf-8")
+                env = dict(os.environ)
+                env["CUBIT_TABLE"] = table_spec_for_arch(arch)
+                proc = subprocess.run(
+                    [cli, "ra", "--mode", "full", "--no-share", str(in_p), "-o", str(out_p)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=30.0,
+                    check=False,
+                )
+                if proc.returncode == 0 and out_p.is_file():
+                    return out_p.read_text(encoding="utf-8")
+        # Fallback to in-memory ra_full when CLI --no-share is unavailable
+        if bridge.has_func("ra_full"):
+            try:
+                out_text, _reps = bridge.ra_full(sass_text, arch=arch)
+                return out_text
+            except Exception:
+                return None
+        return None
+    return None
+
+
+def run_portfolio_search(
+    funnel: CertificationFunnel,
+    seed_sass: str,
+    arch: str,
+    *,
+    entries: list[PortfolioEntry] | None = None,
+    profile: str | None = None,
+    max_workers: int = 8,
+    top_k: int = 8,
+    standalone: bool = False,
+    allow_regcount_change: bool = False,
+    allow_stale_metadata: bool = False,
+    max_regression_pct: float = 5.0,
+    include_ra_variants: bool = True,
+    keep_indices: set[int] | None = None,
+    keep_opcodes: set[str] | None = None,
+    cell_rows_path: str | None = None,
+) -> list[PortfolioCandidate]:
+    """Run thread-parallel Stage 1 portfolio search across ``SchedConfig`` + RA variants.
+
+    Exploits ``cubit``'s GIL-released thread-local ``SchedConfig`` via ``ThreadPoolExecutor``,
+    deduplicates by ``text_sha256`` in Gate 2, enforces Gate 0 + Gate 1 (``legality_diff == 0``),
+    and returns up to ``top_k`` passing candidates sorted by lowest cost-model score.
+    """
+    canon = canonical_arch(arch)
+    # Ensure ISA table is activated on main thread before parallel workers launch
+    funnel.bridge.select_table(canon)
+
+    portfolio = (
+        list(entries)
+        if entries is not None
+        else build_portfolio(canon, profile=profile, include_ra_variants=include_ra_variants)
+    )
+    unfrozen_base = strip_control_codes(
+        seed_sass,
+        keep_indices=keep_indices,
+        keep_opcodes=keep_opcodes,
+    )
+
+    # Pre-compute RA variants once on main thread (deduplicated across entries)
+    ra_cache: dict[str, str | None] = {"orig": unfrozen_base}
+    for e in portfolio:
+        if e.ra_mode not in ra_cache:
+            ra_cache[e.ra_mode] = _apply_ra_variant(funnel.bridge, unfrozen_base, e.ra_mode, canon)
+
+    def _eval_entry(entry: PortfolioEntry) -> PortfolioCandidate | None:
+        cand_sass = ra_cache.get(entry.ra_mode)
+        if cand_sass is None:
+            return None
+        cfg = dict(entry.config)
+        if cell_rows_path:
+            cfg["cell_rows"] = cell_rows_path
+        allow_reg = allow_regcount_change or (entry.ra_mode != "orig")
+        cert, cubin_bytes = funnel.evaluate_cpu_gates(
+            cand_sass,
+            config=cfg,
+            candidate_id=entry.name,
+            allow_regcount_change=allow_reg,
+            allow_stale_metadata=allow_stale_metadata,
+            standalone=standalone,
+            max_regression_pct=max_regression_pct,
+            deduplicate=True,
+        )
+        if not cert.accepted or cubin_bytes is None:
+            return None
+        frozen = funnel.get_cached_frozen_sass(cert.text_sha256)
+        return PortfolioCandidate(
+            entry=entry,
+            cert=cert,
+            cubin_bytes=cubin_bytes,
+            sass_text=cand_sass,
+            frozen_sass=frozen,
+        )
+
+    workers = max(1, min(int(max_workers), len(portfolio) or 1))
+    passing: list[PortfolioCandidate] = []
+    if workers == 1:
+        for entry in portfolio:
+            res = _eval_entry(entry)
+            if res is not None:
+                passing.append(res)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_eval_entry, entry) for entry in portfolio]
+            for fut in concurrent.futures.as_completed(futs):
+                res = fut.result()
+                if res is not None:
+                    passing.append(res)
+
+    # Sort deterministically by lowest cost_cand, then entry name
+    passing.sort(
+        key=lambda c: (
+            c.cert.cost_cand if c.cert.cost_cand is not None else float("inf"),
+            c.entry.name,
+        )
+    )
+    return passing[: max(1, int(top_k))]

@@ -4,48 +4,61 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sasskit"
-version = "0.1.0"
-description = "SASS Toolkit — post-compilation modification of NVIDIA CUDA binaries"
+version = "2.0.0-dev"
+description = "Post-compilation Blackwell SASS auditor, rewriter, tuner, and .nvlop factory"
 readme = "README.md"
 license = {text = "MIT"}
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     {name = "sasskit contributors"},
 ]
-keywords = ["cuda", "gpu", "sass", "register-allocation", "optimization", "nvidia", "blackwell"]
+keywords = [
+    "cuda",
+    "gpu",
+    "sass",
+    "blackwell",
+    "sm120",
+    "sm103a",
+    "optimization",
+    "compiler",
+]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Compilers",
     "Topic :: System :: Hardware",
 ]
-dependencies = [
-    "pyelftools>=0.29",
-    "mip>=1.14",
-]
-# cubit (SM120 CUDA assembler) is a required runtime dependency but must be
-# installed separately: pip install -e /path/to/cubit
-# See: https://github.com/kacper-daftcode/cubit
+# Zero heavy runtime dependencies: pure Python 3.11+ stdlib.
+# `cubit` (PyO3 Rust assembler/disassembler/verifier) is an optional runtime
+# backend installed separately into the environment for binary cubin operations.
+dependencies = []
 
 [project.optional-dependencies]
+compression = [
+    "zstandard>=0.22",
+    "lz4>=4.3",
+]
 forge = [
-    "anthropic>=0.20",
+    "anthropic>=0.30",
 ]
 dev = [
-    "pytest>=7.0",
+    "pytest>=8.0",
     "pytest-cov",
 ]
 
 [project.scripts]
-sasskit = "sasskit.recolor.cli:main"
+sasskit = "sasskit.cli:main"
 
 [project.urls]
 Repository = "https://github.com/kacper-daftcode/sasskit"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

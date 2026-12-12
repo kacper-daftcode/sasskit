@@ -1,0 +1,98 @@
+# Declarative silicon-law thresholds for NVIDIA Blackwell B300 SXM6 (SM103a / SM100a).
+# Empirically derived from blackwellsmatter.com Notes #007-#015 and cubit/tables/*_sm103a.json.
+
+[meta]
+arch = "sm_103a"
+family = "b300"
+aliases = ["sm_103a", "sm_103", "sm_100a", "sm_100"]
+reg_granule = 8
+max_regs_per_thread = 255
+unified_l1_smem_bytes = 262144   # 256 KB unified L1/SMEM
+smem_max_bytes = 233472          # 228 KB max opt-in SMEM
+warps_per_sm_max = 64
+warmup_min_us = 250
+tdp_watts = 1100
+
+[common]
+# COM-001: Granule Regcount Gap
+reg_granule = 8
+reg_headroom = 2                 # peak_live_r + 2 rounded to granule of 8
+
+# COM-002: L1/SMEM Unified Spill Cliff (#014)
+# B300: 5.04x spill latency cliff at >= 224 KB SMEM & > 56 regs/thr
+spill_cliff_multiplier = 5.04
+spill_cliff_smem_bytes = 229376  # 224 KB (224 * 1024)
+spill_cliff_regs = 56
+spill_density_threshold = 0.03
+spill_high_density_threshold = 0.10
+min_spill_ops = 4
+setmaxnreg_min_spills = 4
+
+# COM-003: Over-stalled ALU / Guard vs Silicon Floor (dep_latency_sm103a.json)
+overstall_excess_threshold = 4
+default_alu_floor = 4
+default_guard_floor = 13
+default_uguard_floor = 10
+default_pred_operand_floor = 5
+default_uniform_floor = 10
+
+# COM-004: Dead / Missing .reuse (#011)
+reuse_window_insns = 6
+reuse_min_opportunities = 3
+
+# COM-005: Scoreboard Pressure / Phantom RB / Barrier Starvation
+sb_phantom_lds_threshold = 1
+sb_wait_ratio_threshold = 0.28
+sb_multiwait_min_bars = 3
+sb_multiwait_min_count = 3
+sb_unbatched_load_ratio = 0.70
+sb_min_loads = 4
+
+# COM-006: Silent Traps & OPEX
+opex_stall_min = 12
+forbid_ldcu_256 = false
+forbid_isetp_ge_in_qmma_loop = false
+
+[s103_001]
+# FFMA2/FMUL2/FADD2 x {IMAD, HFMA2, HADD2, HMUL2} d=1 Anti-Pairing (#007)
+group_a = ["FFMA2", "FMUL2", "FADD2"]
+group_b = ["IMAD", "HFMA2", "HADD2", "HMUL2"]
+overlap = 0.0
+penalty_cy = 2.0
+min_collisions = 1
+
+[s103_002]
+# FFMA2_R_R_R_R 6-Read RF Port Wall (#011)
+rf_wall_gain_reuse_pct = 41.0
+rf_wall_gain_ur_pct = 50.5
+min_sites = 1
+
+[s103_003]
+# Softmax MUFU.EX2 Pacing (#007)
+gold_hw_cy_per_ex2 = 5.46
+warn_hw_cy_per_ex2 = 6.20
+back_to_back_stall_min = 6
+min_ex2_ops = 4
+bf16x2_regression_pct = -9.86
+
+[s103_004]
+# TMEM Cliffs (#007, #011) with STSM_T transpose awareness
+ldtm_16x256b_cliff = 2.25
+sttm_16x256b_cliff = 3.24
+ldtm_16x256b_bw_b_per_cy_sm = 187.7
+ldtm_32x32b_bw_b_per_cy_sm = 435.6
+utccp_mma_overhead_pct = 37.2
+fmnmx3_min_without_max_stat = 6
+stsm_transpose_widened_min_x = 4
+
+[s103_005]
+# Warp Reduction Tree -> CREDUX (#007)
+expected_bfly_masks = [16, 8, 4, 2, 1]
+min_stages = 4
+speedup = 4.04
+
+[s103_006]
+# Hopper-Legacy K=128 FP32 Promotion inside FP8 UTCQMMA loop (#007)
+min_fp32_accum_ops = 4
+high_regcount_threshold = 128
+speedup = 1.78

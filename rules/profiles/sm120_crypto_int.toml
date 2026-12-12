@@ -1,0 +1,30 @@
+# Preset profile: SM120 Crypto & Integer ALU-Heavy Loops (e.g. kangaroo-sm120 / MulModP)
+
+[profile]
+name = "sm120_crypto_int"
+arch = "sm_120"
+description = "Balance Port B (LOP3/PRMT) against Class S (SGXT) and Class A (HADD2) and tighten fixed-latency ALU stalls."
+
+[passes]
+enabled = [
+    "sm120-port-balance",
+    "reuse-inject",
+    "reg-rescue",
+]
+
+[cubit_config]
+sync_classes = true
+wait_policy = true
+sm120_preset = "1"
+sb_sm120 = "v5"
+sched2 = true
+sched2_lower = true
+sched_tier2 = true
+dep_table = "sm120"
+
+[certify]
+warmup_min_us = 250
+ab_reps = 15
+min_ab_wins = 13
+min_speedup_pct = 1.0
+power_mode = "both"

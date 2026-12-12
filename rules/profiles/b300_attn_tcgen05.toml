@@ -1,0 +1,30 @@
+# Preset profile: B300 (SM103a) tcgen05 Attention & Softmax Kernels (FA4 / FlashMLA / FMHA)
+
+[profile]
+name = "b300_attn_tcgen05"
+arch = "sm_103a"
+description = "Eliminate FFMA2xIMAD anti-pairing, lift 6-read RF walls to FFMA2_R_R_UR_R, fuse CREDUX, and pace MUFU.EX2."
+
+[passes]
+enabled = [
+    "reuse-inject",
+    "b300-ffma2-ur",
+    "b300-credux",
+    "reg-rescue",
+]
+
+[cubit_config]
+sync_classes = true
+wait_policy = true
+sched2 = true
+sched2_lat = "sm103a"
+sched2_lower = true
+flag_rule = true
+dep_table = "sm103a"
+
+[certify]
+warmup_min_us = 250
+ab_reps = 15
+min_ab_wins = 13
+min_speedup_pct = 1.0
+power_mode = "both"

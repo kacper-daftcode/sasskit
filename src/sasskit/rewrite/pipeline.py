@@ -1,0 +1,942 @@
+"""Deterministic SASS->SASS rewrite pipeline with Gate 0 + Gate 1 atomic rollback.
+
+Every rewrite pass implements :class:`RewritePass`. :class:`RewritePipeline` runs passes
+sequentially and after EVERY pass that mutates SASS enforces:
+
+1. **Gate 0 (Assemble & Silicon Guards):** re-parse and re-assemble via ``cubit``
+   (``asm_template`` when ``template_bytes`` is supplied, else ``asm_standalone``),
+   strictly keeping ``allow_stale_metadata=False`` fail-closed and enabling
+   ``allow_regcount_change=True`` ONLY for ``reg-rescue``.
+2. **Gate 1 (Formal Legality Oracle):** ``cubit.legality_report(flow=True)`` and
+   ``cubit.legality_diff(seed_report, cand_report)`` + OPEX / reuse-flag checks.
+
+If either gate fails, the pipeline **atomically rolls back** to the exact pre-pass SASS,
+records ``rolled_back=True`` with a concrete ``rollback_reason``, and continues cleanly.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol, runtime_checkable
+
+from sasskit.audit.engine import AuditPlan
+from sasskit.backend.cubit_bridge import CubitBridge, canonical_arch
+from sasskit.ir.model import (
+    ControlWord,
+    KernelIR,
+    SassInsn,
+    _CTRL_RE,
+    _INLINE_LABEL_RE,
+    _LABEL_ONLY_RE,
+    _strip_comment,
+    parse_frozen_sass,
+)
+
+_UR_ANY_RE = re.compile(r"\bUR(\d+)\b")
+_DESC_UR_ANY_RE = re.compile(r"desc\[\s*UR(\d+)\s*\]", re.IGNORECASE)
+_REGCOUNT_LINE_RE = re.compile(r"^(\s*\.regcount\s+)(?:0x[0-9a-fA-F]+|\d+)(.*)$")
+_ENTRY_LINE_RE = re.compile(r"^\s*\.(?:entry|func)\s+")
+
+
+# ---------------------------------------------------------------------------
+# Core Rewrite Data Types & Protocol
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Site:
+    """Candidate rewrite site identified by ``RewritePass.analyze``."""
+
+    insn_idx: int
+    end_idx: int
+    detail: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class RewriteResult:
+    """Outcome of applying a single :class:`RewritePass`."""
+
+    pass_name: str
+    applied: bool
+    sites_found: int
+    sites_applied: int
+    sass_text: str
+    rolled_back: bool = False
+    rollback_reason: str = ""
+    detail: str = ""
+
+
+@dataclass
+class PipelineResult:
+    """Aggregate result of running a sequence of passes through :class:`RewritePipeline`."""
+
+    original_sass: str
+    final_sass: str
+    final_cubin: bytes | None
+    pass_results: list[RewriteResult]
+    arch: str
+    kernel_name: str
+
+
+@runtime_checkable
+class RewritePass(Protocol):
+    """Protocol implemented by all deterministic SASS->SASS rewrite passes."""
+
+    name: str
+    supported_archs: frozenset[str]
+
+    def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
+        ...
+
+    def apply(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Shared Surgical SASS Line & Register Helpers
+# ---------------------------------------------------------------------------
+
+
+def locate_insn_lines(raw_text: str) -> list[int]:
+    """Return a list mapping ``SassInsn.idx`` -> 0-based line index in ``raw_text``."""
+    lines = raw_text.splitlines()
+    insn_lines: list[int] = []
+    in_kernel = False
+
+    for lineno, raw_line in enumerate(lines):
+        stripped_raw = raw_line.strip()
+        if stripped_raw.startswith(";; era="):
+            continue
+        clean = _strip_comment(raw_line).strip()
+        if not clean:
+            continue
+        if clean.startswith((".target ", ".version ", ".address_size ")):
+            continue
+        if clean.startswith((".entry ", ".func ")):
+            in_kernel = True
+            continue
+        if clean in (".endentry", ".endfunc") or clean.startswith((".endentry ", ".endfunc ")):
+            in_kernel = False
+            continue
+        if not in_kernel:
+            if _CTRL_RE.match(clean) or _LABEL_ONLY_RE.match(clean) or clean.endswith(";"):
+                in_kernel = True
+            else:
+                continue
+
+        if _LABEL_ONLY_RE.match(clean):
+            continue
+
+        body = clean
+        if not clean.startswith("["):
+            m_inline = _INLINE_LABEL_RE.match(clean)
+            if m_inline:
+                body = m_inline.group(2).strip()
+                if not body:
+                    continue
+
+        if body.startswith("."):
+            continue
+
+        insn_lines.append(lineno)
+
+    return insn_lines
+
+
+def split_inline_label(raw_line: str) -> tuple[str, str | None, str]:
+    """Split ``raw_line`` into ``(leading_indent, inline_label_or_none, body)``."""
+    indent_len = len(raw_line) - len(raw_line.lstrip(" \t"))
+    indent = raw_line[:indent_len]
+    rest = raw_line[indent_len:]
+    if not rest.startswith("["):
+        m = _INLINE_LABEL_RE.match(rest)
+        if m:
+            return indent, m.group(1), m.group(2).strip()
+    return indent, None, rest.strip()
+
+
+def format_insn_body(
+    guard: str | None,
+    opcode_full: str,
+    operands: Sequence[str],
+    *,
+    with_semicolon: bool = False,
+) -> str:
+    """Format an instruction body without control word (suitable for ``cubit.encode``)."""
+    parts: list[str] = []
+    if guard:
+        parts.append(guard)
+    parts.append(opcode_full)
+    if operands:
+        body = f"{' '.join(parts)} {', '.join(operands)}"
+    else:
+        body = " ".join(parts)
+    return f"{body} ;" if with_semicolon else body
+
+
+def format_insn_line(
+    ctrl: ControlWord | None,
+    guard: str | None,
+    opcode_full: str,
+    operands: Sequence[str],
+    *,
+    indent: str = "    ",
+    inline_label: str | None = None,
+) -> str:
+    """Format a full SASS instruction line (preserving frozen control word & optional label)."""
+    body = format_insn_body(guard, opcode_full, operands, with_semicolon=True)
+    prefix = f"{inline_label}: " if inline_label else ""
+    if ctrl is not None:
+        return f"{indent}{prefix}{ctrl.format()} {body}"
+    return f"{indent}{prefix}{body}"
+
+
+def replace_insn_ctrl(raw_line: str, new_ctrl: ControlWord) -> str:
+    """Replace the ``[B......:R.:W.:.:S..]`` control word in ``raw_line`` in place."""
+    indent, lbl, body = split_inline_label(raw_line)
+    m = _CTRL_RE.match(body)
+    prefix = f"{lbl}: " if lbl else ""
+    if m:
+        return f"{indent}{prefix}{new_ctrl.format()} {m.group(6)}"
+    return f"{indent}{prefix}{new_ctrl.format()} {body}"
+
+
+def rewrite_insn_lines(
+    raw_text: str,
+    replacements: dict[int, list[str]] | None = None,
+    *,
+    insertions_before_label: dict[int, list[str]] | None = None,
+    insertions_after_label: dict[int, list[str]] | None = None,
+) -> str:
+    """Surgically apply per-instruction replacements and pre/post-label insertions.
+
+    - ``replacements[idx]`` replaces instruction ``idx``'s line with 0, 1, or N lines.
+      If ``replacements[idx] == []`` (delete) and the original line carried an inline
+      label, that label is preserved on its own line so branch targets stay valid.
+    - ``insertions_before_label[idx]`` inserts lines BEFORE any labels attached to
+      instruction ``idx`` (ideal for loop preheaders and kernel prologues so back-edges
+      jumping to ``L_loop:`` do not re-execute hoisted setup instructions).
+    - ``insertions_after_label[idx]`` inserts lines AFTER any labels attached to
+      instruction ``idx`` (ideal for rematerialization right before a use inside a block).
+    """
+    replacements = replacements or {}
+    insertions_before_label = insertions_before_label or {}
+    insertions_after_label = insertions_after_label or {}
+
+    lines = raw_text.splitlines()
+    had_trailing_nl = raw_text.endswith("\n")
+    insn_lines = locate_insn_lines(raw_text)
+
+    # Map insn idx -> exact line index, plus find standalone label block start for before-label inserts
+    line_to_insn: dict[int, int] = {lineno: idx for idx, lineno in enumerate(insn_lines)}
+
+    before_line_inserts: dict[int, list[str]] = {}
+    split_inline_for_prelabel: set[int] = set()
+    for idx, ins_list in insertions_before_label.items():
+        if not ins_list or idx < 0 or idx >= len(insn_lines):
+            continue
+        target_lineno = insn_lines[idx]
+        # Walk upwards over contiguous standalone label lines directly preceding target_lineno
+        anchor = target_lineno
+        k = target_lineno - 1
+        while k >= 0:
+            c = _strip_comment(lines[k]).strip()
+            if _LABEL_ONLY_RE.match(c):
+                anchor = k
+                k -= 1
+            elif not c:
+                k -= 1
+            else:
+                break
+        before_line_inserts.setdefault(anchor, []).extend(ins_list)
+        if anchor == target_lineno:
+            _, lbl, _ = split_inline_label(lines[target_lineno])
+            if lbl is not None:
+                split_inline_for_prelabel.add(target_lineno)
+
+    out_lines: list[str] = []
+    for lineno, line in enumerate(lines):
+        if lineno in before_line_inserts:
+            out_lines.extend(before_line_inserts[lineno])
+
+        if lineno not in line_to_insn:
+            out_lines.append(line)
+            continue
+
+        idx = line_to_insn[lineno]
+        indent, inline_lbl, body = split_inline_label(line)
+
+        after_lbl_list = insertions_after_label.get(idx)
+        if after_lbl_list:
+            if inline_lbl is not None:
+                out_lines.append(f"{inline_lbl}:")
+                inline_lbl = None
+                line = f"{indent}{body}"
+            out_lines.extend(after_lbl_list)
+
+        if lineno in split_inline_for_prelabel and inline_lbl is not None:
+            out_lines.append(f"{inline_lbl}:")
+            inline_lbl = None
+            line = f"{indent}{body}"
+
+        if idx in replacements:
+            rep = replacements[idx]
+            if not rep:
+                if inline_lbl is not None:
+                    out_lines.append(f"{inline_lbl}:")
+            else:
+                if inline_lbl is not None and not rep[0].lstrip().startswith(f"{inline_lbl}:"):
+                    out_lines.append(f"{inline_lbl}:")
+                out_lines.extend(rep)
+        else:
+            out_lines.append(line)
+
+    result = "\n".join(out_lines)
+    if had_trailing_nl:
+        result += "\n"
+    return result
+
+
+def used_ugprs_in_kernel(
+    kernel: KernelIR,
+    bridge: CubitBridge | None = None,
+) -> set[int]:
+    """Collect every uniform register index touched anywhere in ``kernel``.
+
+    Conservatively accounts for 64-bit / 128-bit ``UR`` pairs (e.g. ``desc[URn]``,
+    ``LDCU.64``, ``LDCU.128``, ``FFMA2_R_R_UR_R``) and merges ``cubit.reg_liveness``
+    uniform sets when available.
+    """
+    used: set[int] = set()
+    for ins in kernel.insns:
+        used.update(ins.dst_ugprs())
+        used.update(ins.src_ugprs())
+        # Conservative expansion for wide/descriptor uniform pairs
+        op_up = ins.base_op.upper()
+        is_uniform_wide_op = op_up in ("LDCU", "ULDC", "UMOV", "ULDG")
+        for op in ins.operands:
+            for m in _DESC_UR_ANY_RE.finditer(op):
+                u = int(m.group(1))
+                used.update({u, u + 1})
+            for m in _UR_ANY_RE.finditer(op):
+                u = int(m.group(1))
+                if u < 255:
+                    used.add(u)
+                    if op_up in ("FFMA2", "FMUL2", "FADD2"):
+                        used.add(u + 1)
+                    elif is_uniform_wide_op:
+                        if ins.has_modifier("64") or ins.has_modifier("WIDE"):
+                            used.add(u + 1)
+                        elif ins.has_modifier("128"):
+                            used.update({u + 1, u + 2, u + 3})
+                        elif ins.has_modifier("256"):
+                            used.update(range(u, u + 8))
+
+    if bridge is not None and bridge.has_func("reg_liveness") and kernel.raw_text:
+        try:
+            reps = bridge.reg_liveness(kernel.raw_text, arch=kernel.arch)
+            for rep in reps:
+                if rep.get("name") == kernel.name or len(reps) == 1:
+                    for row in rep.get("ins", ()):
+                        for key in ("udefs", "uuses", "ulive_in", "ulive_out"):
+                            for u in row.get(key, ()):
+                                used.add(int(u))
+                    break
+        except Exception:
+            pass
+
+    return used
+
+
+def find_free_ur_pair(
+    kernel: KernelIR,
+    bridge: CubitBridge | None = None,
+    *,
+    min_ur: int = 4,
+    max_ur: int = 60,
+    exclude: set[int] | None = None,
+) -> int | None:
+    """Find an unused even-aligned uniform register pair ``URk:URk+1`` in ``[min_ur, max_ur]``."""
+    used = used_ugprs_in_kernel(kernel, bridge)
+    if exclude:
+        used |= exclude
+    start = min_ur if min_ur % 2 == 0 else min_ur + 1
+    for k in range(start, max_ur + 1, 2):
+        if k not in used and (k + 1) not in used and (k + 1) < 63:
+            return k
+    return None
+
+
+def find_free_ur(
+    kernel: KernelIR,
+    bridge: CubitBridge | None = None,
+    *,
+    min_ur: int = 4,
+    max_ur: int = 62,
+    exclude: set[int] | None = None,
+) -> int | None:
+    """Find a single unused uniform register ``URk`` in ``[min_ur, max_ur]``."""
+    used = used_ugprs_in_kernel(kernel, bridge)
+    if exclude:
+        used |= exclude
+    for k in range(min_ur, max_ur + 1):
+        if k not in used and k < 63:
+            return k
+    return None
+
+
+def try_encode(
+    bridge: CubitBridge | None,
+    insn_body: str,
+    arch: str,
+) -> bool:
+    """Verify ``insn_body`` encodes cleanly via ``bridge.encode`` when ``cubit`` is available."""
+    if bridge is None or not bridge.has_func("encode"):
+        return True
+    try:
+        bridge.encode(insn_body.rstrip(" ;"), arch=arch)
+        return True
+    except Exception:
+        return False
+
+
+def update_regcount_directive(sass_text: str, new_regcount: int) -> str:
+    """Rewrite ``.regcount N`` to ``new_regcount`` (or insert after ``.entry`` if absent)."""
+    lines = sass_text.splitlines()
+    had_nl = sass_text.endswith("\n")
+    updated = False
+    out: list[str] = []
+    for line in lines:
+        m = _REGCOUNT_LINE_RE.match(line)
+        if m and not updated:
+            out.append(f"{m.group(1)}{new_regcount}{m.group(2)}")
+            updated = True
+        else:
+            out.append(line)
+
+    if not updated:
+        inserted = False
+        final: list[str] = []
+        for line in out:
+            final.append(line)
+            if not inserted and _ENTRY_LINE_RE.match(line):
+                final.append(f"    .regcount {new_regcount}")
+                inserted = True
+        out = final
+
+    res = "\n".join(out)
+    return res + "\n" if had_nl else res
+
+
+def has_opex_violation(sass_text: str, arch: str) -> tuple[bool, list[int]]:
+    """Return ``(True, bad_indices)`` if any instruction has ``stall >= 12`` with ``Y=1``."""
+    kernels = parse_frozen_sass(sass_text, arch=arch)
+    bad: list[int] = []
+    for k in kernels:
+        for ins in k.insns:
+            if ins.ctrl is not None and ins.ctrl.stall >= 12 and ins.ctrl.yield_flag:
+                bad.append(ins.idx)
+    return (bool(bad), bad)
+
+
+# ---------------------------------------------------------------------------
+# Gate 1 Legality Validation Helpers
+# ---------------------------------------------------------------------------
+
+
+def _match_kernel_report(
+    reports: list[dict[str, Any]],
+    kernel_name: str,
+) -> dict[str, Any] | None:
+    for rep in reports:
+        if rep.get("kernel") == kernel_name:
+            return rep
+    return reports[0] if reports else None
+
+
+def _reuse_violation_count(leg_report: dict[str, Any]) -> int:
+    reuse = leg_report.get("reuse", {})
+    return (
+        len(reuse.get("findings", ()))
+        + int(reuse.get("flags_rewritten", 0))
+        + int(reuse.get("without_yield", 0))
+        + int(reuse.get("undecoded", 0))
+    )
+
+
+def _validate_length_changed_legality(
+    pre_rep: dict[str, Any],
+    cand_rep: dict[str, Any],
+    *,
+    strict_reuse_zero: bool = False,
+) -> tuple[bool, str]:
+    """Fail-closed legality check when a rewrite legitimately changed instruction count.
+
+    ``cubit.legality_diff`` returns ``verdict="not-comparable"`` whenever seed and
+    candidate have different instruction counts (e.g., prologue ``UMOV``, preheader
+    ``R2UR``, ``CREDUX`` collapse, ``PRMT+HADD2`` fold, or rematerialization).
+    We still enforce ZERO regression across scoreboard, flow, store_paths, reuse,
+    and dep latency findings.
+    """
+    reasons: list[str] = []
+
+    for section in ("scoreboard", "flow", "store_paths"):
+        pre_n = len(pre_rep.get(section, {}).get("findings", ()))
+        cand_findings = cand_rep.get(section, {}).get("findings", ())
+        if len(cand_findings) > pre_n:
+            sample = str(cand_findings[0])[:160]
+            reasons.append(f"{section} findings increased {pre_n}->{len(cand_findings)} ({sample})")
+
+    pre_reuse = _reuse_violation_count(pre_rep)
+    cand_reuse = _reuse_violation_count(cand_rep)
+    if strict_reuse_zero and cand_reuse > 0:
+        reasons.append(f"REUSE FLAG violations present ({cand_reuse})")
+    elif cand_reuse > pre_reuse:
+        reasons.append(f"REUSE FLAG violations increased {pre_reuse}->{cand_reuse}")
+
+    pre_dep = pre_rep.get("dep", {}).get("findings", ())
+    cand_dep = cand_rep.get("dep", {}).get("findings", ())
+    if len(cand_dep) > len(pre_dep):
+        sample = cand_dep[0].get("text", str(cand_dep[0]))[:160]
+        reasons.append(f"dep latency findings increased {len(pre_dep)}->{len(cand_dep)} ({sample})")
+    else:
+        # Also verify worst-case deficit (need - have) did not worsen
+        pre_worst = max((int(f.get("need", 0)) - int(f.get("have", 0)) for f in pre_dep), default=0)
+        cand_worst = max((int(f.get("need", 0)) - int(f.get("have", 0)) for f in cand_dep), default=0)
+        if cand_worst > pre_worst:
+            reasons.append(f"dep worst stall deficit worsened {pre_worst}->{cand_worst}")
+
+    if reasons:
+        return False, "; ".join(reasons)
+    return True, ""
+
+
+def _format_diff_failure(diff: dict[str, Any]) -> str:
+    parts: list[str] = []
+    verdict = diff.get("verdict", "worse")
+    parts.append(f"verdict={verdict}")
+    new_items = diff.get("new", ())
+    if new_items:
+        sample = new_items[0].get("text", str(new_items[0]))[:160]
+        parts.append(f"{len(new_items)} new finding(s) (e.g. {sample})")
+    closer_items = diff.get("closer", ())
+    if closer_items:
+        sample = closer_items[0].get("text", str(closer_items[0]))[:160]
+        parts.append(f"{len(closer_items)} closer finding(s) (e.g. {sample})")
+    if diff.get("not_comparable"):
+        parts.append(str(diff["not_comparable"]))
+    return "; ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# RewritePipeline
+# ---------------------------------------------------------------------------
+
+
+class RewritePipeline:
+    """Sequential pass runner with per-pass Gate 0 + Gate 1 atomic rollback."""
+
+    def __init__(self, bridge: CubitBridge | None = None) -> None:
+        self.bridge = bridge or CubitBridge()
+
+    def _parse_kernel(
+        self,
+        sass_text: str,
+        arch: str,
+        kernel_name: str | None,
+    ) -> KernelIR:
+        cfg_reports = None
+        if self.bridge.has_func("cfg_analyze"):
+            try:
+                cfg_reports = self.bridge.cfg_analyze(sass_text, arch=arch)
+            except Exception:
+                cfg_reports = None
+        kernels = parse_frozen_sass(sass_text, arch=arch, cfg_reports=cfg_reports)
+        if not kernels:
+            raise ValueError("No kernel found in SASS input.")
+        if kernel_name:
+            for k in kernels:
+                if k.name == kernel_name:
+                    return k
+            for k in kernels:
+                if kernel_name in k.name:
+                    return k
+        return kernels[0]
+
+    def run(
+        self,
+        sass_text: str,
+        passes: Sequence[str | RewritePass],
+        *,
+        arch: str = "auto",
+        kernel_name: str | None = None,
+        template_bytes: bytes | None = None,
+        plan: AuditPlan | None = None,
+        config: dict[str, Any] | None = None,
+        driver_abi: int = 13,
+    ) -> PipelineResult:
+        """Apply ``passes`` sequentially with fail-closed Gate 0 + Gate 1 verification."""
+        resolved_arch = canonical_arch(arch)
+        if resolved_arch in ("auto", "unknown"):
+            if template_bytes is not None:
+                resolved_arch = self.bridge.cubin_arch(template_bytes)
+            else:
+                init_k = parse_frozen_sass(sass_text, arch="auto")
+                if init_k and init_k[0].arch not in ("auto", "unknown"):
+                    resolved_arch = init_k[0].arch
+                else:
+                    resolved_arch = "sm_120"
+
+        current_sass = sass_text
+        current_cubin: bytes | None = None
+        init_kernel = self._parse_kernel(current_sass, resolved_arch, kernel_name)
+        target_kname = init_kernel.name
+
+        v2_ready = self.bridge.has_v2_api
+        current_legality: list[dict[str, Any]] | None = None
+        if v2_ready:
+            try:
+                current_legality = self.bridge.legality_report(
+                    current_sass,
+                    config=config,
+                    flow=True,
+                    arch=resolved_arch,
+                )
+            except Exception:
+                current_legality = None
+
+        pass_results: list[RewriteResult] = []
+
+        for item in passes:
+            p = get_pass(item, bridge=self.bridge) if isinstance(item, str) else item
+            if hasattr(p, "bridge") and getattr(p, "bridge") is None:
+                setattr(p, "bridge", self.bridge)
+
+            supported = {canonical_arch(a) for a in p.supported_archs}
+            if resolved_arch not in supported:
+                pass_results.append(
+                    RewriteResult(
+                        pass_name=p.name,
+                        applied=False,
+                        sites_found=0,
+                        sites_applied=0,
+                        sass_text=current_sass,
+                        rolled_back=False,
+                        rollback_reason="",
+                        detail=f"Skipped: target {resolved_arch} not in supported_archs {sorted(supported)}.",
+                    )
+                )
+                continue
+
+            cur_kernel = self._parse_kernel(current_sass, resolved_arch, target_kname)
+            sites = p.analyze(cur_kernel, plan)
+            if not sites:
+                pass_results.append(
+                    RewriteResult(
+                        pass_name=p.name,
+                        applied=False,
+                        sites_found=0,
+                        sites_applied=0,
+                        sass_text=current_sass,
+                        rolled_back=False,
+                        rollback_reason="",
+                        detail="No applicable rewrite sites found.",
+                    )
+                )
+                continue
+
+            res = p.apply(cur_kernel, sites)
+            if not res.applied or res.sass_text == current_sass:
+                pass_results.append(
+                    RewriteResult(
+                        pass_name=res.pass_name or p.name,
+                        applied=False,
+                        sites_found=res.sites_found,
+                        sites_applied=0,
+                        sass_text=current_sass,
+                        rolled_back=res.rolled_back,
+                        rollback_reason=res.rollback_reason,
+                        detail=res.detail or "Pass produced no changes.",
+                    )
+                )
+                continue
+
+            # Candidate modified SASS -> enforce Gate 0 + Gate 1 atomically
+            pre_sass = current_sass
+            cand_sass = res.sass_text
+
+            # Structural OPEX check (always active, even offline)
+            opex_bad, opex_idxs = has_opex_violation(cand_sass, resolved_arch)
+            if opex_bad:
+                pass_results.append(
+                    RewriteResult(
+                        pass_name=res.pass_name or p.name,
+                        applied=False,
+                        sites_found=res.sites_found,
+                        sites_applied=0,
+                        sass_text=pre_sass,
+                        rolled_back=True,
+                        rollback_reason=f"OPEX guard failed: stall>=12 with Y=1 at insn(s) {opex_idxs[:8]}",
+                        detail=res.detail,
+                    )
+                )
+                continue
+
+            if not v2_ready:
+                # Offline fallback: re-parse sanity only
+                try:
+                    self._parse_kernel(cand_sass, resolved_arch, target_kname)
+                except Exception as exc:
+                    pass_results.append(
+                        RewriteResult(
+                            pass_name=res.pass_name or p.name,
+                            applied=False,
+                            sites_found=res.sites_found,
+                            sites_applied=0,
+                            sass_text=pre_sass,
+                            rolled_back=True,
+                            rollback_reason=f"Re-parse failed: {exc}",
+                            detail=res.detail,
+                        )
+                    )
+                    continue
+                current_sass = cand_sass
+                pass_results.append(res)
+                continue
+
+            # Gate 0: Re-parse + Re-assemble via cubit (fail-closed!)
+            allow_regcount = p.name == "reg-rescue" or p.name.startswith("reg-rescue:")
+            try:
+                if template_bytes is not None:
+                    cand_cubin, _asm_rep = self.bridge.asm_template(
+                        cand_sass,
+                        template_bytes,
+                        config=config,
+                        kernel=target_kname,
+                        allow_regcount_change=allow_regcount,
+                        allow_stale_metadata=False,
+                        driver_abi=driver_abi,
+                        arch=resolved_arch,
+                    )
+                else:
+                    cand_cubin, _asm_rep = self.bridge.asm_standalone(
+                        cand_sass,
+                        config=config,
+                        driver_abi=driver_abi,
+                        arch=resolved_arch,
+                    )
+            except Exception as exc:
+                pass_results.append(
+                    RewriteResult(
+                        pass_name=res.pass_name or p.name,
+                        applied=False,
+                        sites_found=res.sites_found,
+                        sites_applied=0,
+                        sass_text=pre_sass,
+                        rolled_back=True,
+                        rollback_reason=f"Gate 0 (cubit assemble) failed: {exc}",
+                        detail=res.detail,
+                    )
+                )
+                continue
+
+            # Gate 1: Formal legality_report(flow=True) + legality_diff
+            try:
+                cand_legality = self.bridge.legality_report(
+                    cand_sass,
+                    config=config,
+                    flow=True,
+                    arch=resolved_arch,
+                )
+            except Exception as exc:
+                pass_results.append(
+                    RewriteResult(
+                        pass_name=res.pass_name or p.name,
+                        applied=False,
+                        sites_found=res.sites_found,
+                        sites_applied=0,
+                        sass_text=pre_sass,
+                        rolled_back=True,
+                        rollback_reason=f"Gate 1 (legality_report) failed: {exc}",
+                        detail=res.detail,
+                    )
+                )
+                continue
+
+            pre_rep = _match_kernel_report(current_legality or [], target_kname)
+            cand_rep = _match_kernel_report(cand_legality, target_kname)
+            if pre_rep is None or cand_rep is None:
+                pass_results.append(
+                    RewriteResult(
+                        pass_name=res.pass_name or p.name,
+                        applied=False,
+                        sites_found=res.sites_found,
+                        sites_applied=0,
+                        sass_text=pre_sass,
+                        rolled_back=True,
+                        rollback_reason="Gate 1 failed: missing legality report for target kernel.",
+                        detail=res.detail,
+                    )
+                )
+                continue
+
+            # Strict REUSE FLAG enforcement
+            strict_reuse = p.name in ("reuse-inject", "coexec-polite")
+            pre_reuse_bad = _reuse_violation_count(pre_rep)
+            cand_reuse_bad = _reuse_violation_count(cand_rep)
+            if (strict_reuse and cand_reuse_bad > 0) or (cand_reuse_bad > pre_reuse_bad):
+                pass_results.append(
+                    RewriteResult(
+                        pass_name=res.pass_name or p.name,
+                        applied=False,
+                        sites_found=res.sites_found,
+                        sites_applied=0,
+                        sass_text=pre_sass,
+                        rolled_back=True,
+                        rollback_reason=(
+                            f"Gate 1 REUSE FLAG check failed: {pre_reuse_bad} -> {cand_reuse_bad} violation(s)."
+                        ),
+                        detail=res.detail,
+                    )
+                )
+                continue
+
+            diff = self.bridge.legality_diff(pre_rep, cand_rep)
+            gate1_ok = bool(diff.get("ok", False))
+            gate1_reason = ""
+
+            if not gate1_ok:
+                if diff.get("verdict") == "not-comparable" and (
+                    int(pre_rep.get("instructions", 0)) != int(cand_rep.get("instructions", 0))
+                ):
+                    # Legitimate instruction-count change: verify zero regression fail-closed
+                    gate1_ok, gate1_reason = _validate_length_changed_legality(
+                        pre_rep,
+                        cand_rep,
+                        strict_reuse_zero=strict_reuse,
+                    )
+                else:
+                    gate1_reason = _format_diff_failure(diff)
+
+            if not gate1_ok:
+                pass_results.append(
+                    RewriteResult(
+                        pass_name=res.pass_name or p.name,
+                        applied=False,
+                        sites_found=res.sites_found,
+                        sites_applied=0,
+                        sass_text=pre_sass,
+                        rolled_back=True,
+                        rollback_reason=f"Gate 1 (legality_diff) failed: {gate1_reason}",
+                        detail=res.detail,
+                    )
+                )
+                continue
+
+            # Accepted! Commit pass output atomically
+            current_sass = cand_sass
+            current_cubin = cand_cubin
+            current_legality = cand_legality
+            pass_results.append(res)
+
+        # Ensure final_cubin is populated when valid even if no pass mutated SASS
+        if current_cubin is None and v2_ready:
+            try:
+                if template_bytes is not None:
+                    current_cubin, _ = self.bridge.asm_template(
+                        current_sass,
+                        template_bytes,
+                        config=config,
+                        kernel=target_kname,
+                        allow_regcount_change=False,
+                        allow_stale_metadata=False,
+                        driver_abi=driver_abi,
+                        arch=resolved_arch,
+                    )
+                else:
+                    current_cubin, _ = self.bridge.asm_standalone(
+                        current_sass,
+                        config=config,
+                        driver_abi=driver_abi,
+                        arch=resolved_arch,
+                    )
+            except Exception:
+                current_cubin = None
+
+        return PipelineResult(
+            original_sass=sass_text,
+            final_sass=current_sass,
+            final_cubin=current_cubin,
+            pass_results=pass_results,
+            arch=resolved_arch,
+            kernel_name=target_kname,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Pass Registry & Parameterized Pass Spec Resolver
+# ---------------------------------------------------------------------------
+
+PassFactory = Callable[[str | None, CubitBridge | None], RewritePass]
+PASS_REGISTRY: dict[str, PassFactory] = {}
+
+
+def register_pass(name: str, factory: PassFactory) -> None:
+    """Register a pass factory under canonical kebab-case ``name``."""
+    PASS_REGISTRY[name.strip().lower()] = factory
+
+
+def _ensure_builtin_passes_registered() -> None:
+    if PASS_REGISTRY:
+        return
+    from sasskit.rewrite.b300_credux import B300CreduxPass
+    from sasskit.rewrite.b300_ffma2_ur import B300Ffma2UrPass
+    from sasskit.rewrite.coexec_polite import CoexecPolitePass
+    from sasskit.rewrite.l2_policy import L2PolicyPass
+    from sasskit.rewrite.reg_rescue import RegRescuePass
+    from sasskit.rewrite.reuse_inject import ReuseInjectPass
+    from sasskit.rewrite.sm120_port_balance import Sm120PortBalancePass
+    from sasskit.rewrite.ws_yield_polarize import WsYieldPolarizePass
+
+    register_pass("reuse-inject", lambda _arg, b: ReuseInjectPass(bridge=b))
+    register_pass("ws-yield-polarize", lambda _arg, b: WsYieldPolarizePass(bridge=b))
+    register_pass("l2-policy", lambda arg, b: L2PolicyPass(mode=(arg or "evict-first"), bridge=b))
+    register_pass("sm120-port-balance", lambda _arg, b: Sm120PortBalancePass(bridge=b))
+    register_pass("b300-ffma2-ur", lambda _arg, b: B300Ffma2UrPass(bridge=b))
+    register_pass("b300-credux", lambda _arg, b: B300CreduxPass(bridge=b))
+    register_pass("reg-rescue", lambda _arg, b: RegRescuePass(bridge=b))
+    register_pass("coexec-polite", lambda _arg, b: CoexecPolitePass(bridge=b))
+
+
+def get_pass(spec: str, *, bridge: CubitBridge | None = None) -> RewritePass:
+    """Instantiate a registered pass from a spec string.
+
+    Supports:
+    - Bare pass names: ``"reuse-inject"``, ``"b300-ffma2-ur"``, ``"reg-rescue"``, ...
+    - Parameterized colon syntax: ``"l2-policy:evict-first"``, ``"l2-policy:fix-enl2"``
+    - CLI-flag / AuditPlan syntax: ``"rewrite:l2-policy --fix-enl2"``, ``"rewrite:reuse-inject"``
+    """
+    _ensure_builtin_passes_registered()
+    raw = spec.strip()
+    if raw.startswith("rewrite:"):
+        raw = raw[len("rewrite:") :].strip()
+
+    arg: str | None = None
+    if ":" in raw:
+        base, arg = raw.split(":", 1)
+        base = base.strip().lower()
+        arg = arg.strip().lower() or None
+    elif " --" in raw:
+        base, flag = raw.split(" --", 1)
+        base = base.strip().lower()
+        arg = flag.strip().lower() or None
+    else:
+        base = raw.lower()
+
+    if base not in PASS_REGISTRY:
+        available = ", ".join(sorted(PASS_REGISTRY.keys()))
+        raise KeyError(f"Unknown rewrite pass `{spec}`. Available passes: {available}")
+    return PASS_REGISTRY[base](arg, bridge)

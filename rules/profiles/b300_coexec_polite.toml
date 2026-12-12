@@ -1,0 +1,29 @@
+# Preset profile: B300 NVL-os Zone B Polite Co-Executor (protects Zone A P0 p99 ITL)
+
+[profile]
+name = "b300_coexec_polite"
+arch = "sm_103a"
+description = "Minimize L2/HBM cache pollution and RF/power draw for Zone B workloads co-resident with Zone A P0."
+
+[passes]
+enabled = [
+    "coexec-polite",
+    "l2-policy:evict-first",
+    "reuse-inject",
+    "b300-ffma2-ur",
+]
+
+[cubit_config]
+sync_classes = true
+wait_policy = true
+sched2 = true
+sched2_lat = "sm103a"
+flag_rule = true
+dep_table = "sm103a"
+
+[certify]
+warmup_min_us = 250
+ab_reps = 15
+min_ab_wins = 13
+min_speedup_pct = 1.0
+power_mode = "coexec-p0"

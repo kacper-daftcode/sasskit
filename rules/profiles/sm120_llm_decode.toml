@@ -1,0 +1,31 @@
+# Preset profile: SM120 LLM Decode (GEMV / KV-cache sensitive workloads on RTX 5090 / PRO 6000)
+
+[profile]
+name = "sm120_llm_decode"
+arch = "sm_120"
+description = "Optimize streaming weight GEMV & decode kernels on GB202 with compressed L2 protection and evict_first."
+
+[passes]
+enabled = [
+    "l2-policy:fix-enl2",
+    "l2-policy:evict-first",
+    "reuse-inject",
+    "ws-yield-polarize",
+    "reg-rescue",
+]
+
+[cubit_config]
+sync_classes = true
+wait_policy = true
+sm120_preset = "1"
+sb_sm120 = "v5"
+sched2 = true
+sched2_lower = true
+dep_table = "sm120"
+
+[certify]
+warmup_min_us = 250
+ab_reps = 15
+min_ab_wins = 13
+min_speedup_pct = 1.0
+power_mode = "both"

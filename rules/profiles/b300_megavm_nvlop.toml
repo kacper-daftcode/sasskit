@@ -1,0 +1,36 @@
+# Preset profile: B300 NVL-os MegaVM .nvlop Tasklet Build & Verification (V1-V6)
+
+[profile]
+name = "b300_megavm_nvlop"
+arch = "sm_103a"
+description = "Build, repair, and optimize MegaVM .nvlop tasklets within strict register envelope and V1-V6 gates."
+
+[passes]
+enabled = [
+    "reuse-inject",
+    "b300-ffma2-ur",
+    "b300-credux",
+    "reg-rescue",
+]
+
+[cubit_config]
+sync_classes = true
+wait_policy = true
+sched2 = true
+sched2_lat = "sm103a"
+flag_rule = true
+dep_table = "sm103a"
+
+[nvlop]
+max_regs = 168
+max_uregs = 64
+ret_mode = "RET.REL.NODEC"
+strict_dep_floors = true
+strict_tma_sfi = true
+
+[certify]
+warmup_min_us = 250
+ab_reps = 15
+min_ab_wins = 13
+min_speedup_pct = 1.0
+power_mode = "both"

@@ -1,0 +1,118 @@
+# Declarative mapping from an `nvl-harvest` Day-1 calibration profile JSON
+# (`nvl_harvest_<arch>_profile.json`) into a `sasskit` silicon-law config
+# (`<arch>_laws.toml`) plus `nvl-verify` and `tune` defaults.
+#
+# Grounded in real `nvl-os/tools/nvl_harvest.py` / `nvl_harvest_sm103a_profile.json`
+# and ready Day-1 for `sm_107` (Vera Rubin NVL72).
+
+[schema]
+version = 1
+source_tool = "nvl-harvest"
+profile_schema_version = 1
+hash_field = "profile_sha256"
+hash_algorithm = "sha256_canonical_json_sort_keys"
+verdict_field = "guard_qualification_verdict"
+required_verdict = "PASS"
+supported_day1_targets = ["sm_103a", "sm_100a", "sm_120", "sm_121a", "sm_107"]
+
+[integrity]
+# Fail-closed qualification & tampering guards
+verify_sha256 = true
+require_guard_pass = true
+require_guard_compute_pass = true
+require_zero_sdc_drift = true
+require_no_sdc_nonfinite = true
+require_zero_vmm_leaks = true
+require_zero_green_ctx_overlap = true
+
+[field_mappings.meta]
+# JSON dot-path in nvl-harvest profile -> target key in `<arch>_laws.toml` [meta]
+arch = "hardware_discovery.arch_sm"
+device_name = "hardware_discovery.device_name"
+total_sms = "hardware_discovery.total_sms"
+l2_bytes = "hardware_discovery.l2_bytes"
+max_persist_l2_bytes = "hardware_discovery.max_persist_l2_bytes"
+vmm_granularity_bytes = "hardware_discovery.vmm_granularity_bytes"
+total_hbm_gib = "hardware_discovery.total_hbm_gib"
+posix_fd_supported = "hardware_discovery.posix_fd_supported"
+fabric_supported = "hardware_discovery.fabric_supported"
+multicast_supported = "hardware_discovery.multicast_supported"
+code_loader_mode = "hardware_discovery.code_loader_mode"
+nvml_available = "hardware_discovery.nvml_available"
+
+[field_mappings.guard]
+# JSON dot-path in nvl-harvest profile -> target key in `<arch>_laws.toml` [guard]
+sustained_hbm_bw_gbs = "guard_qualification_sweep.sustained_hbm_bw_gbs"
+bf16_gemm_8192_tflops = "guard_qualification_sweep.bf16_gemm_8192_tflops"
+sdc_max_drift = "guard_qualification_sweep.sdc_max_drift"
+sdc_nonfinite_detected = "guard_qualification_sweep.sdc_nonfinite_detected"
+guard_compute_pass = "guard_qualification_sweep.guard_compute_pass"
+vmm_scrub_256mib_us = "guard_qualification_sweep.vmm_scrub_256mib_us"
+vmm_scrub_bw_gbs = "guard_qualification_sweep.vmm_scrub_bw_gbs"
+green_ctx_comm_sms = "guard_qualification_sweep.green_ctx_disjoint_probe.comm_sms"
+green_ctx_compute_sms = "guard_qualification_sweep.green_ctx_disjoint_probe.compute_sms"
+green_ctx_overlap_bits = "guard_qualification_sweep.green_ctx_disjoint_probe.overlap_bits"
+vmm_handle_leaks = "guard_qualification_sweep.vmm_handle_leaks"
+
+[field_mappings.qos]
+# JSON dot-path in nvl-harvest profile -> target key in `<arch>_laws.toml` [qos]
+recommended_p0_sms = "calibrated_2d_qos_defaults.recommended_p0_sms"
+recommended_be_micro_sms = "calibrated_2d_qos_defaults.recommended_be_micro_sms"
+recommended_persist_l2_bytes = "calibrated_2d_qos_defaults.recommended_persist_l2_bytes"
+recommended_p0_max_slowdown_pct = "calibrated_2d_qos_defaults.recommended_p0_max_slowdown_pct"
+
+[derivation.l2_policy]
+# Note #007: cap persisting L2 window at <= 40% of total L2 capacity to avoid the
+# 16-way set-associativity eviction cliff when co-locating Zone A P0 and Zone B.
+persist_l2_max_l2_fraction = 0.40
+persist_l2_align_bytes = 1048576        # Align ceiling down to 1 MiB
+cold_l2_flush_l2_multiplier = 2.0       # Flush >= 2x L2 bytes before AB/BA timing
+cold_l2_flush_min_mb = 128
+
+[derivation.tune_defaults]
+# Derived SM slice candidates for `sasskit tune --sm-slice <N>`
+sm_slice_fractions = [0.25, 0.50, 0.78, 1.00]
+sm_slice_granularity = 4
+abba_reps = 15
+abba_min_wins = 13
+abba_min_gain_pct = 1.0
+warmup_min_us = 250
+
+[derivation.nvl_verify_defaults]
+# Day-1 MegaVM `.nvlop` verifier defaults derived alongside arch laws
+max_regs = 168
+max_uregs = 64
+ret_mode = "RET.REL.NODEC"
+strict_dep_floors = true
+strict_tma_sfi = true
+
+[derivation.spill_cliff.sm_120]
+# GB202 / RTX 5090 / PRO 6000 unified L1/SMEM prior
+unified_l1_smem_bytes = 131072
+smem_max_bytes = 101376
+spill_cliff_smem_fraction = 0.50        # 64 KB on 128 KB unified L1/SMEM
+spill_cliff_regs = 64
+spill_cliff_multiplier = 3.25
+warps_per_sm_max = 48
+tdp_watts = 600
+
+[derivation.spill_cliff.sm_103a]
+# B300 SXM6 unified L1/SMEM prior (#014: 5.04x cliff at >= 224 KB & > 56 regs)
+unified_l1_smem_bytes = 262144
+smem_max_bytes = 233472
+spill_cliff_smem_fraction = 0.875       # 224 KB on 256 KB unified L1/SMEM
+spill_cliff_regs = 56
+spill_cliff_multiplier = 5.04
+warps_per_sm_max = 64
+tdp_watts = 1100
+
+[derivation.spill_cliff.sm_107]
+# Vera Rubin NVL72 Day-1 conservative prior (inherits datacenter Blackwell envelope
+# until silicon microbenchmarks refine exact unified L1/SMEM size)
+unified_l1_smem_bytes = 262144
+smem_max_bytes = 233472
+spill_cliff_smem_fraction = 0.875
+spill_cliff_regs = 56
+spill_cliff_multiplier = 5.04
+warps_per_sm_max = 64
+tdp_watts = 1400

@@ -1,0 +1,814 @@
+"""End-to-end tests for Milestone M3 rewrite passes and fail-closed RewritePipeline.
+
+Every pass is verified with the live `cubit` PyO3 v2 engine:
+- `cubit.encode`
+- `cubit.asm_standalone` (and `cubit.asm_template` with `allow_regcount_change`)
+- `cubit.legality_report(flow=True)` & `cubit.legality_diff`
+- `sasskit.audit.AuditEngine` confirming target silicon-law findings drop to 0
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from sasskit.audit.engine import AuditEngine, AuditPlan
+from sasskit.backend.cubit_bridge import CubitBridge
+from sasskit.ir.model import KernelIR, parse_frozen_sass
+from sasskit.rewrite import (
+    PASS_REGISTRY,
+    RewritePipeline,
+    RewriteResult,
+    Site,
+    get_pass,
+)
+
+
+def _live_bridge() -> CubitBridge:
+    bridge = CubitBridge()
+    if not bridge.has_v2_api:
+        pytest.skip("Requires live `cubit` PyO3 v2 wheel")
+    return bridge
+
+
+def _assert_legality_clean(bridge: CubitBridge, sass_text: str, arch: str) -> dict:
+    """Assert candidate SASS assembles and has zero dep/sb/flow/reuse violations."""
+    cubin, asm_rep = bridge.asm_standalone(sass_text, arch=arch)
+    assert len(cubin) > 0
+    assert asm_rep["kernels"]
+    legs = bridge.legality_report(sass_text, flow=True, arch=arch)
+    assert len(legs) == 1
+    leg = legs[0]
+    assert leg["dep"]["findings"] == [], f"Unexpected dep findings: {leg['dep']['findings']}"
+    assert leg["scoreboard"]["findings"] == [], f"Unexpected sb findings: {leg['scoreboard']['findings']}"
+    assert leg["flow"]["findings"] == [], f"Unexpected flow findings: {leg['flow']['findings']}"
+    assert leg["reuse"]["findings"] == [], f"Unexpected reuse findings: {leg['reuse']['findings']}"
+    assert leg["reuse"]["flags_rewritten"] == 0
+    assert leg["reuse"]["without_yield"] == 0
+    return leg
+
+
+# ---------------------------------------------------------------------------
+# 1. Registry & Parameterized Pass Spec Resolution
+# ---------------------------------------------------------------------------
+
+
+def test_pass_registry_and_spec_parsing() -> None:
+    bridge = _live_bridge()
+    specs = [
+        ("reuse-inject", "reuse-inject"),
+        ("ws-yield-polarize", "ws-yield-polarize"),
+        ("l2-policy:evict-first", "l2-policy"),
+        ("l2-policy:fix-enl2", "l2-policy"),
+        ("rewrite:l2-policy --fix-enl2", "l2-policy"),
+        ("rewrite:l2-policy --evict-first", "l2-policy"),
+        ("sm120-port-balance", "sm120-port-balance"),
+        ("b300-ffma2-ur", "b300-ffma2-ur"),
+        ("b300-credux", "b300-credux"),
+        ("reg-rescue", "reg-rescue"),
+        ("coexec-polite", "coexec-polite"),
+    ]
+    for spec, expected_name in specs:
+        p = get_pass(spec, bridge=bridge)
+        assert p.name == expected_name
+    assert "l2-policy" in PASS_REGISTRY
+    assert get_pass("l2-policy:fix-enl2").mode == "fix-enl2"  # type: ignore[attr-defined]
+    assert get_pass("l2-policy:evict-first").mode == "evict-first"  # type: ignore[attr-defined]
+
+    with pytest.raises(KeyError):
+        get_pass("nonexistent-pass")
+
+
+# ---------------------------------------------------------------------------
+# 2. RewritePipeline Atomic Rollback (Gate 0, Gate 1 RAW/stall, OPEX, REUSE)
+# ---------------------------------------------------------------------------
+
+
+class _FaultyStallFloorPass:
+    """Synthetic buggy pass that lowers a RAW stall floor S06 -> S01."""
+
+    name = "faulty-stall-floor"
+    supported_archs = frozenset({"sm_120", "sm_103a"})
+
+    def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
+        return [Site(insn_idx=0, end_idx=1, detail="break MOV->IADD3 stall floor")]
+
+    def apply(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:
+        broken = kernel.raw_text.replace("[B------:R-:W-:Y:S06] MOV R4, 0x1 ;", "[B------:R-:W-:Y:S01] MOV R4, 0x1 ;")
+        return RewriteResult(
+            pass_name=self.name,
+            applied=True,
+            sites_found=1,
+            sites_applied=1,
+            sass_text=broken,
+            detail="Intentionally broke stall floor S06->S01",
+        )
+
+
+class _FaultyOpexPass:
+    """Synthetic buggy pass that sets Y=1 on S13 (OPEX violation)."""
+
+    name = "faulty-opex"
+    supported_archs = frozenset({"sm_120", "sm_103a"})
+
+    def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
+        return [Site(insn_idx=0, end_idx=1, detail="inject OPEX")]
+
+    def apply(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:
+        broken = kernel.raw_text.replace("[B------:R-:W-:-:S13]", "[B------:R-:W-:Y:S13]")
+        return RewriteResult(
+            pass_name=self.name,
+            applied=True,
+            sites_found=1,
+            sites_applied=1,
+            sass_text=broken,
+            detail="Intentionally injected OPEX",
+        )
+
+
+class _FaultyEncodePass:
+    """Synthetic buggy pass that emits an illegal un-encodable opcode."""
+
+    name = "faulty-encode"
+    supported_archs = frozenset({"sm_120", "sm_103a"})
+
+    def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
+        return [Site(insn_idx=0, end_idx=1, detail="emit illegal opcode")]
+
+    def apply(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:
+        broken = kernel.raw_text.replace("MOV R4, 0x1 ;", "BOGUS_ILLEGAL_OP R4, 0x1 ;")
+        return RewriteResult(
+            pass_name=self.name,
+            applied=True,
+            sites_found=1,
+            sites_applied=1,
+            sass_text=broken,
+            detail="Intentionally emitted invalid opcode",
+        )
+
+
+class _FaultyReuseSelfOverwritePass:
+    """Synthetic buggy pass that injects .reuse on a self-overwritten register."""
+
+    name = "faulty-reuse-flag"
+    supported_archs = frozenset({"sm_120", "sm_103a"})
+
+    def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
+        return [Site(insn_idx=2, end_idx=3, detail="inject illegal self-overwritten .reuse")]
+
+    def apply(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:
+        broken = kernel.raw_text.replace("FFMA R4, R4, R5, RZ ;", "FFMA R4, R4.reuse, R5, RZ ;")
+        return RewriteResult(
+            pass_name=self.name,
+            applied=True,
+            sites_found=1,
+            sites_applied=1,
+            sass_text=broken,
+            detail="Intentionally broke REUSE FLAG invariant",
+        )
+
+
+def test_pipeline_atomic_rollback_on_stall_opex_encode_and_reuse() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    seed = """.entry rollback_k
+    .regcount 32
+    [B------:R-:W-:Y:S06] MOV R4, 0x1 ;
+    [B------:R-:W-:Y:S06] IADD3 R5, PT, PT, R4, 0x2, RZ ;
+    [B------:R-:W-:Y:S06] FFMA R4, R4, R5, RZ ;
+    [B------:R-:W-:Y:S06] FFMA R6, R4, R5, RZ ;
+    [B------:R-:W-:Y:S06] IADD3 R7, PT, PT, R4, R6, RZ ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R7, RZ, PT ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, seed, "sm_120")
+
+    res = pipe.run(
+        seed,
+        [
+            _FaultyStallFloorPass(),
+            _FaultyOpexPass(),
+            _FaultyEncodePass(),
+            _FaultyReuseSelfOverwritePass(),
+        ],
+        arch="sm_120",
+    )
+
+    assert res.final_sass == seed
+    assert res.final_cubin is not None
+    assert len(res.pass_results) == 4
+    for r in res.pass_results:
+        assert r.applied is False
+        assert r.rolled_back is True
+        assert r.rollback_reason
+        assert r.sass_text == seed
+
+    assert "Gate 1" in res.pass_results[0].rollback_reason
+    assert "OPEX" in res.pass_results[1].rollback_reason
+    assert "Gate 0" in res.pass_results[2].rollback_reason
+    assert "REUSE FLAG" in res.pass_results[3].rollback_reason
+
+    # Verify pipeline continues cleanly to a valid pass right AFTER a rolled-back pass!
+    seed_then_good = """.entry rollback_then_good
+    .regcount 32
+    [B------:R-:W-:Y:S06] MOV R4, 0x1 ;
+    [B------:R-:W-:Y:S06] IADD3 R5, PT, PT, R4, 0x2, RZ ;
+    [B------:R-:W-:Y:S06] FFMA R10, R4, R5, R10 ;
+    [B------:R-:W-:Y:S06] FFMA R11, R4, R6, R11 ;
+    [B------:R-:W-:Y:S06] FFMA R12, R4, R7, R12 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res2 = pipe.run(seed_then_good, [_FaultyStallFloorPass(), "reuse-inject"], arch="sm_120")
+    assert res2.pass_results[0].rolled_back is True
+    assert res2.pass_results[1].applied is True
+    assert res2.pass_results[1].rolled_back is False
+    assert "R4.reuse" in res2.final_sass
+    _assert_legality_clean(bridge, res2.final_sass, "sm_120")
+
+
+# ---------------------------------------------------------------------------
+# 3. T10: reuse-inject (SM120 + SM103a)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("arch", ["sm_120", "sm_103a"])
+def test_reuse_inject_dead_repair_opex_strip_and_injection(arch: str) -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    sass = """.entry reuse_demo
+    .regcount 32
+    [B------:R-:W-:-:S06] FFMA R10, R4.reuse, R5, R10 ;
+    [B------:R-:W-:Y:S06] FFMA R11, R4, R6, R11 ;
+    [B------:R-:W-:Y:S06] FFMA R12, R4, R7, R12 ;
+    [B------:R-:W-:Y:S06] FFMA R13, R4, R8, R13 ;
+    [B------:R-:W-:-:S13] FFMA R14, R9.reuse, R8, R14 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res = pipe.run(sass, ["reuse-inject"], arch=arch)
+    assert len(res.pass_results) == 1
+    r = res.pass_results[0]
+    assert r.applied is True
+    assert r.rolled_back is False
+    assert res.final_cubin is not None
+
+    k_out = parse_frozen_sass(res.final_sass, arch=arch)[0]
+    # insn 0: dead .reuse with Y=0 & S06 -> Y=1 enabled!
+    assert k_out.insns[0].ctrl is not None and k_out.insns[0].ctrl.yield_flag is True
+    assert k_out.insns[0].has_reuse is True
+    # insn 1, 2: missing .reuse on R4 -> injected with Y=1!
+    assert "R4.reuse" in k_out.insns[1].operands
+    assert "R4.reuse" in k_out.insns[2].operands
+    # insn 4: dead .reuse with S13 -> stripped (Y stays 0 -> 0 OPEX!)
+    assert k_out.insns[4].ctrl is not None and k_out.insns[4].ctrl.yield_flag is False
+    assert k_out.insns[4].has_reuse is False
+
+    leg = _assert_legality_clean(bridge, res.final_sass, arch)
+    assert leg["reuse"]["clean"] >= 3
+
+
+# ---------------------------------------------------------------------------
+# 4. T10: ws-yield-polarize (SM120)
+# ---------------------------------------------------------------------------
+
+
+def test_ws_yield_polarize_sm120() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    # Warp-spec CTA: HMMA loop with Y=0 (stall=8 < 12, spaced by ALU so >=16 cy between HMMAs)
+    # plus co-resident ALU loop with Y=1 and .reuse
+    sass = """.entry ws_cta_opt
+    .regcount 64
+    [B------:R-:W-:-:S05] @P1 BRA L_alu ;
+L_mma:
+    [B------:R-:W-:-:S08] HMMA.16816.F32 R16, R4, R8, R16 ;
+    [B------:R-:W-:-:S08] MOV R2, 0x1 ;
+    [B------:R-:W-:-:S08] HMMA.16816.F32 R20, R4, R10, R20 ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_mma ;
+    [B------:R-:W-:-:S05] EXIT ;
+L_alu:
+    [B------:R-:W-:Y:S06] IADD3 R25, PT, PT, R24.reuse, 0x1, RZ ;
+    [B------:R-:W-:Y:S06] IADD3 R26, PT, PT, R24, 0x2, RZ ;
+    [B------:R-:W-:Y:S06] IADD3 R27, PT, PT, R25, 0x3, RZ ;
+    [B------:R-:W-:Y:S06] IADD3 R28, PT, PT, R26, 0x4, RZ ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P2, PT, R28, RZ, PT ;
+    [B------:R-:W-:-:S05] @P2 BRA L_alu ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, sass, "sm_120")
+
+    res = pipe.run(sass, ["ws-yield-polarize"], arch="sm_120")
+    r = res.pass_results[0]
+    assert r.applied is True
+    assert r.rolled_back is False
+    assert res.final_cubin is not None
+
+    k_out = parse_frozen_sass(res.final_sass, arch="sm_120")[0]
+    hmmas = [ins for ins in k_out.insns if ins.base_op == "HMMA"]
+    assert len(hmmas) == 2
+    assert all(ins.ctrl is not None and ins.ctrl.yield_flag is True for ins in hmmas)
+
+    # Co-resident ALU loop instructions now have Y=0 and stripped .reuse
+    alu_loop_insns = [ins for ins in k_out.insns if ins.base_op == "IADD3"]
+    assert len(alu_loop_insns) == 4
+    assert all(ins.ctrl is not None and ins.ctrl.yield_flag is False and not ins.has_reuse for ins in alu_loop_insns)
+
+    _assert_legality_clean(bridge, res.final_sass, "sm_120")
+
+    # Audit S120-004 now reports 0 findings!
+    rep_after = AuditEngine(bridge=bridge, enabled_rules={"S120-004"}).audit_sass(res.final_sass, arch="sm_120")
+    assert rep_after.findings == []
+
+
+# ---------------------------------------------------------------------------
+# 5. T11: l2-policy (fix-enl2 and evict-first) on SM120
+# ---------------------------------------------------------------------------
+
+
+def test_l2_policy_fix_enl2_sm120() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    # Case A: LDG.E.EF.128 & LDG.E.EF.64 (ptxas 13.3 bug, Note #014)
+    sass_64_128 = """.entry gemv_enl2_fix
+    .regcount 32
+    [B------:R-:W0:Y:S04] LDG.E.EF.128 R4, desc[UR4][R2.64] ;
+    [B------:R-:W0:Y:S04] LDG.E.EF.64 R8, desc[UR4][R2.64+0x10] ;
+    [B0-----:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, sass_64_128, "sm_120")
+    rep_before = AuditEngine(bridge=bridge, enabled_rules={"S120-002"}).audit_sass(sass_64_128, arch="sm_120")
+    assert len(rep_before.findings) == 1
+
+    res = pipe.run(sass_64_128, ["l2-policy:fix-enl2"], arch="sm_120")
+    assert res.pass_results[0].applied is True
+    assert res.pass_results[0].rolled_back is False
+    assert res.pass_results[0].sites_applied == 2
+    _assert_legality_clean(bridge, res.final_sass, "sm_120")
+
+    rep_after = AuditEngine(bridge=bridge, enabled_rules={"S120-002"}).audit_sass(res.final_sass, arch="sm_120")
+    assert rep_after.findings == []
+
+    # Case B: 256-bit LDG.E.EF.EFL2.256 -> LDG.E.EF.ENL2.256 (direct .ENL2 in sm120 table)
+    sass_256 = """.entry gemv_256_enl2
+    .regcount 32
+    [B------:R-:W0:Y:S02] LDG.E.EF.EFL2.256 R4, R8, desc[UR4][R2.64] ;
+    [B0-----:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res256 = pipe.run(sass_256, ["l2-policy:fix-enl2"], arch="sm_120")
+    assert res256.pass_results[0].applied is True
+    assert res256.pass_results[0].rolled_back is False
+    assert "LDG.E.EF.ENL2.256" in res256.final_sass
+    _assert_legality_clean(bridge, res256.final_sass, "sm_120")
+
+
+def test_l2_policy_evict_first_sm120() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    # Note UR4 (desc) and UR6 (already in use!) -> pass MUST allocate UR8:UR9!
+    sass = """.entry decode_stream
+    .regcount 32
+    [B------:R-:W-:Y:S06] UMOV UR6, 0x1 ;
+L_w:
+    [B------:R-:W0:Y:S04] LDG.E.128 R4, desc[UR4][R2.64] ;
+    [B------:R-:W0:Y:S04] LDG.E.128 R8, desc[UR4][R2.64+0x10] ;
+    [B------:R-:W0:Y:S04] LDGSTS.E.BYPASS.128 [R20], desc[UR4][R2.64+0x20], PT ;
+    [B------:R-:W0:Y:S04] LDG.E.128 R12, desc[UR4][R2.64+0x30] ;
+    [B0-----:R-:W-:Y:S06] IADD3 R2, PT, PT, R2, 0x40, RZ ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_w ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, sass, "sm_120")
+    rep_before = AuditEngine(bridge=bridge, enabled_rules={"S120-003"}).audit_sass(sass, arch="sm_120")
+    assert len(rep_before.findings) == 1
+
+    res = pipe.run(sass, ["l2-policy:evict-first"], arch="sm_120")
+    r = res.pass_results[0]
+    assert r.applied is True
+    assert r.rolled_back is False
+    assert r.sites_applied == 4
+    assert "UMOV UR8, 0x12f00000 ;" in res.final_sass
+    assert "UMOV UR9, URZ ;" in res.final_sass
+    assert "desc[UR8]" in res.final_sass
+    assert "desc[UR4]" not in res.final_sass
+    # UMOV setup must appear BEFORE the loop label L_w:
+    assert res.final_sass.index("UMOV UR8, 0x12f00000") < res.final_sass.index("L_w:")
+
+    _assert_legality_clean(bridge, res.final_sass, "sm_120")
+    rep_after = AuditEngine(bridge=bridge, enabled_rules={"S120-003"}).audit_sass(res.final_sass, arch="sm_120")
+    assert rep_after.findings == []
+
+
+# ---------------------------------------------------------------------------
+# 6. T12: sm120-port-balance (LOP3->SGXT.U32 + PRMT+HADD2->HADD2.H1H1A)
+# ---------------------------------------------------------------------------
+
+
+def test_sm120_port_balance_sgxt_and_hadd2_h1h1a() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    # Port-B heavy loop: 5 Port-B ops out of 10 = 50% > 33%
+    sass = """.entry port_b_heavy
+    .regcount 32
+L_loop:
+    [B------:R-:W-:Y:S06] LOP3.LUT R4, R10, 0xff, RZ, 0xc0, !PT ;
+    [B------:R-:W-:Y:S06] LOP3.LUT R5, R11, 0xffff, RZ, 0xc0, !PT ;
+    [B------:R-:W-:Y:S06] PRMT R6, R12, 0x5432, RZ ;
+    [B------:R-:W-:Y:S06] HADD2 R7, R12, R6 ;
+    [B------:R-:W-:Y:S06] LOP3.LUT R8, R14, R15, RZ, 0x96, !PT ;
+    [B------:R-:W-:Y:S06] LOP3.LUT R9, R18, 0x1f, RZ, 0xc0, !PT ;
+    [B------:R-:W-:Y:S06] IADD3 R20, PT, PT, R4, R5, R7 ;
+    [B------:R-:W-:Y:S06] IADD3 R21, PT, PT, R8, R9, R20 ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R21, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_loop ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, sass, "sm_120")
+
+    res = pipe.run(sass, ["sm120-port-balance"], arch="sm_120")
+    r = res.pass_results[0]
+    assert r.applied is True
+    assert r.rolled_back is False
+    assert r.sites_applied == 4  # 3 LOP3->SGXT.U32 + 1 PRMT+HADD2->HADD2.H1H1A
+
+    assert "SGXT.U32 R4, R10, 0x8 ;" in res.final_sass
+    assert "SGXT.U32 R5, R11, 0x10 ;" in res.final_sass
+    assert "SGXT.U32 R9, R18, 0x5 ;" in res.final_sass
+    assert "HADD2.H1H1A R7, R12, R12 ;" in res.final_sass
+    assert "PRMT R6, R12, 0x5432, RZ" not in res.final_sass
+    # Non-mask XOR LOP3 (0x96) must remain intact
+    assert "LOP3.LUT R8, R14, R15, RZ, 0x96, !PT ;" in res.final_sass
+
+    _assert_legality_clean(bridge, res.final_sass, "sm_120")
+
+
+# ---------------------------------------------------------------------------
+# 7. T12: b300-ffma2-ur (R2UR preheader hoist -> FFMA2_R_R_UR_R)
+# ---------------------------------------------------------------------------
+
+
+def test_b300_ffma2_ur_hoist_sm103a() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    sass = """.entry ffma2_loop_k
+    .regcount 32
+    [B------:R-:W-:Y:S05] MOV R8, 0x3f800000 ;
+    [B------:R-:W-:Y:S05] MOV R9, 0x3f800000 ;
+L_k:
+    [B------:R-:W0:Y:S02] LDG.E.64 R4, desc[UR4][R2.64] ;
+    [B0-----:R-:W-:Y:S05] FFMA2 R16, R4.F32x2.HI_LO, R8.F32x2.HI_LO, R16.F32x2.HI_LO ;
+    [B------:R-:W-:Y:S05] FFMA2 R18, R4.F32x2.HI_LO, R8.F32x2.HI_LO, R18.F32x2.HI_LO ;
+    [B------:R-:W-:Y:S05] IADD3 R2, PT, PT, R2, 0x8, RZ ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_k ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, sass, "sm_103a")
+
+    res = pipe.run(sass, ["b300-ffma2-ur"], arch="sm_103a")
+    r = res.pass_results[0]
+    assert r.applied is True
+    assert r.rolled_back is False
+    assert r.sites_applied == 2
+
+    # Free even UR pair (UR6:UR7 since UR4:UR5 used by desc[UR4])
+    assert "R2UR UR6, R8 ;" in res.final_sass
+    assert "R2UR UR7, R9 ;" in res.final_sass
+    # R2UR hoisted into preheader strictly BEFORE L_k:
+    assert res.final_sass.index("R2UR UR6, R8 ;") < res.final_sass.index("L_k:")
+    assert "FFMA2 R16, R4, UR6, R16 ;" in res.final_sass
+    assert "FFMA2 R18, R4, UR6, R18 ;" in res.final_sass
+
+    _assert_legality_clean(bridge, res.final_sass, "sm_103a")
+
+
+# ---------------------------------------------------------------------------
+# 8. T12: b300-credux (5-stage SHFL.BFLY + FMNMX -> CREDUX.{MAX,MIN}.F32 + MOV)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("fmnmx_pred", "expected_credux"),
+    [("!PT", "CREDUX.MAX.F32"), ("PT", "CREDUX.MIN.F32")],
+)
+def test_b300_credux_collapse_max_and_min(fmnmx_pred: str, expected_credux: str) -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    sass = f""".entry warp_red_k
+    .regcount 32
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x10, 0x1f ;
+    [B0-----:R-:W-:Y:S05] FMNMX R4, R4, R5, {fmnmx_pred} ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x8, 0x1f ;
+    [B0-----:R-:W-:Y:S05] FMNMX R4, R4, R5, {fmnmx_pred} ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x4, 0x1f ;
+    [B0-----:R-:W-:Y:S05] FMNMX R4, R4, R5, {fmnmx_pred} ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x2, 0x1f ;
+    [B0-----:R-:W-:Y:S05] FMNMX R4, R4, R5, {fmnmx_pred} ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x1, 0x1f ;
+    [B0-----:R-:W-:Y:S05] FMNMX R4, R4, R5, {fmnmx_pred} ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res = pipe.run(sass, ["b300-credux"], arch="sm_103a")
+    r = res.pass_results[0]
+    assert r.applied is True
+    assert r.rolled_back is False
+    assert r.sites_applied == 1
+
+    assert f"{expected_credux} UR4, R4 ;" in res.final_sass
+    assert "MOV R4, UR4 ;" in res.final_sass
+    assert "SHFL.BFLY" not in res.final_sass
+    assert "FMNMX" not in res.final_sass
+
+    k_out = parse_frozen_sass(res.final_sass, arch="sm_103a")[0]
+    assert len(k_out.insns) == 3  # CREDUX + MOV + EXIT
+
+    _assert_legality_clean(bridge, res.final_sass, "sm_103a")
+
+    rep_after = AuditEngine(bridge=bridge, enabled_rules={"S103-005"}).audit_sass(res.final_sass, arch="sm_103a")
+    assert rep_after.findings == []
+
+
+# ---------------------------------------------------------------------------
+# 9. T13: reg-rescue (Step A ra_full, Step B remat + ra_full, honest refusal)
+# ---------------------------------------------------------------------------
+
+
+def test_reg_rescue_step_a_and_template_allow_regcount_change() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    sass = """.entry reg_sparse_k
+    .regcount 64
+    [B------:R-:W-:Y:S06] MOV R20, 0x1 ;
+    [B------:R-:W-:Y:S06] MOV R40, 0x2 ;
+    [B------:R-:W-:Y:S06] IADD3 R50, PT, PT, R20, R40, RZ ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    orig_cubin, _ = bridge.asm_standalone(sass, arch="sm_120")
+
+    # Standalone run
+    res = pipe.run(sass, ["reg-rescue"], arch="sm_120")
+    r = res.pass_results[0]
+    assert r.applied is True
+    assert r.rolled_back is False
+    assert ".regcount 8" in res.final_sass
+    assert "LDL" not in res.final_sass and "STL" not in res.final_sass
+    _assert_legality_clean(bridge, res.final_sass, "sm_120")
+
+    # Template run (exercises allow_regcount_change=True strictly for reg-rescue!)
+    res_tmpl = pipe.run(sass, ["reg-rescue"], arch="sm_120", template_bytes=orig_cubin)
+    assert res_tmpl.pass_results[0].applied is True
+    assert res_tmpl.pass_results[0].rolled_back is False
+    assert res_tmpl.final_cubin is not None
+
+
+def test_reg_rescue_step_b_rematerialization_drops_granule() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    # 9 registers simultaneously live (peak_live_r == 9 -> 1 reg above 8-reg granule!):
+    # R10 is a cheap constant defined early and only used at the very end after R0..R7 are reduced.
+    # Step A alone sees watermark=9 (still granule 16).
+    # Step B sinks `MOV R10, 0x42 ;` right before its single use -> watermark drops to 8 -> granule 8!
+    sass = """.entry reg_remat_k
+    .regcount 16
+    [B------:R-:W-:Y:S06] MOV R10, 0x42 ;
+    [B------:R-:W-:Y:S06] MOV R0, 0x1 ;
+    [B------:R-:W-:Y:S06] MOV R1, 0x2 ;
+    [B------:R-:W-:Y:S06] MOV R2, 0x3 ;
+    [B------:R-:W-:Y:S06] MOV R3, 0x4 ;
+    [B------:R-:W-:Y:S06] MOV R4, 0x5 ;
+    [B------:R-:W-:Y:S06] MOV R5, 0x6 ;
+    [B------:R-:W-:Y:S06] MOV R6, 0x7 ;
+    [B------:R-:W-:Y:S06] MOV R7, 0x8 ;
+    [B------:R-:W-:Y:S06] IADD3 R0, PT, PT, R0, R1, R2 ;
+    [B------:R-:W-:Y:S06] IADD3 R3, PT, PT, R3, R4, R5 ;
+    [B------:R-:W-:Y:S06] IADD3 R6, PT, PT, R6, R7, R0 ;
+    [B------:R-:W-:Y:S06] IADD3 R0, PT, PT, R3, R6, R10 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, sass, "sm_120")
+
+    # Confirm Step A alone truly hits watermark == 9 (cannot drop below 16 without Step B!)
+    _ra_out, ra_reps = bridge.ra_full(sass, arch="sm_120")
+    assert ra_reps[0]["full"]["r_watermark"] == 9
+
+    res = pipe.run(sass, ["reg-rescue"], arch="sm_120")
+    r = res.pass_results[0]
+    assert r.applied is True
+    assert r.rolled_back is False
+    assert "Step B" in r.detail
+    assert ".regcount 8" in res.final_sass
+    assert "LDL" not in res.final_sass and "STL" not in res.final_sass
+    _assert_legality_clean(bridge, res.final_sass, "sm_120")
+
+
+def test_reg_rescue_honest_refusal_when_already_minimal() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    minimal = """.entry reg_minimal_k
+    .regcount 8
+    [B------:R-:W-:Y:S06] MOV R0, 0x1 ;
+    [B------:R-:W-:Y:S06] MOV R1, 0x2 ;
+    [B------:R-:W-:Y:S06] IADD3 R2, PT, PT, R0, R1, RZ ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res = pipe.run(minimal, ["reg-rescue"], arch="sm_120")
+    assert res.pass_results[0].applied is False
+    assert res.pass_results[0].rolled_back is False
+    assert res.final_sass == minimal
+
+
+# ---------------------------------------------------------------------------
+# 10. T13: coexec-polite (SM120 + SM103a)
+# ---------------------------------------------------------------------------
+
+
+def test_coexec_polite_sm120() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    sass = """.entry zoneb_sm120
+    .regcount 32
+L_top:
+    [B------:R-:W0:Y:S02] LDG.E.128 R4, desc[UR4][R2.64] ;
+    [B0-----:R-:W-:Y:S06] FFMA R10, R4, R5, R10 ;
+    [B------:R-:W-:Y:S06] FFMA R11, R4, R6, R11 ;
+    [B------:R-:W-:Y:S06] FFMA R12, R4, R7, R12 ;
+    [B------:R-:W-:Y:S02] STG.E.128 desc[UR4][R2.64+0x10], R10 ;
+    [B------:R-:W-:Y:S06] IADD3 R2, PT, PT, R2, 0x20, RZ ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_top ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, sass, "sm_120")
+
+    res = pipe.run(sass, ["coexec-polite"], arch="sm_120")
+    r = res.pass_results[0]
+    assert r.applied is True
+    assert r.rolled_back is False
+    assert "UMOV UR6, 0x12f00000 ;" in res.final_sass
+    assert "desc[UR6]" in res.final_sass
+    assert "STG.E.EF.128" in res.final_sass
+    assert "R4.reuse" in res.final_sass
+
+    leg = _assert_legality_clean(bridge, res.final_sass, "sm_120")
+    assert leg["reuse"]["clean"] >= 2
+
+
+def test_coexec_polite_sm103a() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    sass = """.entry zoneb_b300
+    .regcount 32
+    [B------:R-:W-:Y:S05] MOV R8, 0x3f800000 ;
+    [B------:R-:W-:Y:S05] MOV R9, 0x3f800000 ;
+L_top:
+    [B------:R-:W0:Y:S02] LDG.E.64 R4, desc[UR4][R2.64] ;
+    [B0-----:R-:W-:Y:S05] FFMA2 R16, R4.F32x2.HI_LO, R8.F32x2.HI_LO, R16.F32x2.HI_LO ;
+    [B------:R-:W-:Y:S05] FFMA R20, R10, R11, R20 ;
+    [B------:R-:W-:Y:S05] FFMA R21, R10, R12, R21 ;
+    [B------:R-:W-:Y:S02] STG.E.128 desc[UR4][R2.64+0x10], R16 ;
+    [B------:R-:W-:Y:S05] IADD3 R2, PT, PT, R2, 0x20, RZ ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_top ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, sass, "sm_103a")
+
+    res = pipe.run(sass, ["coexec-polite"], arch="sm_103a")
+    r = res.pass_results[0]
+    assert r.applied is True
+    assert r.rolled_back is False
+    assert "R2UR UR6, R8 ;" in res.final_sass
+    assert "FFMA2 R16, R4, UR6, R16 ;" in res.final_sass
+    assert "STG.E.NA.128" in res.final_sass
+    assert "R10.reuse" in res.final_sass
+
+    leg = _assert_legality_clean(bridge, res.final_sass, "sm_103a")
+    assert leg["reuse"]["clean"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# 11. Edge Cases: Unsupported Arch Skip, Negative Guards, SM103a reg-rescue, Multi-Pass
+# ---------------------------------------------------------------------------
+
+
+def test_unsupported_arch_skips_cleanly_and_negative_guards() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    # 1. Unsupported arch skips cleanly without modifying SASS
+    sm120_k = """.entry skip_test
+    .regcount 32
+    [B------:R-:W-:Y:S06] MOV R4, 0x1 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res_skip = pipe.run(sm120_k, ["b300-credux", "b300-ffma2-ur"], arch="sm_120")
+    assert res_skip.final_sass == sm120_k
+    assert all(not r.applied and not r.rolled_back and "Skipped" in r.detail for r in res_skip.pass_results)
+
+    # 2. b300-credux refuses when scratch register R5 is live after reduction
+    live_scratch = """.entry red_live_scratch
+    .regcount 32
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x10, 0x1f ;
+    [B0-----:R-:W-:Y:S05] FMNMX R4, R4, R5, !PT ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x8, 0x1f ;
+    [B0-----:R-:W-:Y:S05] FMNMX R4, R4, R5, !PT ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x4, 0x1f ;
+    [B0-----:R-:W-:Y:S05] FMNMX R4, R4, R5, !PT ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x2, 0x1f ;
+    [B0-----:R-:W-:Y:S05] FMNMX R4, R4, R5, !PT ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x1, 0x1f ;
+    [B0-----:R-:W-:Y:S05] FMNMX R4, R4, R5, !PT ;
+    [B------:R-:W-:Y:S05] IADD3 R6, PT, PT, R4, R5, RZ ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res_ls = pipe.run(live_scratch, ["b300-credux"], arch="sm_103a")
+    assert res_ls.pass_results[0].applied is False
+    assert res_ls.final_sass == live_scratch
+
+    # 3. sm120-port-balance refuses to fold PRMT+HADD2 when Rtmp (R6) is live after HADD2
+    live_prmt_tmp = """.entry prmt_live_tmp
+    .regcount 32
+L_loop:
+    [B------:R-:W-:Y:S06] PRMT R6, R12, 0x5432, RZ ;
+    [B------:R-:W-:Y:S06] HADD2 R7, R12, R6 ;
+    [B------:R-:W-:Y:S06] LOP3.LUT R8, R14, R15, RZ, 0x96, !PT ;
+    [B------:R-:W-:Y:S06] LOP3.LUT R9, R16, R17, RZ, 0x96, !PT ;
+    [B------:R-:W-:Y:S06] LOP3.LUT R10, R18, R19, RZ, 0x96, !PT ;
+    [B------:R-:W-:Y:S06] IADD3 R20, PT, PT, R6, R7, R8 ;
+    [B------:R-:W-:Y:S06] IADD3 R21, PT, PT, R9, R10, R20 ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R21, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_loop ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res_pt = pipe.run(live_prmt_tmp, ["sm120-port-balance"], arch="sm_120")
+    assert res_pt.pass_results[0].applied is False
+    assert "PRMT R6, R12, 0x5432, RZ ;" in res_pt.final_sass
+
+    # 4. reg-rescue on SM103a drops sparse regcount 64 -> 8 cleanly
+    b300_sparse = """.entry b300_reg_sparse
+    .regcount 64
+    [B------:R-:W-:Y:S05] MOV R24, 0x1 ;
+    [B------:R-:W-:Y:S05] MOV R44, 0x2 ;
+    [B------:R-:W-:Y:S05] IADD3 R54, PT, PT, R24, R44, RZ ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res_b300_ra = pipe.run(b300_sparse, ["reg-rescue"], arch="sm_103a")
+    assert res_b300_ra.pass_results[0].applied is True
+    assert res_b300_ra.pass_results[0].rolled_back is False
+    assert ".regcount 8" in res_b300_ra.final_sass
+    _assert_legality_clean(bridge, res_b300_ra.final_sass, "sm_103a")
+
+    # 5. Multi-pass composition: SM120 l2-policy:evict-first -> reuse-inject -> reg-rescue
+    multi_sm120 = """.entry multi_compose
+    .regcount 64
+L_top:
+    [B------:R-:W0:Y:S04] LDG.E.128 R20, desc[UR4][R16.64] ;
+    [B0-----:R-:W-:Y:S06] FFMA R30, R20, R21, R30 ;
+    [B------:R-:W-:Y:S06] FFMA R31, R20, R22, R31 ;
+    [B------:R-:W-:Y:S06] IADD3 R16, PT, PT, R16, 0x10, RZ ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R16, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_top ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res_multi = pipe.run(
+        multi_sm120,
+        ["l2-policy:evict-first", "reuse-inject", "reg-rescue"],
+        arch="sm_120",
+    )
+    assert all(r.applied and not r.rolled_back for r in res_multi.pass_results)
+    assert "0x12f00000" in res_multi.final_sass
+    assert ".reuse" in res_multi.final_sass
+    assert ".regcount 64" not in res_multi.final_sass
+    _assert_legality_clean(bridge, res_multi.final_sass, "sm_120")
