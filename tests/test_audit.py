@@ -402,6 +402,26 @@ L_loop:
 """
     assert engine.audit_sass(cs2r_read_after, arch="sm_120").findings == []
 
+    # Opaque __raw__ instruction words (e.g. Triton 3.7.0 BF16 __raw__0x...7223)
+    raw_kernel = """
+.entry triton_bf16_raw
+    [B------:R-:W3:Y:S02] LDG.E R4, desc[UR4][R2.64] ;
+    __raw__0x008fc8000006000b0000000c0c0b7223 ;
+    __raw__0x008fc8000006000b0000000c0c0b7223 ;
+    [B---3--:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_raw = engine.audit_sass(raw_kernel, arch="sm_120")
+    assert len(rep_raw.findings) == 1
+    f_raw = rep_raw.findings[0]
+    assert f_raw.rule_id == "COM-006"
+    assert f_raw.severity == "high"
+    assert f_raw.title == "Opaque __raw__ Instructions Block Barrier Reallocation"
+    assert f_raw.insn_indices == [1, 2]
+    assert f_raw.metadata["trap"] == "opaque_raw_insn"
+    assert f_raw.metadata["count"] == 2
+    assert "__raw__0x008fc8000006000b0000000c0c0b7223" in f_raw.metadata["sample_opcodes"]
+
 
 # ---------------------------------------------------------------------------
 # S120-001: Port B Overload (LOP3 + PRMT > 33% in 8..32 op window)

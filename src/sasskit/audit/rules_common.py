@@ -796,7 +796,7 @@ def _cs2r_reaching_defs(
 
 
 def rule_com_006_silent_traps(ctx: AuditContext) -> list[AuditFinding]:
-    """COM-006: Silent Traps & OPEX (`stall>=12 & Y=1`, `CS2R` pair clobber, `LDCU.256` SM120, `ISETP.GE` in `QMMA`)."""
+    """COM-006: Silent Traps & OPEX (`stall>=12 & Y=1`, `CS2R` pair clobber, `LDCU.256` SM120, `ISETP.GE` in `QMMA`, opaque `__raw__`)."""
     k = ctx.kernel
     if not k.insns:
         return []
@@ -955,6 +955,49 @@ def rule_com_006_silent_traps(ctx: AuditContext) -> list[AuditFinding]:
                         metadata={"trap": "isetp_ge_in_qmma_loop", "count": len(ge_idxs)},
                     )
                 )
+
+    # 5. Opaque __raw__ instruction words (carry hidden operands & baked barrier wait bits)
+    raw_insns = [
+        ins
+        for ins in k.insns
+        if ins.base_op.upper().startswith("__RAW__") or "__raw__" in ins.raw_line.lower()
+    ]
+    if raw_insns:
+        raw_idxs = [ins.idx for ins in raw_insns]
+        sample_opcodes: list[str] = []
+        seen_ops: set[str] = set()
+        for ins in raw_insns:
+            tok = ins.opcode_full or ins.raw_line.strip()
+            if tok not in seen_ops:
+                seen_ops.add(tok)
+                sample_opcodes.append(tok)
+            if len(sample_opcodes) >= 8:
+                break
+        findings.append(
+            AuditFinding(
+                rule_id="COM-006",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(raw_idxs[0], raw_idxs[-1] + 1),
+                insn_indices=raw_idxs,
+                title="Opaque __raw__ Instructions Block Barrier Reallocation",
+                detail=(
+                    f"{len(raw_idxs)} opaque __raw__ instruction(s) detected "
+                    f"(samples: {', '.join(sample_opcodes)}). "
+                    "Opaque __raw__ words embed hidden register operands and baked scoreboard/barrier bits; "
+                    "re-allocating scoreboards or barriers around them can cause cudaErrorIllegalAddress "
+                    "(only non-barrier rewrites like reuse-inject are safe)."
+                ),
+                estimated_impact="Correctness / illegal address if barriers reallocated",
+                recommended_pass=None,
+                metadata={
+                    "trap": "opaque_raw_insn",
+                    "count": len(raw_idxs),
+                    "sample_opcodes": sample_opcodes,
+                },
+            )
+        )
 
     return findings
 

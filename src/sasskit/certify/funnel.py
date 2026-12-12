@@ -9,6 +9,7 @@ Gate 3: Silicon Verification & AB/BA (via pluggable BenchExecutor: local CUDA or
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 import tempfile
 import threading
@@ -26,6 +27,87 @@ _SM120_ALU_OPS = frozenset({
     "IADD3", "IMAD", "LOP3", "SHF", "PRMT", "LEA", "SGXT", "SEL", "ISETP",
     "FFMA", "FMUL", "FADD", "HFMA2", "HADD2", "HMUL2", "MOV", "FSEL",
 })
+_REUSE_MOD_RE = re.compile(r"\.reuse\b", re.IGNORECASE)
+_BRANCH_TARGET_OPS = frozenset({"BRA", "JMP", "CALL", "BSSY", "WARPSYNC"})
+
+
+def _contains_opaque_raw(text: str | None) -> bool:
+    return bool(text) and ("__raw__" in text.lower())
+
+
+def _pick_parsed_kernel(kernels: list[KernelIR], kernel_name: str) -> KernelIR | None:
+    for k in kernels:
+        if k.name == kernel_name:
+            return k
+    return kernels[0] if kernels else None
+
+
+def _normalize_operand_for_raw_guard(
+    op: str,
+    base_op_upper: str,
+    labels: dict[str, int],
+) -> str:
+    norm = _REUSE_MOD_RE.sub("", op).strip()
+    if base_op_upper in _BRANCH_TARGET_OPS and labels:
+        tokens = norm.split()
+        if tokens and tokens[-1] in labels:
+            tokens[-1] = f"@IDX{labels[tokens[-1]]}"
+            norm = " ".join(tokens)
+    return " ".join(norm.upper().split())
+
+
+def _insn_signature_for_raw_guard(
+    ins: SassInsn,
+    labels: dict[str, int],
+) -> tuple[str | None, str, tuple[str, ...]]:
+    guard = ins.guard.upper() if ins.guard else None
+    base_u = ins.base_op.upper()
+    norm_ops = tuple(_normalize_operand_for_raw_guard(op, base_u, labels) for op in ins.operands)
+    return (guard, ins.opcode_full.upper(), norm_ops)
+
+
+def _barrier_tuple(ins: SassInsn) -> tuple[int, int | None, int | None] | None:
+    if ins.ctrl is None:
+        return None
+    return (ins.ctrl.wait_mask, ins.ctrl.read_bar, ins.ctrl.write_bar)
+
+
+def _verify_opaque_raw_barrier_invariance(
+    seed_sass: str,
+    cand_sass: str,
+    *,
+    kernel_name: str,
+    arch: str,
+) -> tuple[bool, str, list[int]]:
+    """Fail-closed invariance check for kernels containing opaque ``__raw__`` words.
+
+    Verifies that no instructions were added, removed, reordered, or semantically altered
+    (except `.reuse` operand hints) and that every instruction's barrier control fields
+    ``(wait_mask, read_bar, write_bar)`` remain 100% identical to ``seed_sass``.
+    """
+    seed_k = _pick_parsed_kernel(parse_frozen_sass(seed_sass, arch=arch), kernel_name)
+    cand_k = _pick_parsed_kernel(parse_frozen_sass(cand_sass, arch=arch), kernel_name)
+    if seed_k is None or cand_k is None:
+        return False, "parse_failed", []
+
+    if len(seed_k.insns) != len(cand_k.insns):
+        return False, "insn_count_changed", []
+
+    barrier_diffs: list[int] = []
+    order_diffs: list[int] = []
+    for idx, (s_ins, c_ins) in enumerate(zip(seed_k.insns, cand_k.insns)):
+        if _insn_signature_for_raw_guard(s_ins, seed_k.labels) != _insn_signature_for_raw_guard(
+            c_ins, cand_k.labels
+        ):
+            order_diffs.append(idx)
+        if _barrier_tuple(s_ins) != _barrier_tuple(c_ins):
+            barrier_diffs.append(idx)
+
+    if barrier_diffs:
+        return False, "barrier_changed", barrier_diffs
+    if order_diffs:
+        return False, "insn_reordered_or_modified", order_diffs
+    return True, "ok", []
 
 
 @dataclass
@@ -526,6 +608,44 @@ class CertificationFunnel:
                         ok=False,
                         elapsed_ms=elapsed_ms,
                         detail="roundtrip_strict failed: re-assembled cubin differs from candidate",
+                        metrics=metrics,
+                    )
+
+            # Step A.5: Fail-closed protection for opaque __raw__ instruction words
+            has_opaque_raw = (
+                _contains_opaque_raw(self.seed_sass)
+                or _contains_opaque_raw(self._seed_cubin_frozen_sass)
+                or _contains_opaque_raw(cand_sass)
+                or _contains_opaque_raw(cand_frozen_sass)
+            )
+            if has_opaque_raw:
+                seed_cmp_src = (
+                    self._seed_cubin_frozen_sass
+                    if (cand_frozen_sass is not None and self._seed_cubin_frozen_sass is not None)
+                    else self.seed_sass
+                )
+                cand_cmp_src = cand_frozen_sass if cand_frozen_sass is not None else cand_sass
+                raw_ok, raw_reason, raw_diff_idxs = _verify_opaque_raw_barrier_invariance(
+                    seed_cmp_src,
+                    cand_cmp_src,
+                    kernel_name=self.kernel_name,
+                    arch=self.arch,
+                )
+                metrics["opaque_raw_present"] = True
+                metrics["opaque_raw_barrier_change"] = not raw_ok
+                if not raw_ok:
+                    metrics["opaque_raw_violation_reason"] = raw_reason
+                    if raw_diff_idxs:
+                        metrics["opaque_raw_diff_indices"] = raw_diff_idxs[:16]
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    return GateResult(
+                        gate="gate1_legality",
+                        ok=False,
+                        elapsed_ms=elapsed_ms,
+                        detail=(
+                            "opaque __raw__ instructions present: scoreboard/barrier reallocation "
+                            "forbidden (only non-barrier rewrites like reuse-inject are safe)"
+                        ),
                         metrics=metrics,
                     )
 

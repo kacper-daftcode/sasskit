@@ -291,7 +291,7 @@ def test_build_libsasskit_hook_clean_zero_warnings() -> None:
     assert "libcrypto" not in ldd_proc.stdout
     assert "libcuda" not in ldd_proc.stdout
 
-    # Verify all 4 target CUDA Driver API hooks are exported
+    # Verify all 6 target CUDA Driver API hooks (+ cuGetProcAddress*) are exported
     nm_proc = subprocess.run(
         ["nm", "-D", "--defined-only", str(HOOK_SO)],
         capture_output=True,
@@ -299,12 +299,267 @@ def test_build_libsasskit_hook_clean_zero_warnings() -> None:
         check=True,
     )
     for sym in (
+        "cuModuleLoad",
         "cuModuleLoadData",
         "cuModuleLoadDataEx",
         "cuModuleLoadFatBinary",
         "cuLibraryLoadData",
+        "cuLibraryLoadFromFile",
+        "cuGetProcAddress",
+        "cuGetProcAddress_v2",
     ):
         assert sym in nm_proc.stdout
+
+
+def test_hook_file_load_apis_offline_cpu(tmp_path: Path) -> None:
+    """Offline CPU-only test (zero GPU touched) verifying cuModuleLoad, cuLibraryLoadFromFile,
+    and cuGetProcAddress{,_v2} interception in both record and apply modes plus fail-safe edges.
+    """
+    assert HOOK_SO.is_file(), f"Missing compiled hook: {HOOK_SO}"
+
+    # Build a tiny fake libcuda mock + driver harness executable in tmp_path
+    mock_c = tmp_path / "mock_cuda.c"
+    mock_so = tmp_path / "libmock_cuda.so"
+    harness_c = tmp_path / "harness.c"
+    harness_bin = tmp_path / "harness"
+
+    mock_c.write_text(
+        r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+int cuModuleLoad(void **module, const char *fname) {
+    if (module) *module = (void *)0x1111;
+    printf("REAL cuModuleLoad:%s\n", fname ? fname : "(null)");
+    return 0;
+}
+
+int cuLibraryLoadFromFile(
+    void **library,
+    const char *fileName,
+    void *jitOptions,
+    void **jitOptionsValues,
+    unsigned int numJitOptions,
+    void *libraryOptions,
+    void **libraryOptionValues,
+    unsigned int numLibraryOptions
+) {
+    (void)jitOptions; (void)jitOptionsValues; (void)numJitOptions;
+    (void)libraryOptions; (void)libraryOptionValues; (void)numLibraryOptions;
+    if (library) *library = (void *)0x2222;
+    printf("REAL cuLibraryLoadFromFile:%s\n", fileName ? fileName : "(null)");
+    return 0;
+}
+
+int cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags) {
+    (void)cudaVersion; (void)flags;
+    if (!symbol || !pfn) return 1;
+    if (strcmp(symbol, "cuModuleLoad") == 0) {
+        *pfn = (void *)cuModuleLoad;
+        return 0;
+    }
+    if (strcmp(symbol, "cuLibraryLoadFromFile") == 0) {
+        *pfn = (void *)cuLibraryLoadFromFile;
+        return 0;
+    }
+    return 1;
+}
+
+int cuGetProcAddress_v2(
+    const char *symbol,
+    void **pfn,
+    int cudaVersion,
+    uint64_t flags,
+    int *symbolStatus
+) {
+    if (symbolStatus) *symbolStatus = 0;
+    return cuGetProcAddress(symbol, pfn, cudaVersion, flags);
+}
+""",
+        encoding="utf-8",
+    )
+
+    harness_c.write_text(
+        r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern int cuModuleLoad(void **module, const char *fname);
+extern int cuLibraryLoadFromFile(
+    void **library,
+    const char *fileName,
+    void *jitOptions,
+    void **jitOptionsValues,
+    unsigned int numJitOptions,
+    void *libraryOptions,
+    void **libraryOptionValues,
+    unsigned int numLibraryOptions
+);
+extern int cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags);
+extern int cuGetProcAddress_v2(
+    const char *symbol,
+    void **pfn,
+    int cudaVersion,
+    uint64_t flags,
+    int *symbolStatus
+);
+
+typedef int (*fn_mod_load_t)(void **, const char *);
+typedef int (*fn_lib_load_t)(void **, const char *, void *, void **, unsigned int, void *, void **, unsigned int);
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    const char *mode = argv[1];
+    const char *path = argv[2];
+    void *handle = NULL;
+    if (strcmp(mode, "mod") == 0) {
+        return cuModuleLoad(&handle, path);
+    }
+    if (strcmp(mode, "lib") == 0) {
+        return cuLibraryLoadFromFile(&handle, path, NULL, NULL, 0, NULL, NULL, 0);
+    }
+    if (strcmp(mode, "gpa_mod") == 0) {
+        void *pfn = NULL;
+        if (cuGetProcAddress("cuModuleLoad", &pfn, 12000, 0) != 0 || !pfn) return 3;
+        fn_mod_load_t fn = NULL;
+        memcpy(&fn, &pfn, sizeof(fn));
+        return fn(&handle, path);
+    }
+    if (strcmp(mode, "gpa2_lib") == 0) {
+        void *pfn = NULL;
+        int st = -1;
+        if (cuGetProcAddress_v2("cuLibraryLoadFromFile", &pfn, 12000, 0, &st) != 0 || !pfn) return 4;
+        fn_lib_load_t fn = NULL;
+        memcpy(&fn, &pfn, sizeof(fn));
+        return fn(&handle, path, NULL, NULL, 0, NULL, NULL, 0);
+    }
+    return 5;
+}
+""",
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        ["gcc", "-std=c11", "-O2", "-shared", "-fPIC", "-o", str(mock_so), str(mock_c)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        [
+            "gcc",
+            "-std=c11",
+            "-O2",
+            "-o",
+            str(harness_bin),
+            str(harness_c),
+            f"-L{tmp_path}",
+            "-lmock_cuda",
+            f"-Wl,-rpath,{tmp_path}",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    orig_cubin = make_minimal_cubin(0x0600_7802, b"\x11" * 64)
+    opt_cubin = make_minimal_cubin(0x0600_7802, b"\x22" * 80)
+    orig_fb = make_fatbin_container([(FATBIN_KIND_ELF, 120, orig_cubin, 0, 0)])
+    opt_fb = make_fatbin_container([(FATBIN_KIND_ELF, 120, opt_cubin, 0, 0)])
+
+    orig_sha = hashlib.sha256(orig_cubin).hexdigest()
+    orig_fb_sha = hashlib.sha256(orig_fb).hexdigest()
+
+    orig_cubin_path = tmp_path / "kernel.cubin"
+    orig_cubin_path.write_bytes(orig_cubin)
+    orig_fb_path = tmp_path / "kernel.fatbin"
+    orig_fb_path.write_bytes(orig_fb)
+    ptx_path = tmp_path / "kernel.ptx"
+    ptx_path.write_text(".version 8.8\n.target sm_120\n", encoding="utf-8")
+    empty_path = tmp_path / "empty.cubin"
+    empty_path.write_bytes(b"")
+
+    store_dir = tmp_path / "store"
+    store = ArtifactStore(store_dir)
+    entry_cubin = store.register(orig_cubin, opt_cubin, arch="sm_120", kernel_name="k_file")
+    entry_fb = store.register(orig_fb, opt_fb, arch="sm_120", kernel_name="k_fb")
+
+    def run_hook(mode_arg: str, target: Path, hook_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        for k in ("LD_PRELOAD", "SASSKIT_MODE", "SASSKIT_STORE", "SASSKIT_VERBOSE", "NVL_SASSKIT_MODE", "NVL_SASSKIT_STORE"):
+            env.pop(k, None)
+        env["LD_PRELOAD"] = str(HOOK_SO)
+        env.update(hook_env)
+        return subprocess.run(
+            [str(harness_bin), mode_arg, str(target)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Record mode: cuModuleLoad (cubin) and cuLibraryLoadFromFile (fatbin)
+    p_rec_mod = run_hook("mod", orig_cubin_path, {"SASSKIT_MODE": "record", "SASSKIT_STORE": str(store_dir), "SASSKIT_VERBOSE": "1"})
+    assert p_rec_mod.returncode == 0, p_rec_mod.stderr
+    assert p_rec_mod.stdout.strip() == f"REAL cuModuleLoad:{orig_cubin_path}"
+    assert (store_dir / "captured" / f"{orig_sha}.cubin").read_bytes() == orig_cubin
+
+    p_rec_lib = run_hook("lib", orig_fb_path, {"SASSKIT_MODE": "record", "SASSKIT_STORE": str(store_dir), "SASSKIT_VERBOSE": "1"})
+    assert p_rec_lib.returncode == 0, p_rec_lib.stderr
+    assert p_rec_lib.stdout.strip() == f"REAL cuLibraryLoadFromFile:{orig_fb_path}"
+    assert (store_dir / "captured" / f"{orig_fb_sha}.cubin").read_bytes() == orig_fb
+
+    events = [json.loads(ln) for ln in (store_dir / "captured" / "events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [e["api"] for e in events] == ["cuModuleLoad", "cuLibraryLoadFromFile"]
+    assert [e["sha256"] for e in events] == [orig_sha, orig_fb_sha]
+
+    # 2. Apply mode: direct calls + cuGetProcAddress / cuGetProcAddress_v2 overrides!
+    expected_opt_cubin_path = store_dir / entry_cubin.rel_path
+    expected_opt_fb_path = store_dir / entry_fb.rel_path
+
+    p_app_mod = run_hook("mod", orig_cubin_path, {"SASSKIT_MODE": "apply", "SASSKIT_STORE": str(store_dir), "SASSKIT_VERBOSE": "1"})
+    assert p_app_mod.returncode == 0, p_app_mod.stderr
+    assert p_app_mod.stdout.strip() == f"REAL cuModuleLoad:{expected_opt_cubin_path}"
+    assert "[sasskit_hook] apply: api=cuModuleLoad" in p_app_mod.stderr
+
+    p_app_lib = run_hook("lib", orig_fb_path, {"SASSKIT_MODE": "apply", "SASSKIT_STORE": str(store_dir), "SASSKIT_VERBOSE": "1"})
+    assert p_app_lib.returncode == 0, p_app_lib.stderr
+    assert p_app_lib.stdout.strip() == f"REAL cuLibraryLoadFromFile:{expected_opt_fb_path}"
+    assert "[sasskit_hook] apply: api=cuLibraryLoadFromFile" in p_app_lib.stderr
+
+    p_gpa_mod = run_hook("gpa_mod", orig_cubin_path, {"SASSKIT_MODE": "apply", "SASSKIT_STORE": str(store_dir)})
+    assert p_gpa_mod.returncode == 0, p_gpa_mod.stderr
+    assert p_gpa_mod.stdout.strip() == f"REAL cuModuleLoad:{expected_opt_cubin_path}"
+
+    p_gpa2_lib = run_hook("gpa2_lib", orig_fb_path, {"SASSKIT_MODE": "apply", "SASSKIT_STORE": str(store_dir)})
+    assert p_gpa2_lib.returncode == 0, p_gpa2_lib.stderr
+    assert p_gpa2_lib.stdout.strip() == f"REAL cuLibraryLoadFromFile:{expected_opt_fb_path}"
+
+    applied = store.list_applied_events()
+    assert len(applied) == 4
+    assert [a["api"] for a in applied] == [
+        "cuModuleLoad",
+        "cuLibraryLoadFromFile",
+        "cuModuleLoad",
+        "cuLibraryLoadFromFile",
+    ]
+
+    # 3. Fail-safe edge cases: PTX text, empty file, directory -> passed untouched!
+    for passthrough_path in (ptx_path, empty_path, tmp_path):
+        p_pt = run_hook("mod", passthrough_path, {"SASSKIT_MODE": "record", "SASSKIT_STORE": str(store_dir)})
+        assert p_pt.returncode == 0
+        assert p_pt.stdout.strip() == f"REAL cuModuleLoad:{passthrough_path}"
+
+    # 4. Fail-safe apply on missing/unreadable replacement -> passes original untouched!
+    bad_store = tmp_path / "bad_file_store"
+    bad_store.mkdir()
+    (bad_store / "index.tsv").write_text(f"{orig_sha}\tsm_120\t0\tblobs/missing.cubin\n", encoding="utf-8")
+    p_miss = run_hook("mod", orig_cubin_path, {"SASSKIT_MODE": "apply", "SASSKIT_STORE": str(bad_store), "SASSKIT_VERBOSE": "1"})
+    assert p_miss.returncode == 0
+    assert p_miss.stdout.strip() == f"REAL cuModuleLoad:{orig_cubin_path}"
+    assert "passing original" in p_miss.stderr
 
 
 # ---------------------------------------------------------------------------

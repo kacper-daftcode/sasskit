@@ -389,9 +389,20 @@ class CubitBridge:
             cost_path = found
         return list(self._require("prof_cubin")(str(cubin_path), str(cost_path)))
 
-    def ra_full(self, sass_text: str, *, arch: str | None = None) -> tuple[str, list[dict[str, Any]]]:
+    def ra_full(
+        self,
+        sass_text: str,
+        *,
+        arch: str | None = None,
+        target: str | None = None,
+        no_share: bool = False,
+    ) -> tuple[str, list[dict[str, Any]]]:
         self._auto_select_for_arch(arch)
-        out_text, reports = self._require("ra_full")(sass_text)
+        fn = self._require("ra_full")
+        if target is not None or no_share:
+            out_text, reports = fn(sass_text, target=target, no_share=no_share)
+        else:
+            out_text, reports = fn(sass_text)
         return str(out_text), list(reports)
 
     def sched_run(

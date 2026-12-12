@@ -10,7 +10,7 @@
 - **4-Gate Certified Tuning (`SM120` RTX PRO 6000):** End-to-end Gate 0 (assemble) → Gate 1 (`legality_diff == 0` + `roundtrip_strict`) → Gate 2 (cost-model triage) → Gate 3 (counter-ordered 15-rep AB/BA with 128 MiB cold-L2 flush & >250 µs VRM warmup) achieved **15/15 AB/BA wins (+61.9%, 2.62×)** with **0 bit diffs** and 3× deterministic SHA-256 parity.
 - **Zero-Code Runtime Hot-Swap (`libsasskit_hook.so` on `SM120`):** Pure C11 `LD_PRELOAD` interceptor (`-Wall -Wextra -Werror`, built-in FIPS-180-4 SHA-256, zero external deps) verified live on RTX PRO 6000 capturing unmodified cubins in `record` mode and transparently swapping replacements in memory in `apply` mode with zero disk edits.
 - **Production SASS Rewriting & MegaVM `.nvlop` Factory:** Live `reuse-inject` + `l2-policy:evict-first` (`UR6:UR7 = 0x12f00000`) applied 166 `.reuse` + 17 `evict-first` sites on `attention_v43b.frozen.sass` with **0 rollbacks**; live `NvlopFixer` repaired V1–V6 violations against compiled `nvl-verify --daemon` and produced verified Ed25519 `.nvlop` packages.
-- **110 / 110 tests passing** across offline, live `cubit`, live `nvl-verify`, live SM120 GPU, and full 9-subcommand CLI end-to-end suites.
+- **113 / 113 tests passing** across offline, live `cubit`, live `nvl-verify`, live SM120 GPU, and full 9-subcommand CLI end-to-end suites.
 
 ## Ecosystem Architecture
 
@@ -73,7 +73,7 @@ uv pip install -e ".[compression]"
 
 ### Building `libsasskit_hook.so`
 
-`csrc/libsasskit_hook.c` is a standalone C11 `LD_PRELOAD` CUDA Driver API interceptor (`cuModuleLoadData*`, `cuModuleLoadFatBinary`, `cuLibraryLoadData`, `cuGetProcAddress*`) with built-in FIPS-180-4 SHA-256 and zero external library dependencies beyond `-ldl -lpthread`:
+`csrc/libsasskit_hook.c` is a standalone C11 `LD_PRELOAD` CUDA Driver API interceptor (`cuModuleLoad`, `cuModuleLoadData*`, `cuModuleLoadFatBinary`, `cuLibraryLoadData`, `cuLibraryLoadFromFile`, `cuGetProcAddress*`) with built-in FIPS-180-4 SHA-256 and zero external library dependencies beyond `-ldl -lpthread`:
 
 ```bash
 make -C csrc

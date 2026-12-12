@@ -44,11 +44,30 @@ from sasskit.rewrite.pipeline import (
 
 _IMM_OR_RZ_RE = re.compile(r"^(?:RZ|0x[0-9a-fA-F]+|-?\d+)$", re.IGNORECASE)
 _GRANULE = 8
+_SHADOW_REGS = 2  # SM120 BUG-040: declared EIATTR_REGCOUNT N exposes R0..R(N-3)
 
 
 def _granule_of(regcount: int, granule: int = _GRANULE) -> int:
     val = max(1, regcount)
     return ((val + granule - 1) // granule) * granule
+
+
+def _needed_regcount_for_watermark(watermark: int, arch: str, granule: int = _GRANULE) -> int:
+    """Compute legal EIATTR_REGCOUNT granule for ``watermark`` live GPRs (R0..R{watermark-1})."""
+    shadow = _SHADOW_REGS if arch in ("sm_120", "sm_121a", "sm120", "sm121a") else _SHADOW_REGS
+    return _granule_of(max(1, watermark) + shadow, granule)
+
+
+def _update_reg_range_directive(sass_text: str, watermark: int) -> str:
+    """Keep `.reg R0-R<max>` consistent with a tightened allocation."""
+    max_r = max(0, watermark - 1)
+    return re.sub(
+        r"^(\s*\.reg\s+R0-R)\d+\b",
+        rf"\g<1>{max_r}",
+        sass_text,
+        count=1,
+        flags=re.MULTILINE,
+    )
 
 
 def _count_spills(sass_text: str, arch: str) -> int:
@@ -222,22 +241,33 @@ class RegRescuePass:
     def __init__(self, *, bridge: CubitBridge | None = None) -> None:
         self.bridge = bridge
 
-    def _run_ra(self, sass_text: str, kernel_name: str, arch: str) -> tuple[str, int] | None:
+    def _run_ra(self, sass_text: str, kernel_name: str, arch: str) -> tuple[str, int, int | None] | None:
         if self.bridge is None or not self.bridge.has_func("ra_full"):
             return None
+        ra_target = "sm120" if arch in ("sm_120", "sm_121a") else None
         try:
-            out_text, reports = self.bridge.ra_full(sass_text, arch=arch)
+            out_text, reports = self.bridge.ra_full(sass_text, arch=arch, target=ra_target)
         except Exception:
-            return None
+            if ra_target is not None:
+                try:
+                    out_text, reports = self.bridge.ra_full(sass_text, arch=arch)
+                except Exception:
+                    return None
+            else:
+                return None
         for rep in reports:
             if rep.get("name") == kernel_name or len(reports) == 1:
                 full = rep.get("full")
                 if isinstance(full, dict) and full.get("r_watermark") is not None:
-                    return out_text, int(full["r_watermark"])
+                    rc = int(rep["regcount"]) if rep.get("regcount") is not None else None
+                    return out_text, int(full["r_watermark"]), rc
         return None
 
     def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
         if kernel.regcount is None or not kernel.insns:
+            return []
+        # Fail closed when opaque __raw__ words exist: RA cannot rename registers inside raw words
+        if "__raw__" in kernel.raw_text:
             return []
 
         orig_rc = kernel.regcount
@@ -248,8 +278,8 @@ class RegRescuePass:
         # Step A probe: try direct cubit.ra_full
         ra_res = self._run_ra(kernel.raw_text, kernel.name, kernel.arch)
         if ra_res is not None:
-            _out_text, watermark = ra_res
-            new_granule = _granule_of(watermark, _GRANULE)
+            _out_text, watermark, _ra_rc = ra_res
+            new_granule = _needed_regcount_for_watermark(watermark, kernel.arch)
             if new_granule <= orig_granule - _GRANULE and new_granule < orig_rc:
                 return [
                     Site(
@@ -273,19 +303,21 @@ class RegRescuePass:
         else:
             _li, _lo, effective_peak = compute_gpr_liveness(kernel)
 
-        # Step B probe: when peak is 1..3 regs above a lower granule boundary, try rematerialization
-        excess = effective_peak % _GRANULE
+        # Step B probe: when peak + shadow is 1..3 regs above a lower granule boundary, try rematerialization
+        eff_with_shadow = effective_peak + _SHADOW_REGS
+        excess = eff_with_shadow % _GRANULE
         if 1 <= excess <= 3:
-            target_granule = effective_peak - excess
+            target_granule = eff_with_shadow - excess
+            target_live = target_granule - _SHADOW_REGS
             if target_granule >= _GRANULE and target_granule <= orig_granule - _GRANULE and target_granule < orig_rc:
-                cands = _find_remat_candidates(kernel, target_granule)
+                cands = _find_remat_candidates(kernel, target_live)
                 if cands:
                     return [
                         Site(
                             insn_idx=int(cands[0]["def_idx"]),
                             end_idx=int(cands[0]["use_idx"]) + 1,
                             detail=(
-                                f"Step B (remat + ra_full): peak={effective_peak} is {excess} reg(s) "
+                                f"Step B (remat + ra_full): peak={effective_peak} (+2 shadow) is {excess} reg(s) "
                                 f"above granule {target_granule}; {len(cands)} MOV-imm sink candidate(s)."
                             ),
                             metadata={
@@ -330,8 +362,8 @@ class RegRescuePass:
                     sass_text=kernel.raw_text,
                     detail="cubit.ra_full unavailable or declined allocation.",
                 )
-            ra_sass, watermark = ra_res
-            new_granule = _granule_of(watermark, _GRANULE)
+            ra_sass, watermark, _ra_rc = ra_res
+            new_granule = _needed_regcount_for_watermark(watermark, kernel.arch)
             if new_granule > orig_granule - _GRANULE or new_granule >= orig_rc:
                 return RewriteResult(
                     pass_name=self.name,
@@ -339,7 +371,7 @@ class RegRescuePass:
                     sites_found=len(sites),
                     sites_applied=0,
                     sass_text=kernel.raw_text,
-                    detail=f"Step A did not drop a full 8-reg granule (watermark={watermark}, orig={orig_rc}).",
+                    detail=f"Step A did not drop a full 8-reg granule (watermark={watermark}, needed={new_granule}, orig={orig_rc}).",
                 )
             if _count_spills(ra_sass, kernel.arch) > orig_spills:
                 return RewriteResult(
@@ -350,7 +382,7 @@ class RegRescuePass:
                     sass_text=kernel.raw_text,
                     detail="Refused: reallocation increased LDL/STL spills (COM-002 guard).",
                 )
-            final_sass = update_regcount_directive(ra_sass, new_granule)
+            final_sass = update_regcount_directive(_update_reg_range_directive(ra_sass, watermark), new_granule)
             return RewriteResult(
                 pass_name=self.name,
                 applied=True,
@@ -377,15 +409,17 @@ class RegRescuePass:
 
             ra_res = self._run_ra(remat_sass, kernel.name, kernel.arch)
             if ra_res is not None:
-                ra_sass, watermark = ra_res
-                new_granule = _granule_of(watermark, _GRANULE)
+                ra_sass, watermark, _ra_rc = ra_res
+                new_granule = _needed_regcount_for_watermark(watermark, kernel.arch)
                 if (
                     new_granule <= target_granule
                     and new_granule <= orig_granule - _GRANULE
                     and new_granule < orig_rc
                     and _count_spills(ra_sass, kernel.arch) <= orig_spills
                 ):
-                    final_sass = update_regcount_directive(ra_sass, new_granule)
+                    final_sass = update_regcount_directive(
+                        _update_reg_range_directive(ra_sass, watermark), new_granule
+                    )
                     return RewriteResult(
                         pass_name=self.name,
                         applied=True,
@@ -402,9 +436,11 @@ class RegRescuePass:
                 remat_kernels = parse_frozen_sass(remat_sass, arch=kernel.arch)
                 if remat_kernels:
                     _li, _lo, new_peak = compute_gpr_liveness(remat_kernels[0])
-                    new_granule = _granule_of(new_peak, _GRANULE)
+                    new_granule = _needed_regcount_for_watermark(new_peak, kernel.arch)
                     if new_granule <= orig_granule - _GRANULE and new_granule < orig_rc:
-                        final_sass = update_regcount_directive(remat_sass, new_granule)
+                        final_sass = update_regcount_directive(
+                            _update_reg_range_directive(remat_sass, new_peak), new_granule
+                        )
                         return RewriteResult(
                             pass_name=self.name,
                             applied=True,

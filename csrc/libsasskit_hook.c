@@ -32,6 +32,7 @@ typedef void *CUmodule;
 #define FATBIN_WRAPPER_MAGIC_U32 0x466243B1U
 #define SHT_NOBITS_U32 8U
 #define MAX_IMAGE_SIZE_U64 ((uint64_t)1U << 31) /* 2 GiB safety cap */
+#define MAX_FILE_LOAD_SIZE_U64 ((uint64_t)256U * 1024U * 1024U) /* 256 MiB file-load safety cap */
 
 typedef struct {
     uint32_t magic;
@@ -40,6 +41,7 @@ typedef struct {
     void *filename_or_fatbins;
 } sasskit_fatbin_wrapper_t;
 
+typedef CUresult (*fn_cuModuleLoad_t)(CUmodule *module, const char *fname);
 typedef CUresult (*fn_cuModuleLoadData_t)(CUmodule *module, const void *image);
 typedef CUresult (*fn_cuModuleLoadDataEx_t)(
     CUmodule *module,
@@ -52,6 +54,16 @@ typedef CUresult (*fn_cuModuleLoadFatBinary_t)(CUmodule *module, const void *fat
 typedef CUresult (*fn_cuLibraryLoadData_t)(
     void *library,
     const void *code,
+    void *jitOptions,
+    void **jitOptionsValues,
+    unsigned int numJitOptions,
+    void *libraryOptions,
+    void **libraryOptionValues,
+    unsigned int numLibraryOptions
+);
+typedef CUresult (*fn_cuLibraryLoadFromFile_t)(
+    void **library,
+    const char *fileName,
     void *jitOptions,
     void **jitOptionsValues,
     unsigned int numJitOptions,
@@ -74,6 +86,7 @@ typedef CUresult (*fn_cuGetProcAddress_v2_t)(
 );
 
 /* Forward declarations of exported hook functions */
+CUresult cuModuleLoad(CUmodule *module, const char *fname);
 CUresult cuModuleLoadData(CUmodule *module, const void *image);
 CUresult cuModuleLoadDataEx(
     CUmodule *module,
@@ -86,6 +99,16 @@ CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin);
 CUresult cuLibraryLoadData(
     void *library,
     const void *code,
+    void *jitOptions,
+    void **jitOptionsValues,
+    unsigned int numJitOptions,
+    void *libraryOptions,
+    void **libraryOptionValues,
+    unsigned int numLibraryOptions
+);
+CUresult cuLibraryLoadFromFile(
+    void **library,
+    const char *fileName,
     void *jitOptions,
     void **jitOptionsValues,
     unsigned int numJitOptions,
@@ -549,10 +572,12 @@ static size_t g_entry_count = 0;
 static size_t g_entry_cap = 0;
 
 static void *g_libcuda_handle = NULL;
+static fn_cuModuleLoad_t g_real_cuModuleLoad = NULL;
 static fn_cuModuleLoadData_t g_real_cuModuleLoadData = NULL;
 static fn_cuModuleLoadDataEx_t g_real_cuModuleLoadDataEx = NULL;
 static fn_cuModuleLoadFatBinary_t g_real_cuModuleLoadFatBinary = NULL;
 static fn_cuLibraryLoadData_t g_real_cuLibraryLoadData = NULL;
+static fn_cuLibraryLoadFromFile_t g_real_cuLibraryLoadFromFile = NULL;
 static fn_cuGetProcAddress_t g_real_cuGetProcAddress = NULL;
 static fn_cuGetProcAddress_v2_t g_real_cuGetProcAddress_v2 = NULL;
 
@@ -914,7 +939,12 @@ static void handle_record(const char *api_name, const image_info_t *info) {
     }
 }
 
-static bool read_file_exact(const char *path, uint8_t **out_buf, size_t *out_size) {
+static bool read_file_capped(
+    const char *path,
+    uint64_t max_bytes,
+    uint8_t **out_buf,
+    size_t *out_size
+) {
     *out_buf = NULL;
     *out_size = 0;
 
@@ -925,7 +955,7 @@ static bool read_file_exact(const char *path, uint8_t **out_buf, size_t *out_siz
 
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        (uint64_t)st.st_size > MAX_IMAGE_SIZE_U64) {
+        (uint64_t)st.st_size > max_bytes || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
         close(fd);
         return false;
     }
@@ -963,6 +993,10 @@ static bool read_file_exact(const char *path, uint8_t **out_buf, size_t *out_siz
     *out_buf = buf;
     *out_size = sz;
     return true;
+}
+
+static bool read_file_exact(const char *path, uint8_t **out_buf, size_t *out_size) {
+    return read_file_capped(path, MAX_IMAGE_SIZE_U64, out_buf, out_size);
 }
 
 static index_entry_t *find_index_entry_locked(const char orig_sha[65]) {
@@ -1139,9 +1173,169 @@ static const void *intercept_image(
     return orig_image;
 }
 
+static const char *sasskit_handle_file_load(
+    const char *api,
+    const char *fname,
+    char *out_path,
+    size_t out_path_sz
+) {
+    if (fname == NULL || fname[0] == '\0' || out_path == NULL || out_path_sz == 0U) {
+        return fname;
+    }
+
+    hook_mode_t mode = get_hook_mode();
+    if (mode == HOOK_MODE_OFF) {
+        return fname;
+    }
+
+    uint8_t *buf = NULL;
+    size_t file_size = 0;
+    if (!read_file_capped(fname, MAX_FILE_LOAD_SIZE_U64, &buf, &file_size)) {
+        return fname;
+    }
+
+    if (file_size < 4U) {
+        free(buf);
+        return fname;
+    }
+
+    bool is_elf = (buf[0] == 0x7fU && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F');
+    bool is_fatbin = (read_u32_le(buf) == FATBIN_MAGIC_U32);
+    if (!is_elf && !is_fatbin) {
+        free(buf);
+        return fname;
+    }
+
+    if (mode == HOOK_MODE_RECORD) {
+        image_info_t info;
+        info.kind = is_elf ? IMG_ELF64 : IMG_FATBIN;
+        info.bytes = buf;
+        info.size = file_size;
+        handle_record(api, &info);
+        free(buf);
+        return fname;
+    }
+
+    if (mode == HOOK_MODE_APPLY) {
+        char orig_sha[65];
+        sha256_hex(buf, file_size, orig_sha);
+        free(buf);
+        buf = NULL;
+
+        char full_path[PATH_MAX];
+        char rel_copy[PATH_MAX];
+        char applied_path[PATH_MAX];
+        full_path[0] = '\0';
+        rel_copy[0] = '\0';
+        applied_path[0] = '\0';
+        bool verbose = false;
+        bool matched = false;
+
+        pthread_mutex_lock(&g_mutex);
+        verbose = g_verbose;
+        index_entry_t *e = find_index_entry_locked(orig_sha);
+        if (e != NULL && !e->load_failed) {
+            int n = snprintf(full_path, sizeof(full_path), "%s/%s", g_store_dir, e->rel_path);
+            if (n > 0 && (size_t)n < sizeof(full_path) && (size_t)n < out_path_sz) {
+                int nr = snprintf(rel_copy, sizeof(rel_copy), "%s", e->rel_path);
+                if (nr < 0 || (size_t)nr >= sizeof(rel_copy)) {
+                    rel_copy[0] = '\0';
+                }
+                int na = snprintf(applied_path, sizeof(applied_path), "%s/applied_events.jsonl", g_store_dir);
+                if (na <= 0 || (size_t)na >= sizeof(applied_path)) {
+                    applied_path[0] = '\0';
+                }
+                matched = true;
+            }
+        }
+        pthread_mutex_unlock(&g_mutex);
+
+        if (!matched) {
+            return fname;
+        }
+
+        struct stat st;
+        uint8_t *repl_buf = NULL;
+        size_t repl_size = 0;
+        bool valid = (access(full_path, R_OK) == 0 &&
+                      stat(full_path, &st) == 0 &&
+                      S_ISREG(st.st_mode) &&
+                      st.st_size > 0 &&
+                      read_file_capped(full_path, MAX_FILE_LOAD_SIZE_U64, &repl_buf, &repl_size) &&
+                      validate_loaded_replacement(repl_buf, repl_size));
+        free(repl_buf);
+
+        if (!valid) {
+            if (verbose) {
+                fprintf(stderr,
+                        "[sasskit_hook] apply: invalid/unreadable replacement %s; passing original %s\n",
+                        full_path, fname);
+            }
+            return fname;
+        }
+
+        size_t path_len = strlen(full_path);
+        if (path_len + 1U > out_path_sz) {
+            return fname;
+        }
+        memcpy(out_path, full_path, path_len + 1U);
+
+        if (applied_path[0] != '\0') {
+            char line[768];
+            int ln = snprintf(
+                line,
+                sizeof(line),
+                "{\"ts_ns\":%" PRIu64 ",\"pid\":%d,\"api\":\"%s\",\"orig_sha256\":\"%s\","
+                "\"opt_path\":\"%s\",\"orig_size\":%zu,\"opt_size\":%zu}\n",
+                now_ns(),
+                (int)getpid(),
+                api,
+                orig_sha,
+                rel_copy,
+                file_size,
+                repl_size
+            );
+            if (ln > 0 && (size_t)ln < sizeof(line)) {
+                append_jsonl_line(applied_path, line, (size_t)ln);
+            }
+        }
+
+        if (verbose) {
+            fprintf(stderr,
+                    "[sasskit_hook] apply: api=%s orig_sha256=%s -> %s (%zu -> %zu bytes)\n",
+                    api, orig_sha, rel_copy, file_size, repl_size);
+        }
+
+        return out_path;
+    }
+
+    free(buf);
+    return fname;
+}
+
 /* =========================================================================
  * Exported CUDA Driver API Hook Entrypoints
  * ========================================================================= */
+
+CUresult cuModuleLoad(CUmodule *module, const char *fname) {
+    pthread_mutex_lock(&g_mutex);
+    if (g_real_cuModuleLoad == NULL) {
+        void *sym = resolve_real_sym_locked("cuModuleLoad");
+        memcpy(&g_real_cuModuleLoad, &sym, sizeof(g_real_cuModuleLoad));
+    }
+    fn_cuModuleLoad_t real_fn = g_real_cuModuleLoad;
+    pthread_mutex_unlock(&g_mutex);
+
+    if (real_fn == NULL) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+
+    char repl_path[PATH_MAX];
+    const char *effective = sasskit_handle_file_load(
+        "cuModuleLoad", fname, repl_path, sizeof(repl_path)
+    );
+    return real_fn(module, effective);
+}
 
 CUresult cuModuleLoadData(CUmodule *module, const void *image) {
     pthread_mutex_lock(&g_mutex);
@@ -1250,11 +1444,52 @@ CUresult cuLibraryLoadData(
     );
 }
 
+CUresult cuLibraryLoadFromFile(
+    void **library,
+    const char *fileName,
+    void *jitOptions,
+    void **jitOptionsValues,
+    unsigned int numJitOptions,
+    void *libraryOptions,
+    void **libraryOptionValues,
+    unsigned int numLibraryOptions
+) {
+    pthread_mutex_lock(&g_mutex);
+    if (g_real_cuLibraryLoadFromFile == NULL) {
+        void *sym = resolve_real_sym_locked("cuLibraryLoadFromFile");
+        memcpy(&g_real_cuLibraryLoadFromFile, &sym, sizeof(g_real_cuLibraryLoadFromFile));
+    }
+    fn_cuLibraryLoadFromFile_t real_fn = g_real_cuLibraryLoadFromFile;
+    pthread_mutex_unlock(&g_mutex);
+
+    if (real_fn == NULL) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+
+    char repl_path[PATH_MAX];
+    const char *effective = sasskit_handle_file_load(
+        "cuLibraryLoadFromFile", fileName, repl_path, sizeof(repl_path)
+    );
+    return real_fn(
+        library,
+        effective,
+        jitOptions,
+        jitOptionsValues,
+        numJitOptions,
+        libraryOptions,
+        libraryOptionValues,
+        numLibraryOptions
+    );
+}
+
 static void maybe_override_proc_address(const char *symbol, void **pfn) {
     if (symbol == NULL || pfn == NULL || *pfn == NULL) {
         return;
     }
-    if (strcmp(symbol, "cuModuleLoadData") == 0) {
+    if (strcmp(symbol, "cuModuleLoad") == 0) {
+        fn_cuModuleLoad_t fn = cuModuleLoad;
+        memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "cuModuleLoadData") == 0) {
         fn_cuModuleLoadData_t fn = cuModuleLoadData;
         memcpy(pfn, &fn, sizeof(*pfn));
     } else if (strcmp(symbol, "cuModuleLoadDataEx") == 0) {
@@ -1265,6 +1500,9 @@ static void maybe_override_proc_address(const char *symbol, void **pfn) {
         memcpy(pfn, &fn, sizeof(*pfn));
     } else if (strcmp(symbol, "cuLibraryLoadData") == 0) {
         fn_cuLibraryLoadData_t fn = cuLibraryLoadData;
+        memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "cuLibraryLoadFromFile") == 0) {
+        fn_cuLibraryLoadFromFile_t fn = cuLibraryLoadFromFile;
         memcpy(pfn, &fn, sizeof(*pfn));
     }
 }

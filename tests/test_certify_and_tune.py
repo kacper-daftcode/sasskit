@@ -374,6 +374,138 @@ def test_funnel_gate1_rejects_injected_hazards() -> None:
     assert cert_cfg.gates[0].ok is False
 
 
+def test_funnel_gate1_opaque_raw_fail_closed_and_portfolio_guard(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Gate 1 MUST fail closed on barrier/order changes when opaque __raw__ words are present,
+    while still permitting non-barrier rewrites (e.g. .reuse or stall-only tweaks).
+    """
+    import logging
+
+    bridge = CubitBridge()
+    bridge.select_table("sm_120")
+
+    seed_sass = (
+        ".entry raw_guard_kernel\n"
+        "    .reg R0-R15\n"
+        "    .param ptr out offset=0x0\n"
+        "    [B------:R-:W3:Y:S02] S2R R0, SR_TID.X ;\n"
+        "    [B---3--:R-:W-:Y:S01] FFMA R4, R0, R1, R4 ;\n"
+        "    [B------:R-:W-:Y:S01] FFMA R5, R0, R2, R5 ;\n"
+        "    __raw__0x008fc8000006000b0000000c0c0b7223 ;\n"
+        "    [B------:R-:W-:Y:S05] EXIT ;\n"
+        ".endentry\n"
+    )
+    seed_cubin, _ = bridge.asm_standalone(seed_sass, arch="sm_120")
+    seed_frozen = bridge.disassemble_frozen(seed_cubin, kernel="raw_guard_kernel", arch="sm_120")[
+        "raw_guard_kernel"
+    ]
+    funnel = CertificationFunnel(bridge, seed_cubin, seed_frozen, "raw_guard_kernel", "sm_120")
+
+    expected_detail = (
+        "opaque __raw__ instructions present: scoreboard/barrier reallocation "
+        "forbidden (only non-barrier rewrites like reuse-inject are safe)"
+    )
+
+    # 1. Barrier reallocation (W3 -> W0, B3 -> B0): cubit legality_diff thinks clean,
+    #    but Gate 1 MUST FAIL CLOSED!
+    bad_bar_sass = seed_frozen.replace("[B------:R-:W3:Y:S02]", "[B------:R-:W0:Y:S02]").replace(
+        "[B---3--:R-:W-:Y:S01]", "[B0-----:R-:W-:Y:S01]"
+    )
+    g1_direct = funnel.gate1_legality(bad_bar_sass, None)
+    assert g1_direct.ok is False
+    assert g1_direct.detail == expected_detail
+    assert g1_direct.metrics["opaque_raw_barrier_change"] is True
+
+    cert_bar, cubin_bar = funnel.evaluate_cpu_gates(bad_bar_sass, standalone=True)
+    assert cert_bar.accepted is False
+    assert cubin_bar is None
+    assert cert_bar.gates[0].ok is True
+    assert cert_bar.gates[1].gate == "gate1_legality"
+    assert cert_bar.gates[1].ok is False
+    assert cert_bar.gates[1].detail == expected_detail
+    assert cert_bar.gates[1].metrics["opaque_raw_barrier_change"] is True
+
+    # 2. Reordering two instructions (even with identical barriers) MUST FAIL CLOSED
+    reordered_sass = seed_frozen.replace(
+        "    [B---3--:R-:W-:Y:S01] FFMA R4, R0, R1, R4 ;\n"
+        "    [B------:R-:W-:Y:S01] FFMA R5, R0, R2, R5 ;\n",
+        "    [B---3--:R-:W-:Y:S01] FFMA R5, R0, R2, R5 ;\n"
+        "    [B------:R-:W-:Y:S01] FFMA R4, R0, R1, R4 ;\n",
+    )
+    assert reordered_sass != seed_frozen
+    g1_reorder = funnel.gate1_legality(reordered_sass, None)
+    assert g1_reorder.ok is False
+    assert g1_reorder.metrics["opaque_raw_barrier_change"] is True
+
+    # 3. Non-barrier .reuse tweak ONLY -> PASSES Gate 1 and CPU gates!
+    reuse_sass = seed_frozen.replace("FFMA R4, R0, R1, R4", "FFMA R4, R0.reuse, R1, R4")
+    assert reuse_sass != seed_frozen
+    g1_reuse_direct = funnel.gate1_legality(reuse_sass, None)
+    assert g1_reuse_direct.ok is True, g1_reuse_direct.detail
+    assert g1_reuse_direct.metrics["opaque_raw_barrier_change"] is False
+
+    cert_reuse, cubin_reuse = funnel.evaluate_cpu_gates(reuse_sass, standalone=True)
+    assert cert_reuse.accepted is True, [g.detail for g in cert_reuse.gates]
+    assert cubin_reuse is not None
+    assert cert_reuse.gates[1].ok is True
+    assert cert_reuse.gates[1].metrics["opaque_raw_barrier_change"] is False
+    assert cert_reuse.gates[1].metrics["verdict"] == "clean"
+
+    # 4. Stall-only tweak (same barriers) -> PASSES Gate 1!
+    stall_sass = seed_frozen.replace("[B------:R-:W3:Y:S02] S2R", "[B------:R-:W3:Y:S03] S2R")
+    g1_stall = funnel.gate1_legality(stall_sass, None)
+    assert g1_stall.ok is True, g1_stall.detail
+    assert g1_stall.metrics["opaque_raw_barrier_change"] is False
+
+    # 5. Portfolio search on kernel containing __raw__: every entry runs through funnel,
+    #    barrier-reallocating configs are rejected fail-closed & logged cleanly!
+    from sasskit.tune.portfolio import PortfolioEntry
+
+    funnel.reset_seen()
+    entries = [
+        PortfolioEntry(
+            name="raw_sm120_sc_lower",
+            arch="sm_120",
+            config={
+                "sync_classes": True,
+                "wait_policy": True,
+                "sched2": True,
+                "sched2_lat": "sm120",
+                "sched2_memstall": "table",
+                "sched2_lower": True,
+            },
+            ra_mode="orig",
+        ),
+        PortfolioEntry(
+            name="raw_sm120_v5",
+            arch="sm_120",
+            config={
+                "sync_classes": True,
+                "wait_policy": True,
+                "sched2": True,
+                "sched2_lat": "sm120",
+                "sched2_memstall": "table",
+                "sched2_lower": True,
+                "sb_sm120": "v5",
+            },
+            ra_mode="orig",
+        ),
+    ]
+    with caplog.at_level(logging.INFO, logger="sasskit.tune.portfolio"):
+        cands = run_portfolio_search(
+            funnel,
+            seed_frozen,
+            "sm_120",
+            entries=entries,
+            max_workers=2,
+            standalone=True,
+        )
+    assert cands == []
+    assert any("Opaque __raw__" in rec.message for rec in caplog.records)
+    assert any("rejected at gate1_legality" in rec.message for rec in caplog.records)
+
+
 # ─────────────────────── 4. MercuryBridge Tests ───────────────────────
 
 

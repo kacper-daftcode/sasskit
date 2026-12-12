@@ -492,7 +492,7 @@ def _validate_length_changed_legality(
 
     pre_reuse = _reuse_violation_count(pre_rep)
     cand_reuse = _reuse_violation_count(cand_rep)
-    if strict_reuse_zero and cand_reuse > 0:
+    if strict_reuse_zero and pre_reuse == 0 and cand_reuse > 0:
         reasons.append(f"REUSE FLAG violations present ({cand_reuse})")
     elif cand_reuse > pre_reuse:
         reasons.append(f"REUSE FLAG violations increased {pre_reuse}->{cand_reuse}")
@@ -783,11 +783,16 @@ class RewritePipeline:
                 )
                 continue
 
-            # Strict REUSE FLAG enforcement
+            # Strict REUSE FLAG enforcement: never allow new violations beyond seed
+            # (when seed is clean at 0, candidate must remain strictly 0; when seed
+            # has pre-existing vendor/closed-source findings, candidate must not increase
+            # and legality_diff below enforces zero new finding keys).
             strict_reuse = p.name in ("reuse-inject", "coexec-polite")
             pre_reuse_bad = _reuse_violation_count(pre_rep)
             cand_reuse_bad = _reuse_violation_count(cand_rep)
-            if (strict_reuse and cand_reuse_bad > 0) or (cand_reuse_bad > pre_reuse_bad):
+            if (strict_reuse and pre_reuse_bad == 0 and cand_reuse_bad > 0) or (
+                cand_reuse_bad > pre_reuse_bad
+            ):
                 pass_results.append(
                     RewriteResult(
                         pass_name=res.pass_name or p.name,

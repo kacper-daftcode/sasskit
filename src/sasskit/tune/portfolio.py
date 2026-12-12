@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import logging
 import os
 import re
 import subprocess
@@ -14,6 +15,8 @@ from typing import Any
 from sasskit.audit.engine import SM103A_FAMILY, SM120_FAMILY, load_profile
 from sasskit.backend.cubit_bridge import CubitBridge, canonical_arch, table_spec_for_arch
 from sasskit.certify.funnel import CandidateCert, CertificationFunnel
+
+logger = logging.getLogger(__name__)
 
 _CTRL_PREFIX_RE = re.compile(r"\[B[0-5-]{6}:R[0-5-]:W[0-5-]:[Y-]:S\d{2}\]\s*")
 _INLINE_LABEL_RE = re.compile(r"^(\s*[A-Za-z_.][A-Za-z0-9_.$]*:\s*)(.+)$")
@@ -662,6 +665,15 @@ def run_portfolio_search(
     # Ensure ISA table is activated on main thread before parallel workers launch
     funnel.bridge.select_table(canon)
 
+    has_opaque_raw = "__raw__" in seed_sass.lower()
+    if has_opaque_raw:
+        logger.warning(
+            "Opaque __raw__ instructions detected in %s: running all portfolio candidates "
+            "through Gate 1 fail-closed barrier/order invariance guard (barrier-reallocating "
+            "candidates will be rejected).",
+            funnel.kernel_name,
+        )
+
     portfolio = (
         list(entries)
         if entries is not None
@@ -679,10 +691,12 @@ def run_portfolio_search(
         if e.ra_mode not in ra_cache:
             ra_cache[e.ra_mode] = _apply_ra_variant(funnel.bridge, unfrozen_base, e.ra_mode, canon)
 
-    def _eval_entry(entry: PortfolioEntry) -> PortfolioCandidate | None:
+    def _eval_entry(
+        entry: PortfolioEntry,
+    ) -> tuple[PortfolioCandidate | None, tuple[str, str, str, bool] | None]:
         cand_sass = ra_cache.get(entry.ra_mode)
         if cand_sass is None:
-            return None
+            return None, (entry.name, "ra_variant", f"RA mode {entry.ra_mode!r} unavailable", False)
         cfg = dict(entry.config)
         if cell_rows_path:
             cfg["cell_rows"] = cell_rows_path
@@ -698,30 +712,68 @@ def run_portfolio_search(
             deduplicate=True,
         )
         if not cert.accepted or cubin_bytes is None:
-            return None
+            failed = next((g for g in cert.gates if not g.ok), None)
+            if failed is not None:
+                return None, (
+                    entry.name,
+                    failed.gate,
+                    failed.detail,
+                    bool(failed.metrics.get("opaque_raw_barrier_change", False)),
+                )
+            return None, (entry.name, "unknown", "candidate rejected", False)
+
+        # Defense-in-depth fail-closed check for kernels containing opaque __raw__ words
+        if has_opaque_raw:
+            g1 = next((g for g in cert.gates if g.gate == "gate1_legality"), None)
+            if g1 is None or not g1.ok or g1.metrics.get("opaque_raw_barrier_change", False):
+                detail = g1.detail if g1 is not None else "missing gate1_legality result"
+                return None, (entry.name, "gate1_legality", detail, True)
+
         frozen = funnel.get_cached_frozen_sass(cert.text_sha256)
-        return PortfolioCandidate(
-            entry=entry,
-            cert=cert,
-            cubin_bytes=cubin_bytes,
-            sass_text=cand_sass,
-            frozen_sass=frozen,
+        return (
+            PortfolioCandidate(
+                entry=entry,
+                cert=cert,
+                cubin_bytes=cubin_bytes,
+                sass_text=cand_sass,
+                frozen_sass=frozen,
+            ),
+            None,
         )
 
     workers = max(1, min(int(max_workers), len(portfolio) or 1))
     passing: list[PortfolioCandidate] = []
+    rejections: list[tuple[str, str, str, bool]] = []
     if workers == 1:
         for entry in portfolio:
-            res = _eval_entry(entry)
+            res, rej = _eval_entry(entry)
             if res is not None:
                 passing.append(res)
+            elif rej is not None:
+                rejections.append(rej)
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [pool.submit(_eval_entry, entry) for entry in portfolio]
             for fut in concurrent.futures.as_completed(futs):
-                res = fut.result()
+                res, rej = fut.result()
                 if res is not None:
                     passing.append(res)
+                elif rej is not None:
+                    rejections.append(rej)
+
+    if has_opaque_raw and rejections:
+        raw_barrier_rejs = [r for r in rejections if r[3]]
+        for name, gate, detail, _is_raw_rej in sorted(rejections):
+            logger.info("Portfolio candidate %s rejected at %s: %s", name, gate, detail)
+        logger.warning(
+            "Opaque __raw__ guard for %s: %d/%d portfolio candidate(s) rejected "
+            "(%d for barrier/order changes), %d passed.",
+            funnel.kernel_name,
+            len(rejections),
+            len(portfolio),
+            len(raw_barrier_rejs),
+            len(passing),
+        )
 
     # Sort deterministically by lowest cost_cand, then entry name
     passing.sort(

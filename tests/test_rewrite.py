@@ -584,10 +584,10 @@ def test_reg_rescue_step_b_rematerialization_drops_granule() -> None:
     bridge = _live_bridge()
     pipe = RewritePipeline(bridge=bridge)
 
-    # 9 registers simultaneously live (peak_live_r == 9 -> 1 reg above 8-reg granule!):
-    # R10 is a cheap constant defined early and only used at the very end after R0..R7 are reduced.
-    # Step A alone sees watermark=9 (still granule 16).
-    # Step B sinks `MOV R10, 0x42 ;` right before its single use -> watermark drops to 8 -> granule 8!
+    # 7 registers simultaneously live (watermark=7, +2 SM120 BUG-040 shadow regs = 9 -> granule 16!).
+    # R10 is a cheap constant defined early and only used at the very end after R0..R5 are reduced.
+    # Step A alone sees watermark=7 (+2 shadow -> granule 16).
+    # Step B sinks `MOV R10, 0x42 ;` right before its single use -> watermark drops to 6 (+2 shadow = 8 -> granule 8!).
     sass = """.entry reg_remat_k
     .regcount 16
     [B------:R-:W-:Y:S06] MOV R10, 0x42 ;
@@ -597,20 +597,17 @@ def test_reg_rescue_step_b_rematerialization_drops_granule() -> None:
     [B------:R-:W-:Y:S06] MOV R3, 0x4 ;
     [B------:R-:W-:Y:S06] MOV R4, 0x5 ;
     [B------:R-:W-:Y:S06] MOV R5, 0x6 ;
-    [B------:R-:W-:Y:S06] MOV R6, 0x7 ;
-    [B------:R-:W-:Y:S06] MOV R7, 0x8 ;
     [B------:R-:W-:Y:S06] IADD3 R0, PT, PT, R0, R1, R2 ;
     [B------:R-:W-:Y:S06] IADD3 R3, PT, PT, R3, R4, R5 ;
-    [B------:R-:W-:Y:S06] IADD3 R6, PT, PT, R6, R7, R0 ;
-    [B------:R-:W-:Y:S06] IADD3 R0, PT, PT, R3, R6, R10 ;
+    [B------:R-:W-:Y:S06] IADD3 R0, PT, PT, R0, R3, R10 ;
     [B------:R-:W-:-:S05] EXIT ;
 .endentry
 """
     _assert_legality_clean(bridge, sass, "sm_120")
 
-    # Confirm Step A alone truly hits watermark == 9 (cannot drop below 16 without Step B!)
-    _ra_out, ra_reps = bridge.ra_full(sass, arch="sm_120")
-    assert ra_reps[0]["full"]["r_watermark"] == 9
+    # Confirm Step A alone truly hits watermark == 7 (+2 shadow = 9 -> still granule 16 without Step B!)
+    _ra_out, ra_reps = bridge.ra_full(sass, arch="sm_120", target="sm120")
+    assert ra_reps[0]["full"]["r_watermark"] == 7
 
     res = pipe.run(sass, ["reg-rescue"], arch="sm_120")
     r = res.pass_results[0]
@@ -618,8 +615,48 @@ def test_reg_rescue_step_b_rematerialization_drops_granule() -> None:
     assert r.rolled_back is False
     assert "Step B" in r.detail
     assert ".regcount 8" in res.final_sass
+    assert ".reg R0-R5" in res.final_sass
     assert "LDL" not in res.final_sass and "STL" not in res.final_sass
     _assert_legality_clean(bridge, res.final_sass, "sm_120")
+
+
+def test_reg_rescue_refuses_shadow_violation_and_opaque_raw() -> None:
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    # 8 non-rematerializable regs simultaneously live -> watermark=8; with +2 SM120 BUG-040 shadow regs (8+2=10),
+    # cannot legally fit in granule 8 -> must honestly refuse!
+    shadow_bound = """.entry reg_shadow_k
+    .regcount 16
+    [B------:R-:W0:Y:S06] S2R R0, SR_TID.X ;
+    [B0-----:R-:W-:Y:S06] IADD3 R1, PT, PT, R0, 0x1, RZ ;
+    [B------:R-:W-:Y:S06] IADD3 R2, PT, PT, R0, 0x2, RZ ;
+    [B------:R-:W-:Y:S06] IADD3 R3, PT, PT, R0, 0x3, RZ ;
+    [B------:R-:W-:Y:S06] IADD3 R4, PT, PT, R0, 0x4, RZ ;
+    [B------:R-:W-:Y:S06] IADD3 R5, PT, PT, R0, 0x5, RZ ;
+    [B------:R-:W-:Y:S06] IADD3 R6, PT, PT, R0, 0x6, RZ ;
+    [B------:R-:W-:Y:S06] IADD3 R7, PT, PT, R0, 0x7, RZ ;
+    [B------:R-:W-:Y:S06] IADD3 R0, PT, PT, R0, R1, R2 ;
+    [B------:R-:W-:Y:S06] IADD3 R3, PT, PT, R3, R4, R5 ;
+    [B------:R-:W-:Y:S06] IADD3 R0, PT, PT, R0, R3, R6 ;
+    [B------:R-:W-:Y:S06] IADD3 R0, PT, PT, R0, R7, RZ ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res_shadow = pipe.run(shadow_bound, ["reg-rescue"], arch="sm_120")
+    assert res_shadow.pass_results[0].applied is False
+    assert res_shadow.pass_results[0].rolled_back is False
+
+    # Opaque __raw__ words must also cause reg-rescue to refuse fail-closed
+    raw_k = """.entry reg_raw_k
+    .regcount 64
+    [B------:R-:W-:Y:S06] MOV R20, 0x1 ;
+    __raw__0x000fc8000006000b00000004040a7223 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res_raw = pipe.run(raw_k, ["reg-rescue"], arch="sm_120")
+    assert res_raw.pass_results[0].applied is False
 
 
 def test_reg_rescue_honest_refusal_when_already_minimal() -> None:
