@@ -54,7 +54,7 @@ def _run_cli(args: list[str], *, env_extra: dict[str, str] | None = None) -> sub
     """Execute the real installed `sasskit` CLI binary (or `python -m sasskit` fallback)."""
     cmd = [str(SASSKIT_BIN), *args] if SASSKIT_BIN.is_file() else [sys.executable, "-m", "sasskit", *args]
     env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = "0"
+    env.setdefault("CUDA_VISIBLE_DEVICES", "0")
     if env_extra:
         env.update(env_extra)
     return subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)

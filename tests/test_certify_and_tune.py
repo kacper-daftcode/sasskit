@@ -724,7 +724,9 @@ def test_live_sm120_silicon_4gate_and_tune_orchestrator(tmp_path: Path) -> None:
     - 3x bit-exact SHA-256 determinism,
     - 15/15 counter-ordered AB/BA speedup on live SM120 silicon.
     """
-    # Strict GPU safety: ensure we target device=0 only (NEVER touch busy GPU 5!)
+    # Strict GPU safety: honor CPU-only mode and never touch busy GPU 5!
+    if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
+        pytest.skip("Skipping live SM120 silicon test in CPU-only mode (CUDA_VISIBLE_DEVICES='')")
     if os.environ.get("CUDA_VISIBLE_DEVICES") == "5":
         pytest.skip("Refusing to run silicon test on GPU 5")
 

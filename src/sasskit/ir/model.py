@@ -73,6 +73,7 @@ _NO_GPR_DST_OPS = frozenset({
     "SETMAXREG",
     "ENDCOLLECTIVE",
     "NANOSLEEP",
+    "ACQBULK",
 })
 
 # Ops that write predicates (P / UP) in leading operand positions
@@ -422,7 +423,11 @@ class SassInsn:
         u0 = _extract_leading_ugpr(self.operands[0])
         if u0 is None:
             return ()
-        if self.has_modifier("64") or self.has_modifier("WIDE"):
+        if (
+            self.has_modifier("64")
+            or self.has_modifier("WIDE")
+            or (self.base_op.upper() == "CS2UR" and not self.has_modifier("32"))
+        ):
             return (u0, u0 + 1) if u0 + 1 < 255 else (u0,)
         return (u0,)
 
@@ -1235,3 +1240,178 @@ def compute_gpr_liveness(
             curr = curr_in
 
     return live_in, live_out, peak
+
+
+# ---------------------------------------------------------------------------
+# Blackwell 64-bit Little-Endian `desc[URk]` L2 Cache Policy Bitfield Helpers
+# (Notes #004, #008, #021; blackwell-isa/docs/DESC_UR_AND_E0M3_SILICON_2026-12-07.md)
+# ---------------------------------------------------------------------------
+# Layout:
+#   UR{k}   (even, bits[31:0])  = 0x00000000 (URZ)
+#   UR{k+1} (odd,  bits[63:32]) = policy high word carrying bits[63:52]:
+#       0x10f00000 -> evict-unchanged (1.0)
+#       0x12f00000 -> evict-first     (1.0)
+#       0x14f00000 -> evict-last      (1.0)
+#       0x16f00000 -> evict-normal    (1.0)
+
+DESC_POLICY_EVICT_UNCHANGED = 0x10F00000
+DESC_POLICY_EVICT_FIRST = 0x12F00000
+DESC_POLICY_EVICT_LAST = 0x14F00000
+DESC_POLICY_EVICT_NORMAL = 0x16F00000
+
+DESC_POLICY_BY_MODE: dict[str, int] = {
+    "evict-unchanged": DESC_POLICY_EVICT_UNCHANGED,
+    "evict-first": DESC_POLICY_EVICT_FIRST,
+    "evict-last": DESC_POLICY_EVICT_LAST,
+    "evict-normal": DESC_POLICY_EVICT_NORMAL,
+}
+
+_POLICY_TOP8_TO_NAME: dict[int, str] = {
+    0x10: "evict-unchanged",
+    0x12: "evict-first",
+    0x14: "evict-last",
+    0x16: "evict-normal",
+    # Address-range mode (bit 59 = 1 -> top8 + 0x08)
+    0x18: "evict-unchanged",
+    0x1A: "evict-first",
+    0x1C: "evict-last",
+    0x1E: "evict-normal",
+}
+
+_POLICY_TAG12_TOP_TO_NAME: dict[int, str] = {
+    0x10: "evict-unchanged",
+    0x12: "evict-first",
+    0x14: "evict-last",
+    0x16: "evict-normal",
+}
+
+_DESC_IMM_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|\d+)$")
+
+
+def _parse_desc_imm(tok: str) -> int | None:
+    s = tok.strip()
+    if not _DESC_IMM_RE.match(s):
+        return None
+    try:
+        return int(s, 0)
+    except ValueError:
+        return None
+
+
+def classify_desc_policy_hi_word(val: int) -> str | None:
+    """Classify a 32-bit Blackwell ``desc[UR]`` high word (``bits[63:32]``) to policy name."""
+    if val < 0x10000000 or val > 0x1FFFFFFF:
+        return None
+    top8 = (val >> 24) & 0xFF
+    name = _POLICY_TOP8_TO_NAME.get(top8)
+    if name is None:
+        return None
+    # Fractional policies (bit 27 == 0) have low 20 bits == 0
+    if (top8 & 0x08) == 0 and (val & 0x000FFFFF) != 0:
+        return None
+    return name
+
+
+def analyze_desc_ur_policies(
+    kernel: KernelIR,
+) -> tuple[dict[int, tuple[str, int, int]], dict[int, tuple[str, int, int]]]:
+    """Decode Blackwell ``desc[URk]`` L2 policy pair initializations in ``kernel``.
+
+    Returns ``(valid_policies, swapped_policies)``:
+    - ``valid_policies``: maps even base ``k`` -> ``(policy_name, hi_word, insn_idx)``
+      where the ODD high-word register ``UR{k+1}`` holds a valid L2 policy word.
+    - ``swapped_policies``: maps even base ``k`` -> ``(policy_name, word, insn_idx)``
+      where an L2 policy high word was mistakenly written to the EVEN low-word register
+      ``UR{k}`` (leaving ``UR{k+1}`` without a valid policy -> silent hardware no-op!).
+    """
+    valid: dict[int, tuple[str, int, int]] = {}
+    swapped: dict[int, tuple[str, int, int]] = {}
+    # Track ptxas createpolicy pre-shift 12-bit tags (e.g. UMOV UR7, 0x160; ULOP3 ...; USHF.L.U32 UR7, UR7, 0x14, URZ)
+    pre_shift_tags: dict[int, tuple[str, int]] = {}
+
+    for ins in kernel.insns:
+        op = ins.base_op.upper()
+        dsts = ins.dst_ugprs()
+        if not dsts:
+            continue
+
+        if op in ("UMOV", "ULOP3", "UIADD3") and len(ins.operands) >= 2:
+            matched_hi: tuple[str, int] | None = None
+            matched_tag: tuple[str, int] | None = None
+            for operand in ins.operands[1:]:
+                v = _parse_desc_imm(operand)
+                if v is None:
+                    continue
+                pname = classify_desc_policy_hi_word(v)
+                if pname is not None:
+                    matched_hi = (pname, v)
+                    break
+                # Pre-shift 12-bit createpolicy tag (0x100..0x16f)
+                if 0x100 <= v <= 0x16F and ((v >> 4) in _POLICY_TAG12_TOP_TO_NAME):
+                    matched_tag = (_POLICY_TAG12_TOP_TO_NAME[v >> 4], v)
+
+            if matched_hi is not None:
+                pname, val = matched_hi
+                for u in dsts:
+                    pre_shift_tags.pop(u, None)
+                    if u % 2 == 1:
+                        valid[u - 1] = (pname, val, ins.idx)
+                    else:
+                        swapped[u] = (pname, val, ins.idx)
+            elif matched_tag is not None:
+                for u in dsts:
+                    pre_shift_tags[u] = matched_tag
+            elif op == "ULOP3":
+                # Propagate createpolicy tag across ULOP3.LUT UR7, UR7, 0xf, UR6, 0xf8, !UPT
+                inherited: tuple[str, int] | None = None
+                for su in ins.src_ugprs():
+                    if su in pre_shift_tags:
+                        inherited = pre_shift_tags[su]
+                        break
+                if inherited is not None:
+                    for u in dsts:
+                        pre_shift_tags[u] = inherited
+                else:
+                    for u in dsts:
+                        pre_shift_tags.pop(u, None)
+            else:
+                for u in dsts:
+                    pre_shift_tags.pop(u, None)
+
+        elif op == "USHF" and ins.has_modifier("L") and len(ins.operands) >= 4:
+            # ptxas lowering: USHF.L.U32 UR7, UR7, 0x14, URZ (shifts 12-bit tag into bits[31:20])
+            shift_amt = None
+            for operand in ins.operands[1:]:
+                v = _parse_desc_imm(operand)
+                if v == 0x14:
+                    shift_amt = v
+                    break
+            inherited = None
+            if shift_amt == 0x14:
+                for su in ins.src_ugprs():
+                    if su in pre_shift_tags:
+                        inherited = pre_shift_tags[su]
+                        break
+            if inherited is not None:
+                pname, tag = inherited
+                val = ((tag | 0xF) if (tag & 0xF) == 0 else tag) << 20
+                for u in dsts:
+                    pre_shift_tags.pop(u, None)
+                    if u % 2 == 1:
+                        valid[u - 1] = (pname, val, ins.idx)
+                    else:
+                        swapped[u] = (pname, val, ins.idx)
+            else:
+                for u in dsts:
+                    pre_shift_tags.pop(u, None)
+        else:
+            for u in dsts:
+                pre_shift_tags.pop(u, None)
+
+    # An even base with a valid odd high word is NOT swapped
+    for k_even in list(swapped.keys()):
+        if k_even in valid:
+            del swapped[k_even]
+
+    return valid, swapped
+

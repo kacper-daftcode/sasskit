@@ -787,7 +787,7 @@ class RewritePipeline:
             # (when seed is clean at 0, candidate must remain strictly 0; when seed
             # has pre-existing vendor/closed-source findings, candidate must not increase
             # and legality_diff below enforces zero new finding keys).
-            strict_reuse = p.name in ("reuse-inject", "coexec-polite")
+            strict_reuse = p.name in ("reuse-inject", "coexec-polite", "sm120-shfl-ffma-y0")
             pre_reuse_bad = _reuse_violation_count(pre_rep)
             cand_reuse_bad = _reuse_violation_count(cand_rep)
             if (strict_reuse and pre_reuse_bad == 0 and cand_reuse_bad > 0) or (
@@ -904,10 +904,12 @@ def _ensure_builtin_passes_registered() -> None:
     from sasskit.rewrite.reg_rescue import RegRescuePass
     from sasskit.rewrite.reuse_inject import ReuseInjectPass
     from sasskit.rewrite.sm120_port_balance import Sm120PortBalancePass
+    from sasskit.rewrite.sm120_shfl_ffma_y0 import Sm120ShflFfmaY0Pass
     from sasskit.rewrite.ws_yield_polarize import WsYieldPolarizePass
 
     register_pass("reuse-inject", lambda _arg, b: ReuseInjectPass(bridge=b))
     register_pass("ws-yield-polarize", lambda _arg, b: WsYieldPolarizePass(bridge=b))
+    register_pass("sm120-shfl-ffma-y0", lambda arg, b: Sm120ShflFfmaY0Pass(mode=arg, bridge=b))
     register_pass("l2-policy", lambda arg, b: L2PolicyPass(mode=(arg or "evict-first"), bridge=b))
     register_pass("sm120-port-balance", lambda _arg, b: Sm120PortBalancePass(bridge=b))
     register_pass("b300-ffma2-ur", lambda _arg, b: B300Ffma2UrPass(bridge=b))

@@ -1,7 +1,8 @@
-"""Common silicon-law audit rules COM-001 through COM-006 (all Blackwell targets)."""
+"""Common silicon-law audit rules COM-001 through COM-008 (all Blackwell targets)."""
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from sasskit.audit.engine import AuditContext, AuditFinding
@@ -14,7 +15,7 @@ _DEFAULT_VAR_LAT_OPS = frozenset({
     "S2R", "S2UR", "MUFU", "SHFL", "ATOM", "ATOMG", "ATOMS",
     "RED", "REDG", "REDS", "REDUX", "CREDUX",
     "I2F", "F2I", "F2F", "FLO", "POPC", "B2R", "TEX", "TLD", "TXQ",
-    "GETLMEMBASE", "LDTM", "UTCATOMSWS", "SYNCS",
+    "GETLMEMBASE", "LDTM", "UTCATOMSWS", "SYNCS", "ACQBULK",
     "HMMA", "QMMA", "IMMA", "DMMA", "OMMA",
     "UTCHMMA", "UTCQMMA", "UTCCP", "UTCBAR", "UTMALDG", "UTMASTG", "UBLKCP",
     "BAR", "BSYNC", "BSSY", "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU",
@@ -22,6 +23,24 @@ _DEFAULT_VAR_LAT_OPS = frozenset({
     "CGAERRBAR", "DEPBAR", "CCTL", "ENDCOLLECTIVE", "NANOSLEEP",
     "USETMAXREG", "SETMAXREG",
 })
+
+# mio_pipe & cbu_pipe operations that force BAR.SYNC.DEFER_BLOCKING to stall (Note #017).
+# Coupled-pipe ALU (FFMA/FFMA2/IADD3/IMAD/MOV/ISETP/UIADD3/CS2R/CS2UR/...) slips straight past!
+_BAR_DEFER_BLOCKING_FENCE_OPS = frozenset({
+    # mio_pipe fences & memory/LSU/TMEM/TMA/TMU ops
+    "MEMBAR", "ERRBAR", "CGAERRBAR", "DEPBAR", "CCTL",
+    "LDS", "STS", "LDSM", "STSM", "LDG", "STG", "LDL", "STL", "LD", "ST", "LDGSTS",
+    "ATOM", "ATOMG", "ATOMS", "RED", "REDG", "REDS",
+    "LDTM", "STTM", "UTMALDG", "UTMASTG", "UTMACCTL", "UTMACMDFLUSH",
+    "UBLKCP", "UTCCP", "UTCBAR", "UTCHMMA", "UTCQMMA", "UTCATOMSWS",
+    "TEX", "TLD", "TLD4", "TXQ",
+    # cbu_pipe control-flow, sync, sleep & warp collectives
+    "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU", "CALL", "RET", "EXIT", "TRAP",
+    "WARPSYNC", "BAR", "BSYNC", "BSSY", "SYNCS", "NANOSLEEP",
+    "SHFL", "REDUX", "CREDUX", "MATCH", "VOTE", "VOTEU", "ELECT", "ACQBULK",
+})
+
+_TIMER_SR_RE = re.compile(r"\bSR_(?:CLOCK|GLOBALTIMER)(?:LO|HI)?\b", re.IGNORECASE)
 
 # Ops that support `.reuse` on GPR source operands
 _REUSE_ELIGIBLE_OPS = frozenset({
@@ -1002,6 +1021,235 @@ def rule_com_006_silent_traps(ctx: AuditContext) -> list[AuditFinding]:
     return findings
 
 
+def rule_com_007_pdl_ldg_constant_hoist(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-007: PDL `LDG.*.CONSTANT` Hoisted Above `ACQBULK` (`const __restrict__` trap, #017)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    acqbulk_idxs = [ins.idx for ins in k.insns if ins.base_op.upper() == "ACQBULK"]
+    if not acqbulk_idxs:
+        return []
+
+    acq_set = set(acqbulk_idxs)
+    hoisted: list[int] = []
+
+    if k.blocks:
+        num_b = len(k.blocks)
+        blk_has_acq = [
+            any(i in acq_set for i in range(blk.start, blk.end)) for blk in k.blocks
+        ]
+
+        # Forward: can entry reach start/end of block b WITHOUT executing any ACQBULK?
+        no_acq_in = [False] * num_b
+        no_acq_out = [False] * num_b
+        no_acq_in[0] = True
+        changed = True
+        while changed:
+            changed = False
+            for blk in k.blocks:
+                b = blk.id
+                out_v = False if blk_has_acq[b] else no_acq_in[b]
+                if out_v != no_acq_out[b]:
+                    no_acq_out[b] = out_v
+                    changed = True
+                if out_v:
+                    for s in blk.succ:
+                        if 0 <= s < num_b and not no_acq_in[s]:
+                            no_acq_in[s] = True
+                            changed = True
+
+        # Backward: can start/end of block b reach SOME ACQBULK?
+        reaches_acq_in = list(blk_has_acq)
+        reaches_acq_out = [False] * num_b
+        changed = True
+        while changed:
+            changed = False
+            for blk in reversed(k.blocks):
+                b = blk.id
+                out_v = any(reaches_acq_in[s] for s in blk.succ if 0 <= s < num_b)
+                if out_v != reaches_acq_out[b]:
+                    reaches_acq_out[b] = out_v
+                    changed = True
+                in_v = blk_has_acq[b] or out_v
+                if in_v != reaches_acq_in[b]:
+                    reaches_acq_in[b] = in_v
+                    changed = True
+
+        for blk in k.blocks:
+            b = blk.id
+            if not no_acq_in[b]:
+                continue
+            acq_in_blk = [i for i in range(blk.start, blk.end) if i in acq_set]
+            first_acq_here = acq_in_blk[0] if acq_in_blk else None
+            last_acq_here = acq_in_blk[-1] if acq_in_blk else None
+            for i in range(blk.start, blk.end):
+                if first_acq_here is not None and i >= first_acq_here:
+                    break
+                ins = k.insns[i]
+                if ins.base_op.upper() == "LDG" and ins.has_modifier("CONSTANT"):
+                    can_reach_acq = (
+                        (last_acq_here is not None and i < last_acq_here)
+                        or reaches_acq_out[b]
+                    )
+                    if can_reach_acq:
+                        hoisted.append(i)
+    else:
+        last_acq = acqbulk_idxs[-1]
+        for ins in k.insns:
+            if ins.idx < last_acq and ins.base_op.upper() == "LDG" and ins.has_modifier("CONSTANT"):
+                hoisted.append(ins.idx)
+
+    if not hoisted:
+        return []
+
+    sample_ops = sorted({k.insns[i].opcode_full for i in hoisted})[:6]
+    return [
+        AuditFinding(
+            rule_id="COM-007",
+            severity="critical",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(hoisted[0], max(hoisted[-1], acqbulk_idxs[0]) + 1),
+            insn_indices=sorted(hoisted + acqbulk_idxs),
+            title="PDL LDG.E.CONSTANT Hoisted Above ACQBULK (Silent Data Corruption)",
+            detail=(
+                f"{len(hoisted)} read-only-cache load(s) ({', '.join(sample_ops)}) execute BEFORE "
+                f"ACQBULK (griddepcontrol.wait at insn {acqbulk_idxs}). On Blackwell, passing "
+                "predecessor-written dynamic buffers as `const T* __restrict__` or calling `__ldg` / "
+                "`ld.global.nc` lets ptxas hoist LDG.*.CONSTANT above ACQBULK, causing silent stale-data "
+                "corruption (max_err 0.595..0.986; drop `const __restrict__` / `__ldg` on dynamic PDL "
+                "inputs, Note #017)."
+            ),
+            estimated_impact="Correctness / silent PDL stale-data corruption",
+            recommended_pass=None,
+            metadata={
+                "trap": "pdl_ldg_constant_above_acqbulk",
+                "hoisted_count": len(hoisted),
+                "hoisted_ldg_indices": hoisted,
+                "acqbulk_indices": acqbulk_idxs,
+                "sample_opcodes": sample_ops,
+            },
+        )
+    ]
+
+
+def _timer_sr_operand(ins: SassInsn) -> str | None:
+    if ins.base_op.upper() not in ("CS2R", "CS2UR"):
+        return None
+    for op in ins.operands[1:]:
+        m = _TIMER_SR_RE.search(op)
+        if m:
+            return m.group(0).upper()
+    return None
+
+
+def rule_com_008_bar_defer_blocking_slip_past(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-008: `BAR.SYNC.DEFER_BLOCKING` Timer Slip-Past (`CS2R`/`CS2UR` without `mio`/`cbu` fence, #017)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    sites: list[dict[str, Any]] = []
+    bar_indices: list[int] = []
+    timer_indices: list[int] = []
+
+    blk_by_id = {blk.id: blk for blk in k.blocks}
+
+    for blk in k.blocks:
+        for i in range(blk.start, blk.end):
+            ins = k.insns[i]
+            if not (
+                ins.base_op.upper() == "BAR"
+                and ins.has_modifier("SYNC")
+                and ins.has_modifier("DEFER_BLOCKING")
+            ):
+                continue
+
+            # Walk forward across coupled-pipe ALU until hitting an mio_pipe / cbu_pipe fence op
+            alu_between = 0
+            cur_blk = blk
+            j = i + 1
+            visited_blocks: set[int] = {blk.id}
+            hit_timers: list[tuple[int, str, str, int]] = []
+
+            while True:
+                if j >= cur_blk.end:
+                    # Only follow pure unconditional label fall-through (no branch at block end)
+                    if cur_blk.end > cur_blk.start:
+                        last_op = k.insns[cur_blk.end - 1].base_op.upper()
+                        if last_op in _BAR_DEFER_BLOCKING_FENCE_OPS:
+                            break
+                    if (
+                        len(cur_blk.succ) == 1
+                        and cur_blk.succ[0] == cur_blk.id + 1
+                        and cur_blk.succ[0] in blk_by_id
+                        and cur_blk.succ[0] not in visited_blocks
+                    ):
+                        nxt_blk = blk_by_id[cur_blk.succ[0]]
+                        if nxt_blk.start == cur_blk.end:
+                            cur_blk = nxt_blk
+                            visited_blocks.add(cur_blk.id)
+                            j = cur_blk.start
+                            continue
+                    break
+
+                nj = k.insns[j]
+                op_j = nj.base_op.upper()
+                sr = _timer_sr_operand(nj)
+                if sr is not None:
+                    hit_timers.append((j, nj.opcode_full, sr, alu_between))
+                    j += 1
+                    continue
+                if op_j in _BAR_DEFER_BLOCKING_FENCE_OPS:
+                    break
+                alu_between += 1
+                j += 1
+
+            if hit_timers:
+                bar_indices.append(i)
+                for tidx, top, sr, n_alu in hit_timers:
+                    timer_indices.append(tidx)
+                    sites.append({
+                        "bar_idx": i,
+                        "timer_idx": tidx,
+                        "timer_op": top,
+                        "special_reg": sr,
+                        "intervening_alu_ops": n_alu,
+                    })
+
+    if not sites:
+        return []
+
+    all_idxs = sorted(set(bar_indices + timer_indices))
+    return [
+        AuditFinding(
+            rule_id="COM-008",
+            severity="high",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(all_idxs[0], all_idxs[-1] + 1),
+            insn_indices=all_idxs,
+            title="BAR.SYNC.DEFER_BLOCKING Timer Slip-Past (CS2R/CS2UR Before Fence)",
+            detail=(
+                f"{len(sites)} clock/timer read(s) (CS2R/CS2UR on SR_CLOCKLO/SR_GLOBALTIMERLO) follow "
+                f"BAR.SYNC.DEFER_BLOCKING with only coupled-pipe ALU in between (no MEMBAR, LDS/STS/LDG/STG, "
+                "BRA, WARPSYNC, or NANOSLEEP). On Blackwell, coupled-pipe ops slip straight past "
+                "BAR.SYNC.DEFER_BLOCKING by the full barrier skew (-50 us); insert MEMBAR.SC.CTA "
+                "(__threadfence_block()) or WARPSYNC (__syncwarp()) before reading timers (Note #017)."
+            ),
+            estimated_impact="Correctness / corrupted barrier timing (-50 us slip-past)",
+            recommended_pass=None,
+            metadata={
+                "trap": "bar_defer_blocking_timer_slip_past",
+                "bar_indices": sorted(set(bar_indices)),
+                "timer_indices": sorted(set(timer_indices)),
+                "sites": sites,
+            },
+        )
+    ]
+
+
 COMMON_RULES = (
     ("COM-001", rule_com_001_regcount_gap),
     ("COM-002", rule_com_002_spill_cliff),
@@ -1009,4 +1257,6 @@ COMMON_RULES = (
     ("COM-004", rule_com_004_reuse),
     ("COM-005", rule_com_005_scoreboard_pressure),
     ("COM-006", rule_com_006_silent_traps),
+    ("COM-007", rule_com_007_pdl_ldg_constant_hoist),
+    ("COM-008", rule_com_008_bar_defer_blocking_slip_past),
 )

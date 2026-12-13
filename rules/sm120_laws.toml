@@ -1,5 +1,5 @@
 # Declarative silicon-law thresholds for NVIDIA Blackwell GB202 (SM120 / SM121a).
-# Empirically derived from blackwellsmatter.com Notes #003-#015 and cubit/tables/*_sm120.json.
+# Empirically derived from blackwellsmatter.com Notes #003-#023 and cubit/tables/*_sm120.json.
 
 [meta]
 arch = "sm_120"
@@ -82,7 +82,17 @@ quadrant_skew_pct = 26.0
 polarized_skew_pct = 0.02
 
 [s120_005]
-# L1 I-Cache Cliff (#003)
-icache_cliff_bytes = 131072      # 128 KB
+# L1/L1.5 I-Cache Cliff (#003, #020: 64 KB/TPC L1, 128 KB/GPC L1.5)
+icache_cliff_bytes = 131072      # 128 KB (GPC L1.5)
+icache_l1_tpc_bytes = 65536      # 64 KB (TPC L1)
 insn_size_bytes = 16
 icache_cliff_insns = 8192
+
+[s120_006]
+# Split-warp SHFL || FFMA Greedy Lock-In (hi[45]=1 NO-YIELD -> yield=0 cure, #023)
+min_ffma_y1 = 4
+min_shfl_ops = 1
+eta_before = 1.00
+eta_after_y0_s1 = 1.86
+eta_after_y0_s2 = 1.92
+wall_reduction_pct = 45.9

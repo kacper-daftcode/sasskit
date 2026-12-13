@@ -863,6 +863,8 @@ def test_live_sm120_silicon_ld_preload_record_and_apply_swap(tmp_path: Path) -> 
        unmodified runner script loading ``orig.cubin`` now runs ``opt.cubin`` on live SM120
        silicon and prints ``0xcafebabe``!
     """
+    if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
+        pytest.skip("Skipping live SM120 silicon test in CPU-only mode (CUDA_VISIBLE_DEVICES='')")
     if os.environ.get("CUDA_VISIBLE_DEVICES") == "5":
         pytest.skip("Refusing to touch busy GPU 5")
     assert HOOK_SO.is_file(), f"Missing compiled hook: {HOOK_SO}"
@@ -958,6 +960,8 @@ def test_live_sm120_silicon_ld_preload_record_and_apply_swap(tmp_path: Path) -> 
 def test_live_sm120_hook_all_apis_fatbin_wrapper_ptx_and_failsafe(tmp_path: Path) -> None:
     """Verify cuModuleLoadDataEx, cuModuleLoadFatBinary (raw + __fatBinC_Wrapper_t),
     cuLibraryLoadData, PTX pass-through, NVL_SASSKIT_* env fallback, and fail-safe apply."""
+    if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
+        pytest.skip("Skipping live SM120 silicon test in CPU-only mode (CUDA_VISIBLE_DEVICES='')")
     if os.environ.get("CUDA_VISIBLE_DEVICES") == "5":
         pytest.skip("Refusing to touch busy GPU 5")
     assert HOOK_SO.is_file()

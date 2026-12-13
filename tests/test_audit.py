@@ -1,4 +1,4 @@
-"""Comprehensive offline unit tests for all 17 audit rules (positive + clean negative),
+"""Comprehensive offline unit tests for all 25 audit rules (RD1-RD6, positive + clean negative),
 TOML laws/profiles, report formatters, AuditPlan, and end-to-end CLI.
 """
 
@@ -477,7 +477,7 @@ L_loop:
 
 
 # ---------------------------------------------------------------------------
-# S120-002: Missing .ENL2 on LDG.E.EF.{64,128}
+# S120-002: Missing .ENL2 / desc[UR] on LDG.E.{EF,NA,LU}.{64,128} (#014, #021)
 # ---------------------------------------------------------------------------
 
 def test_s120_002_missing_enl2_positive_and_negative() -> None:
@@ -496,11 +496,48 @@ def test_s120_002_missing_enl2_positive_and_negative() -> None:
     assert rep.findings[0].insn_indices == [0, 1]
     assert rep.findings[0].recommended_pass == "rewrite:l2-policy --fix-enl2"
 
+    # RD6 #021: bare LDG.E.NA.128 / LDG.E.LU.128 missing .ENL2 / desc[UR] -> silent 1-way .EF demotion!
+    bad_na_lu = """
+.entry gather_na_bug
+    [B------:R-:W0:Y:S02] LDG.E.NA.128 R4, desc[UR4][R2.64] ;
+    [B------:R-:W0:Y:S02] LDG.E.LU.128 R8, desc[UR4][R2.64+0x10] ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_na = engine.audit_sass(bad_na_lu, arch="sm_120")
+    assert len(rep_na.findings) == 1
+    assert rep_na.findings[0].rule_id == "S120-002"
+    assert rep_na.findings[0].metadata["kind"] == "bare_ldg_na_lu_1way_ef"
+    assert rep_na.findings[0].insn_indices == [0, 1]
+    assert rep_na.findings[0].recommended_pass == "rewrite:l2-policy --evict-normal"
+
+    # Swapped desc[UR] (0x16f00000 in EVEN UR6 instead of ODD UR7) must NOT rescue LDG.E.NA.128!
+    swapped_na = """
+.entry gather_na_swapped
+    [B------:R-:W-:Y:S01] UMOV UR6, 0x16f00000 ;
+    [B------:R-:W-:-:S13] UMOV UR7, URZ ;
+    [B------:R-:W0:Y:S02] LDG.E.NA.128 R4, desc[UR6][R2.64] ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert len(engine.audit_sass(swapped_na, arch="sm_120").findings) == 1
+
+    # Clean negative: explicit .ENL2, plain LDG.E.128, .v8 LDG.E.NA.ENL2.256,
+    # OR valid little-endian desc[UR6] rescue (UR6=URZ, UR7=0x16f00000) / ptxas createpolicy shift!
     clean = """
 .entry gemv_fixed
+    [B------:R-:W-:Y:S01] UMOV UR6, URZ ;
+    [B------:R-:W-:-:S13] UMOV UR7, 0x16f00000 ;
+    [B------:R-:W-:Y:S01] UMOV UR9, 0x140 ;
+    [B------:R-:W-:Y:S01] ULOP3.LUT UR9, UR9, 0xf, UR8, 0xf8, !UPT ;
+    [B------:R-:W-:Y:S01] USHF.L.U32 UR9, UR9, 0x14, URZ ;
+    [B------:R-:W-:-:S13] UMOV UR8, URZ ;
     [B------:R-:W0:Y:S02] LDG.E.EF.ENL2.128 R4, desc[UR4][R2.64] ;
     [B------:R-:W0:Y:S02] LDG.E.EF.ENL2.64 R8, desc[UR4][R2.64+0x10] ;
     [B------:R-:W0:Y:S02] LDG.E.128 R12, desc[UR4][R2.64+0x20] ;
+    [B------:R-:W0:Y:S02] LDG.E.NA.128 R16, desc[UR6][R2.64+0x30] ;
+    [B------:R-:W0:Y:S02] LDG.E.LU.128 R20, desc[UR8][R2.64+0x40] ;
+    [B------:R-:W0:Y:S02] LDG.E.NA.ENL2.256 R24, R28, desc[UR4][R2.64+0x50] ;
     [B------:R-:W-:-:S05] EXIT ;
 .endentry
 """
@@ -508,7 +545,7 @@ def test_s120_002_missing_enl2_positive_and_negative() -> None:
 
 
 # ---------------------------------------------------------------------------
-# S120-003: Streaming LDG/LDGSTS without L2::evict_first (0x12f00000)
+# S120-003: Streaming LDG/LDGSTS without L2::evict_first & Swapped HI/LO desc[UR]
 # ---------------------------------------------------------------------------
 
 def test_s120_003_streaming_evict_first_positive_and_negative() -> None:
@@ -531,10 +568,36 @@ L_w:
     assert rep.findings[0].rule_id == "S120-003"
     assert rep.findings[0].metadata["missing_ef_count"] == 4
 
+    # P0 BUG CATCH: Swapped HI/LO desc[UR] (UMOV UR6, 0x12f00000 ; UMOV UR7, URZ ; + desc[UR6])
+    # places 0x12f00000 into bits[31:0] and 0 into bits[63:52] -> silent no-op!
+    swapped_bug = """
+.entry decode_stream_swapped_bug
+    [B------:R-:W-:Y:S01] UMOV UR6, 0x12f00000 ;
+    [B------:R-:W-:-:S13] UMOV UR7, URZ ;
+L_w:
+    [B------:R-:W0:Y:S01] LDG.E.128 R4, desc[UR6][R2.64] ;
+    [B------:R-:W0:Y:S01] LDG.E.128 R8, desc[UR6][R2.64+0x10] ;
+    [B------:R-:W0:Y:S01] LDGSTS.E.BYPASS.128 [R20], desc[UR6][R2.64+0x20], PT ;
+    [B------:R-:W0:Y:S02] LDG.E.128 R12, desc[UR6][R2.64+0x30] ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_w ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_swap = engine.audit_sass(swapped_bug, arch="sm_120")
+    assert len(rep_swap.findings) == 1
+    f_swap = rep_swap.findings[0]
+    assert f_swap.rule_id == "S120-003"
+    assert f_swap.severity == "critical"
+    assert f_swap.metadata["kind"] == "swapped_desc_ur_hi_lo"
+    assert f_swap.metadata["swapped_urs"] == [6]
+    assert f_swap.metadata["known_evict_first_urs"] == []
+
+    # Clean negative 1: Canonical little-endian Blackwell pair (UR6=URZ, UR7=0x12f00000) + desc[UR6]
     clean = """
 .entry decode_stream_ef
-    [B------:R-:W-:-:S01] UMOV UR6, 0x12f00000 ;
-    [B------:R-:W-:-:S01] UMOV UR7, URZ ;
+    [B------:R-:W-:Y:S01] UMOV UR6, URZ ;
+    [B------:R-:W-:-:S13] UMOV UR7, 0x12f00000 ;
 L_w:
     [B------:R-:W0:Y:S01] LDG.E.128 R4, desc[UR6][R2.64] ;
     [B------:R-:W0:Y:S01] LDG.E.128 R8, desc[UR6][R2.64+0x10] ;
@@ -546,6 +609,22 @@ L_w:
 .endentry
 """
     assert engine.audit_sass(clean, arch="sm_120").findings == []
+
+    # Clean negative 2: Valid vllm-moet-style UMOV UR7, 0x12f00000 + desc[UR6] (even UR6 zeroed earlier)
+    clean_vllm_moet = """
+.entry decode_stream_vllm_moet
+    [B------:R-:W-:-:S13] UMOV UR7, 0x12f00000 ;
+L_w:
+    [B------:R-:W0:Y:S01] LDG.E.128 R4, desc[UR6][R2.64] ;
+    [B------:R-:W0:Y:S01] LDG.E.128 R8, desc[UR6][R2.64+0x10] ;
+    [B------:R-:W0:Y:S01] LDG.E.128 R12, desc[UR6][R2.64+0x20] ;
+    [B------:R-:W0:Y:S02] LDG.E.128 R16, desc[UR6][R2.64+0x30] ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_w ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert engine.audit_sass(clean_vllm_moet, arch="sm_120").findings == []
 
 
 # ---------------------------------------------------------------------------
@@ -1148,4 +1227,456 @@ L_top:
     rep_nvlop = eng_mock.audit_file(nvlop_path, arch="auto")
     assert rep_nvlop.kernels_audited == ["op_demo"]
     assert {"COM-006", "S103-003"} <= {f.rule_id for f in rep_nvlop.findings}
+
+
+# ---------------------------------------------------------------------------
+# COM-007: PDL LDG.*.CONSTANT Hoisted Above ACQBULK (Note #017)
+# ---------------------------------------------------------------------------
+
+def test_com_007_pdl_ldg_constant_hoist_positive_and_negative() -> None:
+    engine = _offline_engine(rules={"COM-007"})
+
+    # Positive 1: Exact Note #017 live B300 bug (LDG.E.U16.CONSTANT hoisted above @!P0 BRA + ACQBULK!)
+    hoisted_branch = """
+.entry rmsnorm_pdl_bug
+    [B------:R-:W0:Y:S02] LDG.E.U16.CONSTANT R0, desc[UR8][R6.64] ;
+    [B------:R-:W0:Y:S02] LDG.E.U16.CONSTANT R3, desc[UR8][R6.64+0x200] ;
+    [B0-----:R-:W-:Y:S04] FFMA R8, R0, R0, RZ ;
+    [B------:R-:W-:-:S05] @!P0 BRA L_skip ;
+    [B------:R-:W-:-:S01] ACQBULK ;
+L_skip:
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_b = engine.audit_sass(hoisted_branch, arch="sm_103a")
+    assert len(rep_b.findings) == 1
+    f = rep_b.findings[0]
+    assert f.rule_id == "COM-007"
+    assert f.severity == "critical"
+    assert f.metadata["trap"] == "pdl_ldg_constant_above_acqbulk"
+    assert f.metadata["hoisted_ldg_indices"] == [0, 1]
+    assert f.metadata["acqbulk_indices"] == [4]
+
+    # Positive 2: Straight-line LDG.E.CONSTANT.128 before ACQBULK on SM120
+    hoisted_linear = """
+.entry decode_pdl_bug_sm120
+    [B------:R-:W0:Y:S02] LDG.E.CONSTANT.128 R4, desc[UR4][R2.64] ;
+    [B------:R-:W-:-:S01] ACQBULK ;
+    [B0-----:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_l = engine.audit_sass(hoisted_linear, arch="sm_120")
+    assert len(rep_l.findings) == 1
+    assert rep_l.findings[0].metadata["hoisted_count"] == 1
+
+    # Clean negative 1: ACQBULK executes strictly BEFORE LDG.E.U16 and even LDG.E.CONSTANT
+    clean_after = """
+.entry rmsnorm_pdl_fixed
+    [B------:R-:W-:-:S01] ACQBULK ;
+    [B------:R-:W0:Y:S02] LDG.E.U16 R0, desc[UR8][R6.64] ;
+    [B------:R-:W0:Y:S02] LDG.E.CONSTANT.128 R4, desc[UR8][R10.64] ;
+    [B0-----:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert engine.audit_sass(clean_after, arch="sm_103a").findings == []
+
+    # Clean negative 2: Non-PDL kernel (no ACQBULK) using LDG.E.CONSTANT
+    clean_no_pdl = """
+.entry non_pdl_const
+    [B------:R-:W0:Y:S02] LDG.E.CONSTANT.128 R4, desc[UR4][R2.64] ;
+    [B0-----:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert engine.audit_sass(clean_no_pdl, arch="sm_120").findings == []
+
+
+# ---------------------------------------------------------------------------
+# COM-008: BAR.SYNC.DEFER_BLOCKING Timer Slip-Past (Note #017)
+# ---------------------------------------------------------------------------
+
+def test_com_008_bar_defer_blocking_slip_past_positive_and_negative() -> None:
+    engine = _offline_engine(rules={"COM-008"})
+
+    # Positive 1: Vector CS2R + coupled-pipe ALU (ISETP/FFMA) after BAR.SYNC.DEFER_BLOCKING
+    bad_cs2r = """
+.entry bar_slip_vec
+    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
+    [B------:R-:W-:-:S04] ISETP.NE.U32.AND P0, PT, R0, RZ, PT ;
+    [B------:R-:W-:Y:S04] FFMA R8, R9, R10, R8 ;
+    [B------:R-:W-:-:S06] @!P0 CS2R R2, SR_CLOCKLO ;
+    [B------:R-:W-:-:S06] @!P0 CS2R R4, SR_GLOBALTIMERLO ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_v = engine.audit_sass(bad_cs2r, arch="sm_120")
+    assert len(rep_v.findings) == 1
+    assert rep_v.findings[0].rule_id == "COM-008"
+    assert rep_v.findings[0].severity == "high"
+    assert rep_v.findings[0].metadata["timer_indices"] == [3, 4]
+    assert rep_v.findings[0].metadata["bar_indices"] == [0]
+
+    # Positive 2: Uniform CS2UR immediately after BAR.SYNC.DEFER_BLOCKING on B300
+    bad_cs2ur = """
+.entry bar_slip_uniform
+    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
+    [B------:R-:W-:-:S06] CS2UR UR6, SR_CLOCKLO ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_u = engine.audit_sass(bad_cs2ur, arch="sm_103a")
+    assert len(rep_u.findings) == 1
+    assert rep_u.findings[0].metadata["timer_indices"] == [1]
+
+    # Clean negatives: every verified mio_pipe / cbu_pipe fence stops slip-past (Note #017)
+    for fence_insn in (
+        "MEMBAR.SC.CTA",
+        "WARPSYNC 0xffffffff",
+        "LDS R10, [R0]",
+        "STS [R0], R10",
+        "LDG.E R10, desc[UR4][R2.64]",
+        "STG.E desc[UR4][R2.64], R10",
+        "NANOSLEEP 0x0",
+        "@P0 BRA L_after",
+    ):
+        clean_fenced = f"""
+.entry bar_safe
+    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
+    [B------:R-:W-:-:S06] {fence_insn} ;
+L_after:
+    [B------:R-:W-:-:S06] CS2R R2, SR_CLOCKLO ;
+    [B------:R-:W-:-:S06] CS2UR UR6, SR_GLOBALTIMERLO ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+        assert engine.audit_sass(clean_fenced, arch="sm_103a").findings == [], f"Unexpected FP for fence `{fence_insn}`"
+
+    # Clean negative: CS2R Rd, SRZ is 64-bit zero-init, NOT a timer read
+    clean_srz = """
+.entry bar_srz
+    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x0 ;
+    [B------:R-:W-:-:S06] CS2R R4, SRZ ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert engine.audit_sass(clean_srz, arch="sm_120").findings == []
+
+
+# ---------------------------------------------------------------------------
+# S120-006: Split-Warp SHFL || FFMA Greedy Lock-In (Note #023)
+# ---------------------------------------------------------------------------
+
+def test_s120_006_shfl_ffma_yield_lockin_positive_and_negative() -> None:
+    engine = _offline_engine(rules={"S120-006"})
+
+    bad = """
+.entry split_shfl_ffma
+    [B------:R-:W-:-:S05] @P1 BRA L_shfl ;
+L_ffma:
+    [B------:R-:W-:Y:S01] FFMA R10, R4, R5, R10 ;
+    [B------:R-:W-:Y:S01] FFMA R11, R4, R6, R11 ;
+    [B------:R-:W-:Y:S01] FFMA R12, R4, R7, R12 ;
+    [B------:R-:W-:Y:S01] FFMA R13, R4, R8, R13 ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_ffma ;
+    [B------:R-:W-:-:S05] EXIT ;
+L_shfl:
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R21, R20, 0x10, 0x1f ;
+    [B0-----:R-:W-:-:S05] @P2 BRA L_shfl ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep = engine.audit_sass(bad, arch="sm_120")
+    assert len(rep.findings) == 1
+    f = rep.findings[0]
+    assert f.rule_id == "S120-006"
+    assert f.severity == "high"
+    assert f.metadata["ffma_y1_count"] == 4
+    assert f.metadata["split_warp"] is True
+    assert f.recommended_pass == "rewrite:sm120-shfl-ffma-y0"
+
+    # Clean negative 1: FFMA loop already has hi[45]=0 (Y=-)
+    clean_y0 = bad.replace("[B------:R-:W-:Y:S01] FFMA", "[B------:R-:W-:-:S01] FFMA")
+    assert engine.audit_sass(clean_y0, arch="sm_120").findings == []
+
+    # Clean negative 2: Pure FFMA kernel without any SHFL collectives
+    clean_no_shfl = """
+.entry pure_ffma
+L_ffma:
+    [B------:R-:W-:Y:S01] FFMA R10, R4, R5, R10 ;
+    [B------:R-:W-:Y:S01] FFMA R11, R4, R6, R11 ;
+    [B------:R-:W-:Y:S01] FFMA R12, R4, R7, R12 ;
+    [B------:R-:W-:Y:S01] FFMA R13, R4, R8, R13 ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_ffma ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert engine.audit_sass(clean_no_shfl, arch="sm_120").findings == []
+
+
+# ---------------------------------------------------------------------------
+# S103-005 (RD6 extension): Integer SHFL.BFLY + IMNMX -> CREDUX.MAX.S32
+# ---------------------------------------------------------------------------
+
+def test_s103_005_integer_imnmx_credux_s32() -> None:
+    engine = _offline_engine(rules={"S103-005"})
+
+    bad_int = """
+.entry warp_imax_tree
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x10, 0x1f ;
+    [B0-----:R-:W-:Y:S04] IMNMX R4, R4, R5, !PT ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x8, 0x1f ;
+    [B0-----:R-:W-:Y:S04] IMNMX R4, R4, R5, !PT ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x4, 0x1f ;
+    [B0-----:R-:W-:Y:S04] IMNMX R4, R4, R5, !PT ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x2, 0x1f ;
+    [B0-----:R-:W-:Y:S04] IMNMX R4, R4, R5, !PT ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x1, 0x1f ;
+    [B0-----:R-:W-:Y:S04] IMNMX R4, R4, R5, !PT ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep = engine.audit_sass(bad_int, arch="sm_103a")
+    assert len(rep.findings) == 1
+    assert rep.findings[0].metadata["dtype"] == "s32"
+    assert "CREDUX.{MAX,MIN}.S32" in rep.findings[0].detail
+
+
+# ---------------------------------------------------------------------------
+# S103-007: B300 7/8 STS.128 / STSM.*.4 SMEM Store Throttle (Note #023)
+# ---------------------------------------------------------------------------
+
+def test_s103_007_sts128_throttle_positive_and_negative() -> None:
+    engine = _offline_engine(rules={"S103-007"})
+
+    # Positive 1: 4x back-to-back STS.128 epilogue burst
+    bad_sts = """
+.entry b300_epilogue_sts128
+L_ep:
+    [B------:R0:W-:Y:S04] STS.128 [R10], R4 ;
+    [B------:R0:W-:Y:S04] STS.128 [R10+0x10], R8 ;
+    [B------:R0:W-:Y:S04] STS.128 [R10+0x20], R12 ;
+    [B------:R0:W-:Y:S04] STS.128 [R10+0x30], R16 ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_ep ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_sts = engine.audit_sass(bad_sts, arch="sm_103a")
+    assert len(rep_sts.findings) == 1
+    f = rep_sts.findings[0]
+    assert f.rule_id == "S103-007"
+    assert f.severity == "high"
+    assert f.metadata["sts128_count"] == 4
+    assert f.metadata["throttled_bw_b_per_cy"] == pytest.approx(112.0)
+
+    # Positive 2: back-to-back STSM.16.M88.4 / STSM.16.MT88.4
+    bad_stsm = """
+.entry b300_epilogue_stsm4
+    [B------:R0:W-:Y:S04] STSM.16.M88.4 [R10], R4 ;
+    [B------:R0:W-:Y:S04] STSM.16.M88.4 [R10+0x10], R8 ;
+    [B------:R0:W-:Y:S04] STSM.16.MT88.4 [R10+0x20], R12 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_stsm = engine.audit_sass(bad_stsm, arch="sm_103a")
+    assert len(rep_stsm.findings) == 1
+    assert rep_stsm.findings[0].metadata["stsm4_count"] == 3
+
+    # Clean negative: split 2x STS.64 and 2x STSM.16.M88.2
+    clean = """
+.entry b300_epilogue_sts64_cure
+    [B------:R0:W-:Y:S02] STS.64 [R10], R4 ;
+    [B------:R0:W-:Y:S02] STS.64 [R10+0x8], R6 ;
+    [B------:R0:W-:Y:S02] STSM.16.M88.2 [R10+0x10], R8 ;
+    [B------:R0:W-:Y:S02] STSM.16.M88.2 [R10+0x18], R10 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert engine.audit_sass(clean, arch="sm_103a").findings == []
+
+
+# ---------------------------------------------------------------------------
+# S103-008: B300 Halved 32 KB/TPC L1 I-Cache Threshold (Note #020)
+# ---------------------------------------------------------------------------
+
+def test_s103_008_icache_32kb_positive_and_negative() -> None:
+    engine = _offline_engine(rules={"S103-008"})
+
+    # Positive 1: Single hot loop > 32 KB (2,100 insns = 33,600 bytes > 32,768)
+    body_big = "\n".join("    [B------:R-:W-:Y:S01] FFMA R4, R4, R5, R6 ;" for _ in range(2098))
+    big_loop = (
+        f".entry b300_big_loop\nL_top:\n{body_big}\n"
+        "    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;\n"
+        "    [B------:R-:W-:-:S05] @P0 BRA L_top ;\n"
+        "    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n"
+    )
+    rep1 = engine.audit_sass(big_loop, arch="sm_103a")
+    assert len(rep1.findings) == 1
+    assert rep1.findings[0].rule_id == "S103-008"
+    assert rep1.findings[0].metadata["scope"] == "loop"
+    assert rep1.findings[0].metadata["footprint_bytes"] == 2100 * 16
+
+    # Positive 2: Multi-role warp-specialized kernel with 2 loops of 1,100 insns each (total 35.2 KB > 32 KB!)
+    half_body = "\n".join("    [B------:R-:W-:Y:S01] FFMA R4, R4, R5, R6 ;" for _ in range(1098))
+    ws_mega = (
+        ".entry b300_ws_mega\n"
+        "    [B------:R-:W-:-:S05] @P1 BRA L_b ;\n"
+        f"L_a:\n{half_body}\n"
+        "    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;\n"
+        "    [B------:R-:W-:-:S05] @P0 BRA L_a ;\n"
+        "    [B------:R-:W-:-:S05] EXIT ;\n"
+        f"L_b:\n{half_body}\n"
+        "    [B------:R-:W-:-:S13] ISETP.NE.AND P2, PT, R3, RZ, PT ;\n"
+        "    [B------:R-:W-:-:S05] @P2 BRA L_b ;\n"
+        "    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n"
+    )
+    rep2 = engine.audit_sass(ws_mega, arch="sm_103a")
+    assert len(rep2.findings) == 1
+    assert rep2.findings[0].metadata["scope"] == "kernel"
+    assert rep2.findings[0].severity == "high"
+
+    # Clean negative: 1,500-insn loop (24,000 bytes <= 32,768 bytes)
+    body_ok = "\n".join("    [B------:R-:W-:Y:S01] FFMA R4, R4, R5, R6 ;" for _ in range(1498))
+    small = (
+        f".entry b300_small_loop\nL_top:\n{body_ok}\n"
+        "    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;\n"
+        "    [B------:R-:W-:-:S05] @P0 BRA L_top ;\n"
+        "    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n"
+    )
+    assert engine.audit_sass(small, arch="sm_103a").findings == []
+
+
+# ---------------------------------------------------------------------------
+# S103-009: B300 LDG.*.LTC256B Over-Fetch & Bare LDG.E.{NA,LU}.128 (Note #021)
+# ---------------------------------------------------------------------------
+
+def test_s103_009_ltc256b_and_bare_na_lu_positive_and_negative() -> None:
+    engine = _offline_engine(rules={"S103-009"})
+
+    bad = """
+.entry b300_cache_traps
+    [B------:R-:W0:Y:S02] LDG.E.LTC256B.128 R4, desc[UR4][R2.64] ;
+    [B------:R-:W0:Y:S02] LDG.E.NA.128 R8, desc[UR4][R2.64+0x10] ;
+    [B------:R-:W0:Y:S02] LDG.E.LU.128 R12, desc[UR4][R2.64+0x20] ;
+    [B0-----:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep = engine.audit_sass(bad, arch="sm_103a")
+    kinds = {f.metadata["kind"] for f in rep.findings}
+    assert kinds == {"ltc256b_overfetch", "bare_ldg_na_lu_1way_ef"}
+
+    # Clean negative: explicit LTC64B + rescued desc[UR6] (UR6=URZ, UR7=0x16f00000) + .v8 .ENL2.256
+    clean = """
+.entry b300_cache_clean
+    [B------:R-:W-:Y:S01] UMOV UR6, URZ ;
+    [B------:R-:W-:-:S13] UMOV UR7, 0x16f00000 ;
+    [B------:R-:W0:Y:S02] LDG.E.LTC64B.128 R4, desc[UR4][R2.64] ;
+    [B------:R-:W0:Y:S02] LDG.E.NA.128 R8, desc[UR6][R2.64+0x10] ;
+    [B------:R-:W0:Y:S02] LDG.E.NA.ENL2.256 R12, R16, desc[UR4][R2.64+0x20] ;
+    [B0-----:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert engine.audit_sass(clean, arch="sm_103a").findings == []
+
+
+# ---------------------------------------------------------------------------
+# S103-010: MUFU.EX2 + MUFU.RCP -> Single-Op MUFU.TANH (Note #019)
+# ---------------------------------------------------------------------------
+
+def test_s103_010_ex2_rcp_to_tanh_positive_and_negative() -> None:
+    engine = _offline_engine(rules={"S103-010"})
+
+    # Positive: 2-MUFU SiLU/GELU (EX2 -> FADD +1 -> RCP)
+    bad_silu = """
+.entry silu_2mufu
+    [B------:R-:W0:Y:S04] MUFU.EX2 R20, R29 ;
+    [B0-----:R-:W-:Y:S04] FADD R28, R20, 1.0 ;
+    [B------:R-:W1:Y:S04] MUFU.RCP R21, R28 ;
+    [B-1----:R-:W-:Y:S04] FMUL R22, R29, R21 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep = engine.audit_sass(bad_silu, arch="sm_103a")
+    assert len(rep.findings) == 1
+    assert rep.findings[0].rule_id == "S103-010"
+    assert rep.findings[0].metadata["pair_count"] == 1
+
+    # Clean negative 1: Softmax separates EX2 from final RCP via SHFL/CREDUX reduction -> 0 FP!
+    clean_softmax = """
+.entry softmax_clean
+    [B------:R-:W0:Y:S04] MUFU.EX2 R20, R29 ;
+    [B0-----:R-:W-:Y:S04] FADD R28, R28, R20 ;
+    [B------:R-:W1:Y:S02] SHFL.BFLY PT, R21, R28, 0x10, 0x1f ;
+    [B-1----:R-:W-:Y:S04] FADD R28, R28, R21 ;
+    [B------:R-:W2:Y:S04] MUFU.RCP R22, R28 ;
+    [B--2---:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert engine.audit_sass(clean_softmax, arch="sm_103a").findings == []
+
+    # Clean negative 2: Single-op MUFU.TANH SiLU
+    clean_tanh = """
+.entry silu_tanh_opt
+    [B------:R-:W0:Y:S04] MUFU.TANH R21, R28 ;
+    [B0-----:R-:W-:Y:S04] FFMA R22, R28, R21, R28 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert engine.audit_sass(clean_tanh, arch="sm_103a").findings == []
+
+
+# ---------------------------------------------------------------------------
+# S103-011: B300 R2UR <8c/10c Stall Hazard (Ignores W0/B0) & REDUX vs CREDUX
+# ---------------------------------------------------------------------------
+
+def test_s103_011_redux_and_r2ur_hazard_positive_and_negative() -> None:
+    engine = _offline_engine(rules={"S103-011"})
+
+    # Positive 1: Exact Note #020 landmine — R2UR with W0/B0 at S06 (< 8c UDP floor) + vector S08 (< 10c)
+    bad_r2ur = """
+.entry r2ur_stale_bug
+    [B------:R-:W0:Y:S06] R2UR UR10, R23 ;
+    [B0-----:R-:W-:Y:S06] UIMAD UR8, UR10, UR5, URZ ;
+    [B------:R-:W1:Y:S08] R2UR UR12, R24 ;
+    [B-1----:R-:W-:Y:S04] FFMA R4, R5, UR12, R6 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_r2ur = engine.audit_sass(bad_r2ur, arch="sm_103a")
+    assert len(rep_r2ur.findings) == 1
+    f = rep_r2ur.findings[0]
+    assert f.rule_id == "S103-011"
+    assert f.severity == "critical"
+    assert f.metadata["kind"] == "r2ur_stall_hazard"
+    assert f.metadata["hazard_count"] == 2
+    assert f.metadata["hazards"][0]["required_cycles"] == 8
+    assert f.metadata["hazards"][0]["relied_on_scoreboard"] is True
+    assert f.metadata["hazards"][1]["required_cycles"] == 10
+
+    # Positive 2: Legacy REDUX.SUM.S32 and REDUX.MAX.S32 on B300 (Note #023)
+    bad_redux = """
+.entry redux_legacy_b300
+    [B------:R-:W0:Y:S02] REDUX.SUM.S32 UR4, R4 ;
+    [B------:R-:W1:Y:S02] REDUX.MAX.S32 UR5, R5 ;
+    [B01----:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_rx = engine.audit_sass(bad_redux, arch="sm_103a")
+    kinds = {x.metadata["kind"] for x in rep_rx.findings}
+    assert kinds == {"redux_sum_legacy_latency", "redux_max_min_use_credux"}
+
+    # Clean negative: explicit S08 (UDP) and S10 (Vector) after R2UR + fast CREDUX.MAX.S32
+    clean = """
+.entry r2ur_and_credux_clean
+    [B------:R-:W-:Y:S08] R2UR UR10, R23 ;
+    [B------:R-:W-:Y:S06] UIMAD UR8, UR10, UR5, URZ ;
+    [B------:R-:W-:Y:S10] R2UR UR12, R24 ;
+    [B------:R-:W-:Y:S04] FFMA R4, R5, UR12, R6 ;
+    [B------:R-:W0:Y:S02] CREDUX.MAX.S32 UR6, R4 ;
+    [B0-----:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert engine.audit_sass(clean, arch="sm_103a").findings == []
+
 

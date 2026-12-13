@@ -1,4 +1,4 @@
-"""SM120 (GB202 / RTX 5090 / PRO 6000) silicon-law audit rules S120-001 through S120-005."""
+"""SM120 (GB202 / RTX 5090 / PRO 6000) silicon-law audit rules S120-001 through S120-006."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from sasskit.audit.engine import AuditContext, AuditFinding
-from sasskit.ir.model import SassInsn
+from sasskit.ir.model import SassInsn, analyze_desc_ur_policies
 
 _DESC_UR_RE = re.compile(r"desc\[\s*UR(\d+)\s*\]", re.IGNORECASE)
 _HEX_OR_INT_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|\d+)$")
@@ -158,8 +158,16 @@ def rule_s120_001_port_b_overload(ctx: AuditContext) -> list[AuditFinding]:
     return findings
 
 
+def _extract_desc_ur(ins: SassInsn) -> int | None:
+    for op in ins.operands:
+        m = _DESC_UR_RE.search(op)
+        if m:
+            return int(m.group(1))
+    return None
+
+
 def rule_s120_002_missing_enl2(ctx: AuditContext) -> list[AuditFinding]:
-    """S120-002: Missing `.ENL2` on `LDG.E.EF.{64,128}` (`ptxas 13.3` compressed L2 bug, #014)."""
+    """S120-002: Missing `.ENL2` / `desc[UR]` on `LDG.E.{EF,NA,LU}.{64,128}` (#014, #021)."""
     k = ctx.kernel
     if not k.insns:
         return []
@@ -167,47 +175,93 @@ def rule_s120_002_missing_enl2(ctx: AuditContext) -> list[AuditFinding]:
     cfg = ctx.laws.get("s120_002", {})
     widths = {str(w).upper() for w in cfg.get("widths", ["64", "128"])}
 
-    bad_idxs: list[int] = []
+    # Explicit L2 rescue descriptors (UR{k+1} = 0x16f00000 / 0x14f00000 / 0x10f00000, Note #021)
+    valid_policies, _swapped = analyze_desc_ur_policies(k)
+    rescued_desc_urs = {
+        k_even
+        for k_even, (pname, _val, _idx) in valid_policies.items()
+        if pname in ("evict-normal", "evict-last", "evict-unchanged")
+    }
+
+    bad_ef_idxs: list[int] = []
+    bad_na_lu_idxs: list[int] = []
     for ins in k.insns:
-        if ins.base_op.upper() != "LDG":
+        if ins.base_op.upper() != "LDG" or not ins.has_modifier("E"):
             continue
-        if (
-            ins.has_modifier("E")
-            and ins.has_modifier("EF")
-            and any(ins.has_modifier(w) for w in widths)
-            and not ins.has_modifier("ENL2")
-        ):
-            bad_idxs.append(ins.idx)
+        if ins.has_modifier("ENL2"):
+            continue
+        if not any(ins.has_modifier(w) for w in widths):
+            continue
+        desc_ur = _extract_desc_ur(ins)
+        if desc_ur is not None and desc_ur in rescued_desc_urs:
+            continue
 
-    if not bad_idxs:
-        return []
+        if ins.has_modifier("EF"):
+            bad_ef_idxs.append(ins.idx)
+        elif ins.has_modifier("NA") or ins.has_modifier("LU"):
+            bad_na_lu_idxs.append(ins.idx)
 
-    return [
-        AuditFinding(
-            rule_id="S120-002",
-            severity="high",
-            arch=ctx.arch,
-            kernel=k.name,
-            window=(bad_idxs[0], bad_idxs[-1] + 1),
-            insn_indices=bad_idxs,
-            title="Missing .ENL2 on LDG.E.EF.{64,128} (ptxas 13.3 Bug)",
-            detail=(
-                f"{len(bad_idxs)} LDG.E.EF.{{64,128}} load(s) omit .ENL2. "
-                "This ptxas 13.3 bug evicts compressed lines from GB202's 2.5x L2 under COMP_GENERIC=1 "
-                "(Note #014)."
-            ),
-            estimated_impact="up to 2.04x GEMV speedup",
-            recommended_pass="rewrite:l2-policy --fix-enl2",
-            metadata={
-                "missing_enl2_count": len(bad_idxs),
-                "widths": sorted(widths),
-            },
+    findings: list[AuditFinding] = []
+    if bad_ef_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="S120-002",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(bad_ef_idxs[0], bad_ef_idxs[-1] + 1),
+                insn_indices=bad_ef_idxs,
+                title="Missing .ENL2 on LDG.E.EF.{64,128} (ptxas 13.3 Bug)",
+                detail=(
+                    f"{len(bad_ef_idxs)} LDG.E.EF.{{64,128}} load(s) omit .ENL2 and lack an explicit "
+                    "rescue desc[UR] policy (0x16f00000/0x14f00000). This ptxas 13.3 bug evicts "
+                    "compressed lines from GB202's 2.5x L2 under COMP_GENERIC=1 and demotes L2 fills "
+                    "to 1/16-way .EF (Notes #014, #021)."
+                ),
+                estimated_impact="up to 2.04x GEMV speedup",
+                recommended_pass="rewrite:l2-policy --fix-enl2",
+                metadata={
+                    "kind": "missing_enl2_ef",
+                    "missing_enl2_count": len(bad_ef_idxs),
+                    "widths": sorted(widths),
+                    "rescued_desc_urs": sorted(rescued_desc_urs),
+                },
+            )
         )
-    ]
+
+    if bad_na_lu_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="S120-002",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(bad_na_lu_idxs[0], bad_na_lu_idxs[-1] + 1),
+                insn_indices=bad_na_lu_idxs,
+                title="Bare LDG.E.{NA,LU}.{64,128} Silent 1-Way .EF L2 Demotion",
+                detail=(
+                    f"{len(bad_na_lu_idxs)} bare LDG.E.{{NA,LU}}.{{64,128}} load(s) omit .ENL2 and "
+                    "lack an explicit desc[UR] L2 policy (URk=URZ, URk+1=0x16f00000/0x14f00000). "
+                    "On SM120 silicon, bare .v4/.v2 .NA/.LU silently confines L2 fills to a single "
+                    "1/16-way .EF partition (49.4% retention); attach desc[0x16f00000/0x14f00000] "
+                    "or widen to .v8 (LDG.E.NA.ENL2.256) for 100% L2 rescue (Note #021)."
+                ),
+                estimated_impact="49.4% -> 100% L2 retention on reused gathers",
+                recommended_pass="rewrite:l2-policy --evict-normal",
+                metadata={
+                    "kind": "bare_ldg_na_lu_1way_ef",
+                    "missing_enl2_count": len(bad_na_lu_idxs),
+                    "widths": sorted(widths),
+                    "rescued_desc_urs": sorted(rescued_desc_urs),
+                },
+            )
+        )
+
+    return findings
 
 
 def rule_s120_003_streaming_evict_first(ctx: AuditContext) -> list[AuditFinding]:
-    """S120-003: Streaming `LDGSTS`/`LDG` weight loops without `L2::evict_first` (`0x12f00000`, #004)."""
+    """S120-003: Streaming `LDGSTS`/`LDG` weight loops without `L2::evict_first` & swapped HI/LO `desc[UR]` (#004, #008, #021)."""
     k = ctx.kernel
     if not k.insns:
         return []
@@ -216,17 +270,72 @@ def rule_s120_003_streaming_evict_first(ctx: AuditContext) -> list[AuditFinding]
     ef_desc_val = int(str(cfg.get("evict_first_desc", "0x12f00000")), 0)
     min_loads = int(cfg.get("min_streaming_loads", 4))
 
-    # Track uniform registers initialized with L2::evict_first descriptor 0x12f00000
-    ef_desc_urs: set[int] = set()
-    for ins in k.insns:
-        if ins.base_op.upper() in ("UMOV", "ULOP3", "UIADD3") and len(ins.operands) >= 2:
-            dst_us = ins.dst_ugprs()
-            if dst_us:
-                for op in ins.operands[1:]:
-                    v = _parse_imm(op)
-                    if v == ef_desc_val:
-                        ef_desc_urs.update(dst_us)
+    # Decode 64-bit little-endian desc[URk] pairs:
+    #   VALID:   UR{k}   (even, bits[31:0])  = URZ (0x0)
+    #            UR{k+1} (odd,  bits[63:32]) = 0x12f00000 (evict_first)
+    #   SWAPPED: UR{k}   (even, bits[31:0])  = 0x12f00000 -> bits[63:52] == 0 (inert no-op bug!)
+    valid_policies, swapped_policies = analyze_desc_ur_policies(k)
+    ef_desc_urs = {
+        k_even
+        for k_even, (pname, hi_word, _idx) in valid_policies.items()
+        if pname == "evict-first" or hi_word == ef_desc_val
+    }
 
+    findings: list[AuditFinding] = []
+
+    # 1. Flag swapped HI/LO desc[UR] register pairs as a critical silent no-op bug!
+    swapped_load_idxs: list[int] = []
+    swapped_urs_used: set[int] = set()
+    if swapped_policies:
+        for ins in k.insns:
+            if ins.base_op.upper() not in ("LDG", "LDGSTS", "STG"):
+                continue
+            d_ur = _extract_desc_ur(ins)
+            if d_ur is not None and d_ur in swapped_policies:
+                swapped_load_idxs.append(ins.idx)
+                swapped_urs_used.add(d_ur)
+
+    if swapped_load_idxs:
+        swapped_umov_idxs = sorted(
+            {swapped_policies[u][2] for u in swapped_urs_used}
+        )
+        pair_descs = [
+            f"desc[UR{u}] (UR{u}=0x{swapped_policies[u][1]:08x} should be in odd UR{u + 1})"
+            for u in sorted(swapped_urs_used)
+        ]
+        all_swapped = sorted(set(swapped_umov_idxs + swapped_load_idxs))
+        findings.append(
+            AuditFinding(
+                rule_id="S120-003",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(all_swapped[0], all_swapped[-1] + 1),
+                insn_indices=all_swapped,
+                title="Swapped HI/LO desc[UR] L2 Policy Register Pair (Inert No-Op Bug)",
+                detail=(
+                    f"{len(swapped_load_idxs)} memory op(s) reference swapped little-endian "
+                    f"64-bit descriptor(s): {', '.join(pair_descs)}. On Blackwell, bits[63:52] "
+                    "reside in the ODD register UR{k+1}; writing the policy constant to EVEN "
+                    "UR{k} leaves bits[63:52]==0 (100% inert no-op!). Emit `UMOV URk, URZ ; "
+                    "UMOV UR{k+1}, 0x12f00000 ;` instead (Notes #008, #021)."
+                ),
+                estimated_impact="Silent L2 policy no-op (-6..8% decode latency lost)",
+                recommended_pass="rewrite:l2-policy --evict-first",
+                metadata={
+                    "kind": "swapped_desc_ur_hi_lo",
+                    "swapped_urs": sorted(swapped_urs_used),
+                    "swapped_umov_indices": swapped_umov_idxs,
+                    "swapped_load_indices": swapped_load_idxs,
+                    "known_evict_first_urs": sorted(ef_desc_urs),
+                    "target_descriptor": f"0x{ef_desc_val:08x}",
+                },
+            )
+        )
+
+    swapped_load_set = set(swapped_load_idxs)
+
+    # 2. Check streaming LDG/LDGSTS loops lacking valid L2::evict_first
     spans: list[tuple[tuple[int, int] | None, list[int]]] = []
     if k.loops:
         for lp in k.loops:
@@ -234,7 +343,6 @@ def rule_s120_003_streaming_evict_first(ctx: AuditContext) -> list[AuditFinding]
     else:
         spans.append((None, list(range(k.tail))))
 
-    findings: list[AuditFinding] = []
     for win, idxs in spans:
         streaming_without_ef: list[int] = []
         total_stream_loads = 0
@@ -243,18 +351,16 @@ def rule_s120_003_streaming_evict_first(ctx: AuditContext) -> list[AuditFinding]
             if ins.base_op.upper() not in ("LDG", "LDGSTS"):
                 continue
             total_stream_loads += 1
+            if i in swapped_load_set:
+                continue
             # Explicit cache eviction modifiers already present?
             if ins.has_modifier("EF") or ins.has_modifier("CS") or ins.has_modifier("LU"):
                 continue
-            # Check desc[URn] against known 0x12f00000 descriptors
-            uses_ef_desc = False
-            for op in ins.operands:
-                m = _DESC_UR_RE.search(op)
-                if m and int(m.group(1)) in ef_desc_urs:
-                    uses_ef_desc = True
-                    break
-            if not uses_ef_desc:
-                streaming_without_ef.append(i)
+            # Check desc[URk] against valid even bases whose odd UR{k+1} holds 0x12f00000
+            d_ur = _extract_desc_ur(ins)
+            if d_ur is not None and d_ur in ef_desc_urs:
+                continue
+            streaming_without_ef.append(i)
 
         if len(streaming_without_ef) >= min_loads:
             findings.append(
@@ -268,12 +374,13 @@ def rule_s120_003_streaming_evict_first(ctx: AuditContext) -> list[AuditFinding]
                     title="Streaming LDG/LDGSTS Loop Without L2::evict_first",
                     detail=(
                         f"{len(streaming_without_ef)}/{total_stream_loads} streaming LDG/LDGSTS "
-                        f"load(s) lack L2::evict_first descriptor (0x{ef_desc_val:08x}) or .EF/.CS/.LU "
-                        "policy, polluting L2 KV cache (Note #004)."
+                        f"load(s) lack L2::evict_first descriptor (URk=URZ, URk+1=0x{ef_desc_val:08x}) "
+                        "or .EF/.CS/.LU policy, polluting L2 KV cache (Notes #004, #008)."
                     ),
                     estimated_impact="-6..8% E2E decode latency",
                     recommended_pass="rewrite:l2-policy --evict-first",
                     metadata={
+                        "kind": "missing_evict_first",
                         "missing_ef_count": len(streaming_without_ef),
                         "total_streaming_loads": total_stream_loads,
                         "known_evict_first_urs": sorted(ef_desc_urs),
@@ -384,10 +491,121 @@ def rule_s120_005_icache_cliff(ctx: AuditContext) -> list[AuditFinding]:
     return findings
 
 
+def rule_s120_006_shfl_ffma_yield_lockin(ctx: AuditContext) -> list[AuditFinding]:
+    """S120-006: Split-warp `SHFL || FFMA` greedy SMSP lock-in (`FFMA` `hi[45]=1` `Y=1`, #023)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("s120_006", {})
+    min_ffma_y1 = int(cfg.get("min_ffma_y1", 4))
+    min_shfl_ops = int(cfg.get("min_shfl_ops", 1))
+
+    shfl_idxs = [ins.idx for ins in k.insns if ins.base_op.upper() == "SHFL"]
+    if len(shfl_idxs) < min_shfl_ops:
+        return []
+
+    shfl_loops = {
+        id(lp)
+        for lp in k.loops
+        if any(k.insns[i].base_op.upper() == "SHFL" for i in lp.body_insns)
+    }
+
+    findings: list[AuditFinding] = []
+    if k.loops:
+        for lp in k.loops:
+            # Target vector FFMA ONLY (never UFFMA or FFMA2) carrying hi[45]=1 (yield_flag=True)
+            ffma_y1 = [
+                i
+                for i in lp.body_insns
+                if k.insns[i].base_op.upper() == "FFMA"
+                and k.insns[i].ctrl is not None
+                and k.insns[i].ctrl.yield_flag
+            ]
+            if len(ffma_y1) < min_ffma_y1:
+                continue
+            lp_shfl = [i for i in lp.body_insns if k.insns[i].base_op.upper() == "SHFL"]
+            other_shfl = len(shfl_idxs) - len(lp_shfl)
+            split_warp = other_shfl > 0 or bool(shfl_loops - {id(lp)})
+            if not split_warp and len(lp_shfl) < max(2, min_shfl_ops):
+                continue
+
+            s1_cnt = sum(
+                1 for i in ffma_y1 if k.insns[i].ctrl is not None and k.insns[i].ctrl.stall <= 2
+            )
+            findings.append(
+                AuditFinding(
+                    rule_id="S120-006",
+                    severity="high" if split_warp else "medium",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(lp.start, lp.end),
+                    insn_indices=ffma_y1,
+                    title="SM120 SHFL || FFMA Greedy Lock-In (FFMA hi[45]=1 NO-YIELD)",
+                    detail=(
+                        f"{len(ffma_y1)} vector FFMA instruction(s) ({s1_cnt} at stall<=2) in loop "
+                        f"[{lp.start}, {lp.end}) carry hi[45]=1 (Y=1 / NO-YIELD) alongside "
+                        f"{len(shfl_idxs)} co-resident SHFL collective op(s). On SM120, greedy "
+                        "NO-YIELD FFMA warps monopolize the SMSP issue slot and starve SHFL warps "
+                        "(16w eta=1.00); clearing bit 45 (yield=0) recovers eta=1.86-1.92 "
+                        "(-45.9%..-47.8% wall time at +0.40% solo, Note #023)."
+                    ),
+                    estimated_impact="-45.9%..-47.8% wall time (eta 1.00 -> 1.86-1.92)",
+                    recommended_pass="rewrite:sm120-shfl-ffma-y0",
+                    metadata={
+                        "ffma_y1_count": len(ffma_y1),
+                        "ffma_y1_low_stall_count": s1_cnt,
+                        "shfl_count": len(shfl_idxs),
+                        "split_warp": split_warp,
+                    },
+                )
+            )
+    else:
+        # Loop-free split-warp CTA with separate SHFL and FFMA blocks
+        ffma_y1 = [
+            ins.idx
+            for ins in k.insns
+            if ins.base_op.upper() == "FFMA"
+            and ins.ctrl is not None
+            and ins.ctrl.yield_flag
+        ]
+        if len(ffma_y1) >= min_ffma_y1:
+            shfl_blks = {b.id for i in shfl_idxs if (b := k.block_of(i)) is not None}
+            ffma_blks = {b.id for i in ffma_y1 if (b := k.block_of(i)) is not None}
+            split_warp = bool(shfl_blks - ffma_blks) or bool(ffma_blks - shfl_blks)
+            if split_warp:
+                findings.append(
+                    AuditFinding(
+                        rule_id="S120-006",
+                        severity="medium",
+                        arch=ctx.arch,
+                        kernel=k.name,
+                        window=(ffma_y1[0], ffma_y1[-1] + 1),
+                        insn_indices=ffma_y1,
+                        title="SM120 SHFL || FFMA Greedy Lock-In (FFMA hi[45]=1 NO-YIELD)",
+                        detail=(
+                            f"{len(ffma_y1)} vector FFMA instruction(s) carry hi[45]=1 (Y=1 / NO-YIELD) "
+                            f"alongside {len(shfl_idxs)} co-resident SHFL op(s) in separate block(s). "
+                            "Clearing bit 45 (yield=0) eliminates SM120 SMSP lock-in (-45.9% wall, Note #023)."
+                        ),
+                        estimated_impact="-45.9%..-47.8% wall time (eta 1.00 -> 1.86-1.92)",
+                        recommended_pass="rewrite:sm120-shfl-ffma-y0",
+                        metadata={
+                            "ffma_y1_count": len(ffma_y1),
+                            "shfl_count": len(shfl_idxs),
+                            "split_warp": True,
+                        },
+                    )
+                )
+
+    return findings
+
+
 SM120_RULES = (
     ("S120-001", rule_s120_001_port_b_overload),
     ("S120-002", rule_s120_002_missing_enl2),
     ("S120-003", rule_s120_003_streaming_evict_first),
     ("S120-004", rule_s120_004_hmma_yield_polarization),
     ("S120-005", rule_s120_005_icache_cliff),
+    ("S120-006", rule_s120_006_shfl_ffma_yield_lockin),
 )

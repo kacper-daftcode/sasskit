@@ -9,7 +9,7 @@
 ### Verified on Blackwell Silicon
 - **4-Gate Certified Tuning (`SM120` RTX PRO 6000):** End-to-end Gate 0 (assemble) → Gate 1 (`legality_diff == 0` + `roundtrip_strict`) → Gate 2 (cost-model triage) → Gate 3 (counter-ordered 15-rep AB/BA with 128 MiB cold-L2 flush & >250 µs VRM warmup) achieved **15/15 AB/BA wins (+61.9%, 2.62×)** with **0 bit diffs** and 3× deterministic SHA-256 parity.
 - **Zero-Code Runtime Hot-Swap (`libsasskit_hook.so` on `SM120`):** Pure C11 `LD_PRELOAD` interceptor (`-Wall -Wextra -Werror`, built-in FIPS-180-4 SHA-256, zero external deps) verified live on RTX PRO 6000 capturing unmodified cubins in `record` mode and transparently swapping replacements in memory in `apply` mode with zero disk edits.
-- **Production SASS Rewriting & MegaVM `.nvlop` Factory:** Live `reuse-inject` + `l2-policy:evict-first` (`UR6:UR7 = 0x12f00000`) applied 166 `.reuse` + 17 `evict-first` sites on `attention_v43b.frozen.sass` with **0 rollbacks**; live `NvlopFixer` repaired V1–V6 violations against compiled `nvl-verify --daemon` and produced verified Ed25519 `.nvlop` packages.
+- **Production SASS Rewriting & MegaVM `.nvlop` Factory:** Live `reuse-inject` + `l2-policy:evict-first` (`UR6=URZ, UR7=0x12f00000`) applied 166 `.reuse` + 17 `evict-first` sites on `attention_v43b.frozen.sass` with **0 rollbacks**; live `NvlopFixer` repaired V1–V6 violations against compiled `nvl-verify --daemon` and produced verified Ed25519 `.nvlop` packages.
 - **113 / 113 tests passing** across offline, live `cubit`, live `nvl-verify`, live SM120 GPU, and full 9-subcommand CLI end-to-end suites.
 
 ## Ecosystem Architecture
@@ -27,8 +27,8 @@
         |                 +-------------------------------------+                 |
         |                 |            sasskit v2 CLI           |                 |
         |                 +-------------------------------------+                 |
-        |                 | audit        (17 silicon-law rules) |                 |
-        |                 | rewrite      (8 deterministic passes)|                |
+        |                 | audit        (25 silicon-law rules) |                 |
+        |                 | rewrite      (9 deterministic passes)|                |
         |                 | tune         (Stage 1 + Stage 2)    |                 |
         |                 | forge        (extract + symbolic RA)|                 |
         |                 | build-nvlop  (V1-V6 repair + sign)  |                 |
@@ -55,7 +55,7 @@
 
 - **`blackwell-isa` / `cubit`** — deterministic assembler (`asm_template` / `asm_standalone`), disassembler (`disassemble_frozen`), symbolic register allocator (`ra --mode full`), scheduler (`SchedConfig` + M4.7 replay), `prof_cubin`, CFG/liveness analysis, and formal legality oracle (`legality_report(flow=True)` / `legality_diff`).
 - **`mercury`** — optional PTX-level seed generator integrated into `TuneOrchestrator` when `mercury.so` and PTX source are present.
-- **`sasskit` v2** — 17-rule static silicon-law auditor (`audit`), 8 deterministic passes with Gate 0 + Gate 1 atomic rollback (`rewrite`), 4-gate certified CPU+GPU tuning funnel (`tune`), MegaVM tasklet builder/repair loop/signer (`build-nvlop`), hot-loop contract extractor & symbolic SASS compiler (`forge`), static fatbin surgeon (`patch`), content-addressed registry + C11 `LD_PRELOAD` interceptor (`store` / `libsasskit_hook.so`), fleet telemetry queue (`fleet-watch`), and Day-1 architecture onboarding (`harvest-laws`).
+- **`sasskit` v2** — 25-rule static silicon-law auditor (`audit`), 9 deterministic passes with Gate 0 + Gate 1 atomic rollback (`rewrite`), 4-gate certified CPU+GPU tuning funnel (`tune`), MegaVM tasklet builder/repair loop/signer (`build-nvlop`), hot-loop contract extractor & symbolic SASS compiler (`forge`), static fatbin surgeon (`patch`), content-addressed registry + C11 `LD_PRELOAD` interceptor (`store` / `libsasskit_hook.so`), fleet telemetry queue (`fleet-watch`), and Day-1 architecture onboarding (`harvest-laws`).
 - **`nvl-verify` / `NVL-os`** — `<1 ms` persistent GPU-eBPF verifier (`V1–V6`), RFC 8032 Ed25519 `.nvlop` signing/verification, `nvl-trayd` Unix-socket IPC (`Zone B` isolated AB/BA execution & `Zone A` P0 `p99 ITL` guard), lock-free MegaVM Flight Recorder, and `nvl-harvest` hardware calibration profiles.
 
 ## Installation
@@ -94,7 +94,7 @@ LD_PRELOAD=build/libsasskit_hook.so SASSKIT_MODE=apply  SASSKIT_STORE=/var/lib/s
 
 All 9 subcommands are exposed through the unified `sasskit` CLI (`sasskit --help` or `python -m sasskit --help`):
 
-### 1. `audit` — Static 17-Rule Silicon-Law X-Ray (100% CPU Offline)
+### 1. `audit` — Static 25-Rule Silicon-Law X-Ray (100% CPU Offline)
 
 ```bash
 sasskit audit kernel.frozen.sass --arch sm_103a
@@ -105,7 +105,8 @@ sasskit audit kernel.cubin -k fwd_k512 --fail-on high
 ### 2. `rewrite` — Deterministic SASS-to-SASS Passes (Gate 0 + Gate 1 Atomic Rollback)
 
 ```bash
-# Apply specific passes (reuse-inject, ws-yield-polarize, l2-policy:{evict-first,fix-enl2},
+# Apply specific passes (reuse-inject, ws-yield-polarize, sm120-shfl-ffma-y0[:s2],
+# l2-policy:{evict-first,evict-normal,evict-last,evict-unchanged,fix-enl2},
 # sm120-port-balance, b300-ffma2-ur, b300-credux, reg-rescue, coexec-polite)
 sasskit rewrite kernel.frozen.sass --arch sm_120 --passes reuse-inject,l2-policy:evict-first -o opt.sass --json
 
@@ -197,14 +198,14 @@ sasskit/
 │   └── profiles/                   # Preset profiles (sm120_llm_decode, sm120_crypto_int,
 │                                   #   b300_attn_tcgen05, b300_coexec_polite, b300_megavm_nvlop)
 ├── src/sasskit/
-│   ├── audit/                      # 17-rule AuditEngine (COM-001..006, S120-001..005, S103-001..006)
+│   ├── audit/                      # 25-rule AuditEngine (COM-001..008, S120-001..006, S103-001..011)
 │   ├── backend/                    # cubit_bridge, fatbin, patcher, mercury_bridge, nvl_bridge
 │   ├── certify/                    # 4-gate CertificationFunnel, correctness, bench_local, bench_zoneb
 │   ├── deploy/                     # fleet_watch (Flight Recorder + store), harvest (Day-1 laws)
 │   ├── forge/                      # extract (HotLoopContract), symbolic (SymbolicRegs), loop (ForgeEngineV2)
 │   ├── ir/                         # Frozen SASS IR, CFG/natural loops, windows, semantic diff
 │   ├── nvlop/                      # builder (ABI lowering), fixer (V1-V6 repair loop), canary (Ed25519)
-│   ├── rewrite/                    # RewritePipeline + 8 deterministic silicon-law passes
+│   ├── rewrite/                    # RewritePipeline + 9 deterministic silicon-law passes
 │   ├── store/                      # ArtifactStore (content-addressed blobs, certs, atomic index.tsv)
 │   ├── tune/                       # Stage 1 portfolio, Stage 2 M4.7 window search, TuneOrchestrator
 │   └── cli.py                      # Unified 9-subcommand `sasskit` CLI

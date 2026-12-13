@@ -1,4 +1,4 @@
-"""SM120 L2 cache-policy rewrites: ``fix-enl2`` (Note #014) and ``evict-first`` (Note #004).
+"""Blackwell L2 cache-policy rewrites: ``fix-enl2`` (#014) and ``desc[UR]`` policies (#004, #008, #021).
 
 Modes:
 - ``fix-enl2``: Fixes the ``ptxas 13.3`` silent bug on ``LDG.E.EF.{64,128,U64,256}``
@@ -8,10 +8,16 @@ Modes:
   (e.g. ``LDG.E.EF.ENL2.256`` or extended 64/128 tables), and falls back cleanly to
   normal L2 cache-allocate (dropping ``.EF`` -> ``LDG.E.{64,128}``) when 64/128-bit
   ``.ENL2`` is absent from the ISA table.
-- ``evict-first``: Identifies streaming ``LDG``/``LDGSTS`` loads using ``desc[URn]``
-  in hot loops, allocates a completely unused even-aligned uniform pair ``URk:URk+1``,
-  emits ``UMOV URk, 0x12f00000 ; UMOV URk+1, URZ ;`` in the kernel prologue (with
-  silicon-safe uniform stall distance >= 13 and ``Y=0`` on ``S13`` for 0 OPEX), and
+- ``evict-first`` (``0x12f00000``), ``evict-last`` (``0x14f00000``),
+  ``evict-normal`` (``0x16f00000``), ``evict-unchanged`` (``0x10f00000``):
+  Identifies ``LDG``/``LDGSTS`` loads using ``desc[URn]`` in hot loops (or kernel body),
+  allocates a completely unused even-aligned uniform pair ``URk:URk+1``, and emits the
+  verified 64-bit little-endian Blackwell descriptor prologue (Notes #008, #021):
+
+      UMOV UR{k},   URZ ;          // bits[31:0]  = 0x00000000 (low 32-bit word)
+      UMOV UR{k+1}, 0x12f00000 ;   // bits[63:32] = policy hi word (bits[63:52] = 0x12f/0x14f/0x16f/0x10f)
+
+  with silicon-safe uniform stall distance >= 13 and ``Y=0`` on ``S13`` (0 OPEX), then
   retargets ``desc[URn]`` -> ``desc[URk]``.
 """
 
@@ -21,7 +27,14 @@ import re
 
 from sasskit.audit.engine import AuditPlan
 from sasskit.backend.cubit_bridge import CubitBridge
-from sasskit.ir.model import ControlWord, KernelIR, SassInsn
+from sasskit.ir.model import (
+    DESC_POLICY_BY_MODE,
+    DESC_POLICY_EVICT_FIRST,
+    ControlWord,
+    KernelIR,
+    SassInsn,
+    analyze_desc_ur_policies,
+)
 from sasskit.rewrite.pipeline import (
     RewriteResult,
     Site,
@@ -35,29 +48,19 @@ from sasskit.rewrite.pipeline import (
 )
 
 _DESC_UR_RE = re.compile(r"desc\[\s*UR(\d+)\s*\]", re.IGNORECASE)
-_IMM_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|\d+)$")
 _ENL2_TARGET_WIDTHS = frozenset({"64", "128", "U64", "256"})
-_EVICT_FIRST_DESC = 0x12F00000
+_EVICT_FIRST_DESC = DESC_POLICY_EVICT_FIRST
+_VALID_MODES = frozenset({"fix-enl2", *DESC_POLICY_BY_MODE.keys()})
 
 
-def _parse_imm(tok: str) -> int | None:
-    s = tok.strip()
-    if not _IMM_RE.match(s):
-        return None
-    try:
-        return int(s, 0)
-    except ValueError:
-        return None
-
-
-def _known_evict_first_urs(kernel: KernelIR, desc_val: int = _EVICT_FIRST_DESC) -> set[int]:
-    urs: set[int] = set()
-    for ins in kernel.insns:
-        if ins.base_op.upper() in ("UMOV", "ULOP3", "UIADD3") and len(ins.operands) >= 2:
-            dsts = ins.dst_ugprs()
-            if dsts and any(_parse_imm(op) == desc_val for op in ins.operands[1:]):
-                urs.update(dsts)
-    return urs
+def _known_policy_urs(kernel: KernelIR, desc_val: int, mode: str) -> set[int]:
+    """Return even base ``UR{k}`` indices whose ODD high word ``UR{k+1}`` holds ``desc_val``/``mode``."""
+    valid_policies, _swapped = analyze_desc_ur_policies(kernel)
+    return {
+        k_even
+        for k_even, (pname, hi_word, _idx) in valid_policies.items()
+        if hi_word == desc_val or pname == mode
+    }
 
 
 def _choose_fix_enl2_opcode(
@@ -100,29 +103,38 @@ def _choose_fix_enl2_opcode(
 
 
 class L2PolicyPass:
-    """SM120 L2 policy pass supporting ``fix-enl2`` and ``evict-first`` modes."""
+    """Blackwell L2 policy pass supporting ``fix-enl2``, ``evict-first``, ``evict-normal``, ``evict-last``, and ``evict-unchanged``."""
 
     name: str = "l2-policy"
-    supported_archs: frozenset[str] = frozenset({"sm_120", "sm_121a"})
+    supported_archs: frozenset[str] = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
 
     def __init__(
         self,
         *,
         mode: str = "evict-first",
-        evict_first_desc: int = _EVICT_FIRST_DESC,
+        evict_first_desc: int | None = None,
         bridge: CubitBridge | None = None,
     ) -> None:
         norm_mode = mode.strip().lower().replace("_", "-")
-        if norm_mode not in ("fix-enl2", "evict-first"):
-            raise ValueError(f"Unsupported l2-policy mode `{mode}`; expected 'fix-enl2' or 'evict-first'.")
+        if norm_mode not in _VALID_MODES:
+            valid_list = ", ".join(sorted(_VALID_MODES))
+            raise ValueError(f"Unsupported l2-policy mode `{mode}`; expected one of: {valid_list}.")
         self.mode = norm_mode
-        self.evict_first_desc = evict_first_desc
+        if norm_mode == "fix-enl2":
+            self.supported_archs = frozenset({"sm_120", "sm_121a"})
+            self.desc_val = _EVICT_FIRST_DESC if evict_first_desc is None else int(evict_first_desc)
+        else:
+            self.supported_archs = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
+            default_desc = DESC_POLICY_BY_MODE[norm_mode]
+            self.desc_val = default_desc if evict_first_desc is None else int(evict_first_desc)
+        # Preserve backwards-compatible attribute name
+        self.evict_first_desc = self.desc_val
         self.bridge = bridge
 
     def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
         if self.mode == "fix-enl2":
             return self._analyze_fix_enl2(kernel)
-        return self._analyze_evict_first(kernel)
+        return self._analyze_policy_desc(kernel)
 
     def _analyze_fix_enl2(self, kernel: KernelIR) -> list[Site]:
         sites: list[Site] = []
@@ -155,11 +167,11 @@ class L2PolicyPass:
             )
         return sites
 
-    def _analyze_evict_first(self, kernel: KernelIR) -> list[Site]:
+    def _analyze_policy_desc(self, kernel: KernelIR) -> list[Site]:
         if not kernel.insns:
             return []
 
-        ef_urs = _known_evict_first_urs(kernel, self.evict_first_desc)
+        already_matching_urs = _known_policy_urs(kernel, self.desc_val, self.mode)
 
         # Target streaming LDG/LDGSTS inside hot loops (fallback to whole kernel if no loops)
         if kernel.loops:
@@ -172,15 +184,17 @@ class L2PolicyPass:
             ins = kernel.insns[i]
             if ins.base_op.upper() not in ("LDG", "LDGSTS"):
                 continue
-            if ins.has_modifier("EF") or ins.has_modifier("CS") or ins.has_modifier("LU"):
-                continue
+            if self.mode == "evict-first":
+                # Skip loads already carrying explicit eviction/streaming modifiers
+                if ins.has_modifier("EF") or ins.has_modifier("CS") or ins.has_modifier("LU"):
+                    continue
             desc_ur: int | None = None
             for op in ins.operands:
                 m = _DESC_UR_RE.search(op)
                 if m:
                     desc_ur = int(m.group(1))
                     break
-            if desc_ur is None or desc_ur in ef_urs:
+            if desc_ur is None or desc_ur in already_matching_urs:
                 continue
             targets.append((i, desc_ur))
 
@@ -191,13 +205,16 @@ class L2PolicyPass:
         if free_ur is None:
             return []
 
-        # Verify prologue UMOV pair encodes cleanly
+        # Verify little-endian 64-bit desc[UR] prologue UMOV pair encodes cleanly:
+        #   UR{free_ur}   (even, bits[31:0])  = URZ (0x00000000)
+        #   UR{free_ur+1} (odd,  bits[63:32]) = 0x12f00000 / 0x14f00000 / 0x16f00000 / 0x10f00000
         if not (
-            try_encode(self.bridge, f"UMOV UR{free_ur}, 0x{self.evict_first_desc:x}", kernel.arch)
-            and try_encode(self.bridge, f"UMOV UR{free_ur + 1}, URZ", kernel.arch)
+            try_encode(self.bridge, f"UMOV UR{free_ur}, URZ", kernel.arch)
+            and try_encode(self.bridge, f"UMOV UR{free_ur + 1}, 0x{self.desc_val:x}", kernel.arch)
         ):
             return []
 
+        policy_label = self.mode.replace("-", "_")
         sites: list[Site] = []
         for idx, old_ur in targets:
             ins = kernel.insns[idx]
@@ -215,14 +232,15 @@ class L2PolicyPass:
                     insn_idx=idx,
                     end_idx=idx + 1,
                     detail=(
-                        f"Retarget streaming {ins.opcode_full} insn[{idx}] "
-                        f"desc[UR{old_ur}] -> desc[UR{free_ur}] (L2::evict_first 0x{self.evict_first_desc:08x})."
+                        f"Retarget {ins.opcode_full} insn[{idx}] "
+                        f"desc[UR{old_ur}] -> desc[UR{free_ur}] "
+                        f"(L2::{policy_label} UR{free_ur}=URZ, UR{free_ur + 1}=0x{self.desc_val:08x})."
                     ),
                     metadata={
-                        "mode": "evict-first",
+                        "mode": self.mode,
                         "old_ur": old_ur,
                         "new_ur": free_ur,
-                        "desc_val": self.evict_first_desc,
+                        "desc_val": self.desc_val,
                     },
                 )
             )
@@ -241,7 +259,7 @@ class L2PolicyPass:
 
         if self.mode == "fix-enl2":
             return self._apply_fix_enl2(kernel, sites)
-        return self._apply_evict_first(kernel, sites)
+        return self._apply_policy_desc(kernel, sites)
 
     def _apply_fix_enl2(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:
         lines = kernel.raw_text.splitlines()
@@ -274,30 +292,33 @@ class L2PolicyPass:
             detail=f"l2-policy:fix-enl2 rewrote {len(replacements)} LDG site(s) ({', '.join(strategies)}).",
         )
 
-    def _apply_evict_first(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:
+    def _apply_policy_desc(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:
         lines = kernel.raw_text.splitlines()
         insn_lines = locate_insn_lines(kernel.raw_text)
         free_ur = int(sites[0].metadata["new_ur"])
-        desc_val = int(sites[0].metadata.get("desc_val", self.evict_first_desc))
+        desc_val = int(sites[0].metadata.get("desc_val", self.desc_val))
 
         is_frozen = any(ins.is_frozen for ins in kernel.insns)
         first_indent, _, _ = split_inline_label(lines[insn_lines[0]])
         if not first_indent:
             first_indent = "    "
 
+        # 64-bit little-endian Blackwell desc[URk] layout (Notes #008, #021):
+        #   UR{free_ur}   (even, bits[31:0])  = URZ (0x00000000)
+        #   UR{free_ur+1} (odd,  bits[63:32]) = 0x12f00000 / 0x14f00000 / 0x16f00000 / 0x10f00000
         if is_frozen:
             # S01 + S13 (Y=0 on S13 -> 0 OPEX) ensures >= 13-cycle uniform latency floor
-            # before any LDG/LDGSTS consumer in dep_latency_sm120.json!
+            # for both UR{free_ur} and UR{free_ur+1} before any LDG/LDGSTS consumer!
             c0 = ControlWord(wait_mask=0, read_bar=None, write_bar=None, yield_flag=True, stall=1)
             c1 = ControlWord(wait_mask=0, read_bar=None, write_bar=None, yield_flag=False, stall=13)
             prologue_insns = [
-                format_insn_line(c0, None, "UMOV", (f"UR{free_ur}", f"0x{desc_val:x}"), indent=first_indent),
-                format_insn_line(c1, None, "UMOV", (f"UR{free_ur + 1}", "URZ"), indent=first_indent),
+                format_insn_line(c0, None, "UMOV", (f"UR{free_ur}", "URZ"), indent=first_indent),
+                format_insn_line(c1, None, "UMOV", (f"UR{free_ur + 1}", f"0x{desc_val:x}"), indent=first_indent),
             ]
         else:
             prologue_insns = [
-                format_insn_line(None, None, "UMOV", (f"UR{free_ur}", f"0x{desc_val:x}"), indent=first_indent),
-                format_insn_line(None, None, "UMOV", (f"UR{free_ur + 1}", "URZ"), indent=first_indent),
+                format_insn_line(None, None, "UMOV", (f"UR{free_ur}", "URZ"), indent=first_indent),
+                format_insn_line(None, None, "UMOV", (f"UR{free_ur + 1}", f"0x{desc_val:x}"), indent=first_indent),
             ]
 
         replacements: dict[int, list[str]] = {}
@@ -328,7 +349,8 @@ class L2PolicyPass:
             sites_applied=len(replacements),
             sass_text=new_sass,
             detail=(
-                f"l2-policy:evict-first allocated UR{free_ur}:UR{free_ur + 1} "
-                f"(0x{desc_val:08x}) and retargeted {len(replacements)} streaming load(s)."
+                f"l2-policy:{self.mode} allocated UR{free_ur}:UR{free_ur + 1} "
+                f"(UR{free_ur}=URZ, UR{free_ur + 1}=0x{desc_val:08x}) "
+                f"and retargeted {len(replacements)} load(s)."
             ),
         )

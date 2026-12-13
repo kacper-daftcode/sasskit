@@ -1,4 +1,4 @@
-"""B300 (SM103a / SM100a) silicon-law audit rules S103-001 through S103-006."""
+"""B300 (SM103a / SM100a) silicon-law audit rules S103-001 through S103-011."""
 
 from __future__ import annotations
 
@@ -6,11 +6,24 @@ import re
 from typing import Any
 
 from sasskit.audit.engine import AuditContext, AuditFinding
-from sasskit.ir.model import SassInsn
+from sasskit.ir.model import SassInsn, analyze_desc_ur_policies
 
 _DIRECT_GPR_RE = re.compile(r"^[+-|!]*R(\d+)\b")
+_DESC_UR_RE = re.compile(r"desc\[\s*UR(\d+)\s*\]", re.IGNORECASE)
 _IMM_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|\d+)$")
 _FP32_ACCUM_OPS = frozenset({"FADD", "FADD2", "FFMA", "FFMA2"})
+_EX2_TAINT_PROP_OPS = frozenset({
+    "FADD", "FADD2", "FFMA", "FFMA2", "FMUL", "FMUL2", "MOV", "FSEL", "FMNMX",
+})
+_EX2_TAINT_BARRIER_OPS = frozenset({
+    "SHFL", "REDUX", "CREDUX", "BAR", "BSYNC", "WARPSYNC",
+    "LDS", "STS", "LDG", "STG", "LDTM", "STTM",
+})
+_UDP_CONSUMER_OPS = frozenset({
+    "UMOV", "UIADD3", "UIMAD", "ULOP3", "USHF", "ULEA", "UISETP", "UFSETP",
+    "UPLOP3", "UFLO", "UPOPC", "USEL", "UPRMT", "USGXT", "UFFMA", "UFMUL", "UFADD",
+    "LDCU", "ULDC", "BRXU", "JMXU", "VOTEU",
+})
 
 
 def _direct_non_rz_gpr(operand: str) -> int | None:
@@ -557,7 +570,7 @@ def rule_s103_004_tmem_cliffs(ctx: AuditContext) -> list[AuditFinding]:
 
 
 def rule_s103_005_credux(ctx: AuditContext) -> list[AuditFinding]:
-    """S103-005: Warp Reduction Tree (`SHFL.BFLY + FMNMX`) -> `CREDUX` (4.04x faster, #007)."""
+    """S103-005: Warp Reduction Tree (`SHFL.BFLY + {FMNMX, IMNMX}`) -> `CREDUX` (#007, #023)."""
     k = ctx.kernel
     if not k.insns:
         return []
@@ -569,7 +582,7 @@ def rule_s103_005_credux(ctx: AuditContext) -> list[AuditFinding]:
     findings: list[AuditFinding] = []
     # Analyze per basic block (and per loop) so multi-block trees don't leak across unrelated regions
     for blk in k.blocks:
-        stages_found: dict[int, tuple[int, int]] = {}
+        stages_found: dict[int, tuple[int, int, str]] = {}
         for i in range(blk.start, blk.end):
             ins = k.insns[i]
             if ins.base_op.upper() != "SHFL" or not ins.has_modifier("BFLY"):
@@ -587,17 +600,37 @@ def rule_s103_005_credux(ctx: AuditContext) -> list[AuditFinding]:
             shfl_dsts = set(ins.dst_gprs())
             if not shfl_dsts:
                 continue
-            # Look ahead within the block for an FMNMX / FMNMX3 consuming the shuffled value
+            # Look ahead within the block for FMNMX/FMNMX3 (FP32) or IMNMX (S32) consuming the shuffled value
             for j in range(i + 1, min(blk.end, i + 8)):
                 c_ins = k.insns[j]
-                if c_ins.base_op.upper() in ("FMNMX", "FMNMX3") and (shfl_dsts & set(c_ins.src_gprs())):
-                    stages_found[mask_val] = (i, j)
+                c_op = c_ins.base_op.upper()
+                if c_op in ("FMNMX", "FMNMX3", "IMNMX") and (shfl_dsts & set(c_ins.src_gprs())):
+                    stages_found[mask_val] = (i, j, c_op)
                     break
 
         if len(stages_found) >= min_stages:
-            site_idxs = sorted({idx for pair in stages_found.values() for idx in pair})
+            site_idxs = sorted({idx for triple in stages_found.values() for idx in triple[:2]})
+            is_int = all(triple[2] == "IMNMX" for triple in stages_found.values())
             lp = k.loop_of(site_idxs[0])
             win = (lp.start, lp.end) if lp is not None else (site_idxs[0], site_idxs[-1] + 1)
+            if is_int:
+                detail = (
+                    f"Detected {len(stages_found)}-stage SHFL.BFLY + IMNMX integer butterfly reduction "
+                    f"tree (masks={sorted(stages_found.keys(), reverse=True)}); collapse to "
+                    "single CREDUX.{MAX,MIN}.S32 (17.98 cy, 3.05x faster than legacy REDUX, Note #023)."
+                )
+                impact = "up to 3.05x integer warp reduction speedup"
+                rec_pass = "forge"
+                dtype = "s32"
+            else:
+                detail = (
+                    f"Detected {len(stages_found)}-stage SHFL.BFLY + FMNMX butterfly reduction "
+                    f"tree (masks={sorted(stages_found.keys(), reverse=True)}); collapse to "
+                    "single CREDUX.{MAX,MIN,MAXABS}.F32 (4.04x faster reduction, Note #007)."
+                )
+                impact = "up to 4.04x reduction speedup"
+                rec_pass = "rewrite:b300-credux"
+                dtype = "f32"
             findings.append(
                 AuditFinding(
                     rule_id="S103-005",
@@ -607,16 +640,13 @@ def rule_s103_005_credux(ctx: AuditContext) -> list[AuditFinding]:
                     window=win,
                     insn_indices=site_idxs,
                     title="Warp Reduction Tree Eligible for CREDUX",
-                    detail=(
-                        f"Detected {len(stages_found)}-stage SHFL.BFLY + FMNMX butterfly reduction "
-                        f"tree (masks={sorted(stages_found.keys(), reverse=True)}); collapse to "
-                        "single CREDUX.{MAX,MIN,MAXABS}.F32 (4.04x faster reduction, Note #007)."
-                    ),
-                    estimated_impact="up to 4.04x reduction speedup",
-                    recommended_pass="rewrite:b300-credux",
+                    detail=detail,
+                    estimated_impact=impact,
+                    recommended_pass=rec_pass,
                     metadata={
                         "stages_count": len(stages_found),
                         "masks": sorted(stages_found.keys(), reverse=True),
+                        "dtype": dtype,
                     },
                 )
             )
@@ -679,6 +709,575 @@ def rule_s103_006_hopper_k128_promotion(ctx: AuditContext) -> list[AuditFinding]
     return findings
 
 
+def _extract_desc_ur(ins: SassInsn) -> int | None:
+    for op in ins.operands:
+        m = _DESC_UR_RE.search(op)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _is_b300_128b_smem_store(ins: SassInsn) -> bool:
+    op = ins.base_op.upper()
+    if op == "STS" and ins.has_modifier("128"):
+        return True
+    if op == "STSM" and (ins.has_modifier("4") or ins.has_modifier("X4")):
+        return True
+    return False
+
+
+def rule_s103_007_sts128_throttle(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-007: Pure back-to-back `STS.128` / `STSM.*.4` B300 `7/8` (`112 B/cy`) throttle (#023)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("s103_007", {})
+    min_run = int(cfg.get("min_consecutive_stores", 3))
+    max_gap = int(cfg.get("max_intervening_insns", 1))
+    throttled_bw = float(cfg.get("throttled_bw_b_per_cy", 112.0))
+    full_bw = float(cfg.get("full_bw_b_per_cy", 128.0))
+
+    spans: list[tuple[tuple[int, int] | None, set[int]]] = (
+        [((lp.start, lp.end), set(lp.body_insns)) for lp in k.loops]
+        if k.loops
+        else [(None, set(range(k.tail)))]
+    )
+
+    findings: list[AuditFinding] = []
+    for win, span_set in spans:
+        burst_idxs: list[int] = []
+        max_run_len = 0
+
+        for blk in k.blocks:
+            blk_idxs = [i for i in range(blk.start, blk.end) if i in span_set]
+            cur_run: list[int] = []
+            gap = 0
+            for i in blk_idxs:
+                if _is_b300_128b_smem_store(k.insns[i]):
+                    if not cur_run or gap <= max_gap:
+                        cur_run.append(i)
+                    else:
+                        if len(cur_run) >= min_run:
+                            burst_idxs.extend(cur_run)
+                            max_run_len = max(max_run_len, len(cur_run))
+                        cur_run = [i]
+                    gap = 0
+                else:
+                    if cur_run:
+                        gap += 1
+                        if gap > max_gap:
+                            if len(cur_run) >= min_run:
+                                burst_idxs.extend(cur_run)
+                                max_run_len = max(max_run_len, len(cur_run))
+                            cur_run = []
+                            gap = 0
+            if len(cur_run) >= min_run:
+                burst_idxs.extend(cur_run)
+                max_run_len = max(max_run_len, len(cur_run))
+
+        if not burst_idxs:
+            continue
+
+        burst_sorted = sorted(set(burst_idxs))
+        sts128_cnt = sum(1 for i in burst_sorted if k.insns[i].base_op.upper() == "STS")
+        stsm4_cnt = sum(1 for i in burst_sorted if k.insns[i].base_op.upper() == "STSM")
+        severity = "high" if (len(burst_sorted) >= 6 or max_run_len >= 4) else "medium"
+        findings.append(
+            AuditFinding(
+                rule_id="S103-007",
+                severity=severity,
+                arch=ctx.arch,
+                kernel=k.name,
+                window=win or (burst_sorted[0], burst_sorted[-1] + 1),
+                insn_indices=burst_sorted,
+                title="B300 7/8 STS.128 / STSM.x4 SMEM Store Throttle (112 B/cy)",
+                detail=(
+                    f"Detected {len(burst_sorted)} back-to-back 128-bit SMEM store(s) "
+                    f"(STS.128={sts128_cnt}, STSM.*.4={stsm4_cnt}, max_run={max_run_len}). "
+                    f"On B300 silicon, back-to-back 128-bit SMEM stores are hardwired-throttled "
+                    f"to 7/8 bank bandwidth ({throttled_bw:.1f} vs {full_bw:.1f} B/cy/SM); split "
+                    "into 2x STS.64 / 2x STSM.*.2 for +13.9..15.7% epilogue speedup (0% SM120 "
+                    "regression, Note #023)."
+                ),
+                estimated_impact="+13.9..15.7% SMEM epilogue throughput",
+                recommended_pass="forge",
+                metadata={
+                    "store_count": len(burst_sorted),
+                    "sts128_count": sts128_cnt,
+                    "stsm4_count": stsm4_cnt,
+                    "max_run_len": max_run_len,
+                    "throttled_bw_b_per_cy": throttled_bw,
+                    "full_bw_b_per_cy": full_bw,
+                    "recommendation": "split_to_2x_sts64_or_2x_stsm2",
+                },
+            )
+        )
+
+    return findings
+
+
+def rule_s103_008_icache_32kb(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-008: B300 Halved `32 KB/TPC` L1 I-Cache Threshold (#020)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("s103_008", {})
+    l1_bytes = int(cfg.get("icache_l1_bytes", 32768))
+    insn_bytes = int(cfg.get("insn_size_bytes", 16))
+    high_cliff_bytes = int(cfg.get("icache_high_cliff_bytes", 49152))
+
+    findings: list[AuditFinding] = []
+    flagged_loop = False
+
+    for lp in k.loops:
+        body_bytes = len(lp.body_insns) * insn_bytes
+        if body_bytes > l1_bytes:
+            flagged_loop = True
+            branchy_or_multi = len(k.blocks) >= 16 or len(k.loops) >= 2
+            severity = "high" if (body_bytes >= high_cliff_bytes or branchy_or_multi) else "medium"
+            findings.append(
+                AuditFinding(
+                    rule_id="S103-008",
+                    severity=severity,
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(lp.start, lp.end),
+                    insn_indices=[lp.header],
+                    title="B300 Halved 32 KB/TPC L1 I-Cache Threshold Exceeded (Loop)",
+                    detail=(
+                        f"Hot loop [{lp.start}, {lp.end}) spans {len(lp.body_insns)} instructions "
+                        f"({body_bytes:,} bytes > B300's halved {l1_bytes:,}-byte / TPC L1 I$ "
+                        "capacity; SM120 is 64 KB/TPC). B300 halves L1.5 streaming to 6.0 B/cy "
+                        "(2.46x W=1 cliff at 48 KB; +7..46% on low-occ warp-spec roles and "
+                        "+14..64% on branchy state machines, Note #020)."
+                    ),
+                    estimated_impact="+7..64% I$ miss risk on low-occ/branchy loops",
+                    recommended_pass=None,
+                    metadata={
+                        "scope": "loop",
+                        "insn_count": len(lp.body_insns),
+                        "footprint_bytes": body_bytes,
+                        "threshold_bytes": l1_bytes,
+                        "block_count": len(k.blocks),
+                        "loop_count": len(k.loops),
+                    },
+                )
+            )
+
+    kernel_bytes = k.tail * insn_bytes
+    if not flagged_loop and kernel_bytes > l1_bytes:
+        branchy_or_ws = len(k.blocks) >= 16 or len(k.loops) >= 2
+        severity = "high" if (kernel_bytes >= high_cliff_bytes or branchy_or_ws) else "medium"
+        findings.append(
+            AuditFinding(
+                rule_id="S103-008",
+                severity=severity,
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(0, k.tail),
+                insn_indices=[0],
+                title="B300 Halved 32 KB/TPC L1 I-Cache Threshold Exceeded (Kernel .text)",
+                detail=(
+                    f"Kernel active .text spans {k.tail} instructions ({kernel_bytes:,} bytes > "
+                    f"B300's halved {l1_bytes:,}-byte / TPC L1 I$ capacity; {len(k.loops)} loop(s), "
+                    f"{len(k.blocks)} basic block(s)). Keep warp-specialized roles and branchy "
+                    "megakernel state machines <= 32 KB/TPC on B300 to avoid L1.5 port saturation "
+                    "(+7..64% slowdown, Note #020)."
+                ),
+                estimated_impact="+7..64% I$ miss risk on warp-spec/branchy megakernels",
+                recommended_pass=None,
+                metadata={
+                    "scope": "kernel",
+                    "insn_count": k.tail,
+                    "footprint_bytes": kernel_bytes,
+                    "threshold_bytes": l1_bytes,
+                    "block_count": len(k.blocks),
+                    "loop_count": len(k.loops),
+                },
+            )
+        )
+
+    return findings
+
+
+def rule_s103_009_l2_policy_and_ltc256b(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-009: B300 `LDG.*.LTC256B` over-fetch & bare `LDG.E.{NA,LU,EF}.128` 1-way `.EF` demotion (#021)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("s103_009", {})
+    widths = {str(w).upper() for w in cfg.get("bare_widths", ["64", "128"])}
+
+    valid_policies, swapped_policies = analyze_desc_ur_policies(k)
+    rescued_desc_urs = {
+        k_even
+        for k_even, (pname, _val, _idx) in valid_policies.items()
+        if pname in ("evict-normal", "evict-last", "evict-unchanged")
+    }
+
+    findings: list[AuditFinding] = []
+
+    # 1. Swapped HI/LO desc[UR] register pair bug on B300
+    swapped_loads: list[int] = []
+    swapped_urs: set[int] = set()
+    if swapped_policies:
+        for ins in k.insns:
+            if ins.base_op.upper() not in ("LDG", "LDGSTS", "STG"):
+                continue
+            d_ur = _extract_desc_ur(ins)
+            if d_ur is not None and d_ur in swapped_policies:
+                swapped_loads.append(ins.idx)
+                swapped_urs.add(d_ur)
+    if swapped_loads:
+        umov_idxs = sorted({swapped_policies[u][2] for u in swapped_urs})
+        all_sw = sorted(set(umov_idxs + swapped_loads))
+        findings.append(
+            AuditFinding(
+                rule_id="S103-009",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(all_sw[0], all_sw[-1] + 1),
+                insn_indices=all_sw,
+                title="Swapped HI/LO desc[UR] L2 Policy Register Pair (Inert No-Op Bug)",
+                detail=(
+                    f"{len(swapped_loads)} B300 memory op(s) reference swapped desc[UR] base(s) "
+                    f"{sorted(swapped_urs)} where the policy word was written to even URk instead "
+                    "of odd UR{k+1} (bits[63:32]). Emit `UMOV URk, URZ ; UMOV UR{k+1}, 0x16f00000 ;` "
+                    "(Notes #008, #021)."
+                ),
+                estimated_impact="Silent L2 policy no-op",
+                recommended_pass="rewrite:l2-policy --evict-normal",
+                metadata={
+                    "kind": "swapped_desc_ur_hi_lo",
+                    "swapped_urs": sorted(swapped_urs),
+                    "swapped_load_indices": swapped_loads,
+                },
+            )
+        )
+
+    # 2. LDG.*.LTC256B over-fetch warning (-33..-37% sparse BW, 2.64x HBM3e mJ/GB, 0% seq gain)
+    ltc256_idxs = [
+        ins.idx
+        for ins in k.insns
+        if ins.base_op.upper() == "LDG" and ins.has_modifier("LTC256B")
+    ]
+    if ltc256_idxs:
+        in_loop = any(k.loop_of(i) is not None for i in ltc256_idxs)
+        findings.append(
+            AuditFinding(
+                rule_id="S103-009",
+                severity="high" if (in_loop or len(ltc256_idxs) >= 4) else "medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(ltc256_idxs[0], ltc256_idxs[-1] + 1),
+                insn_indices=ltc256_idxs,
+                title="B300 LDG.*.LTC256B Over-Fetch Saturation Warning",
+                detail=(
+                    f"{len(ltc256_idxs)} LDG.*.LTC256B load(s) prefetch an adjacent 128 B cache "
+                    "line (256 B total) on B300 HBM3e. This provides 0.0% sequential gain while "
+                    "collapsing sparse/gather bandwidth by -33..-37% (2.64x HBM3e mJ/GB). Prefer "
+                    "explicit LDG.*.LTC64B for gathers (-113..-154 W GPU / -59..-79 W HBM3e + 2% "
+                    "BW) or LTC128B (Note #021)."
+                ),
+                estimated_impact="-33..-37% sparse BW / +154 W wasted power (prefer LTC64B)",
+                recommended_pass="forge",
+                metadata={
+                    "kind": "ltc256b_overfetch",
+                    "count": len(ltc256_idxs),
+                },
+            )
+        )
+
+    # 3. Bare LDG.E.{NA,LU}.{64,128} (and bare EF) silent 1-way .EF demotion without desc[UR] / .ENL2
+    bare_na_lu_idxs: list[int] = []
+    for ins in k.insns:
+        if ins.base_op.upper() != "LDG" or not ins.has_modifier("E"):
+            continue
+        if ins.has_modifier("ENL2"):
+            continue
+        if not (ins.has_modifier("NA") or ins.has_modifier("LU")):
+            continue
+        if not any(ins.has_modifier(w) for w in widths):
+            continue
+        d_ur = _extract_desc_ur(ins)
+        if d_ur is not None and d_ur in rescued_desc_urs:
+            continue
+        bare_na_lu_idxs.append(ins.idx)
+
+    if bare_na_lu_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="S103-009",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(bare_na_lu_idxs[0], bare_na_lu_idxs[-1] + 1),
+                insn_indices=bare_na_lu_idxs,
+                title="Bare LDG.E.{NA,LU}.{64,128} Silent 1-Way .EF L2 Demotion",
+                detail=(
+                    f"{len(bare_na_lu_idxs)} bare LDG.E.{{NA,LU}}.{{64,128}} load(s) omit .ENL2 "
+                    "and lack an explicit desc[UR] L2 policy (URk=URZ, URk+1=0x16f00000/0x14f00000). "
+                    "On B300, bare .v4 .NA/.LU silently confines L2 fills to a single 1/16-way .EF "
+                    "partition (58-62% retention); rescue with desc[0x16f00000/0x14f00000], .v8 "
+                    "(LDG.E.NA.ENL2.256), or cudaAccessPolicyWindow (Note #021)."
+                ),
+                estimated_impact="59.8% -> 100% L2 retention on reused gathers",
+                recommended_pass="rewrite:l2-policy --evict-normal",
+                metadata={
+                    "kind": "bare_ldg_na_lu_1way_ef",
+                    "count": len(bare_na_lu_idxs),
+                    "rescued_desc_urs": sorted(rescued_desc_urs),
+                },
+            )
+        )
+
+    return findings
+
+
+def rule_s103_010_ex2_rcp_to_tanh(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-010: `MUFU.EX2 + MUFU.RCP` 2-MUFU SiLU/GELU anti-pattern -> single-op `MUFU.TANH` (#019)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("s103_010", {})
+    max_window = int(cfg.get("max_ex2_to_rcp_insns", 12))
+
+    pairs: list[dict[str, int]] = []
+    offending: list[int] = []
+
+    for blk in k.blocks:
+        # Map tainted GPR -> originating MUFU.EX2 instruction index
+        ex2_taint: dict[int, int] = {}
+        for i in range(blk.start, blk.end):
+            ins = k.insns[i]
+            op = ins.base_op.upper()
+
+            if op in _EX2_TAINT_BARRIER_OPS:
+                # Reduction / barrier separates Softmax EX2 from final 1/sum RCP -> clear taint
+                ex2_taint.clear()
+                continue
+
+            if op == "MUFU" and ins.has_modifier("EX2"):
+                for d in ins.dst_gprs():
+                    ex2_taint[d] = i
+                continue
+
+            if op == "MUFU" and ins.has_modifier("RCP"):
+                matched_ex2: int | None = None
+                for s in ins.src_gprs():
+                    origin = ex2_taint.get(s)
+                    if origin is not None and 0 < (i - origin) <= max_window:
+                        matched_ex2 = origin
+                        break
+                if matched_ex2 is not None:
+                    pairs.append({"ex2_idx": matched_ex2, "rcp_idx": i})
+                    offending.extend([matched_ex2, i])
+                for d in ins.dst_gprs():
+                    ex2_taint.pop(d, None)
+                continue
+
+            # Propagate EX2 taint through simple FP ALU (e.g. FADD R28, R20, 1.0)
+            src_origin: int | None = None
+            if op in _EX2_TAINT_PROP_OPS:
+                for s in ins.src_gprs():
+                    origin = ex2_taint.get(s)
+                    if origin is not None and (i - origin) <= max_window:
+                        src_origin = origin
+                        break
+
+            for d in ins.dst_gprs():
+                if src_origin is not None:
+                    ex2_taint[d] = src_origin
+                else:
+                    ex2_taint.pop(d, None)
+
+    if not pairs:
+        return []
+
+    idxs = sorted(set(offending))
+    lp = k.loop_of(idxs[0])
+    win = (lp.start, lp.end) if lp is not None else (idxs[0], idxs[-1] + 1)
+    return [
+        AuditFinding(
+            rule_id="S103-010",
+            severity="high" if len(pairs) >= 2 else "medium",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=win,
+            insn_indices=idxs,
+            title="2-MUFU SiLU/GELU Anti-Pattern (MUFU.EX2 + MUFU.RCP -> MUFU.TANH)",
+            detail=(
+                f"Detected {len(pairs)} MUFU.EX2 -> MUFU.RCP pair(s) (naive 1/(1+exp2(-c*x))). "
+                "On B300, MUFU.EX2 is 31.95 op/cy while MUFU.RCP remains undoubled at 15.99 op/cy, "
+                "capping EX2+RCP at 10.67 el/cy. Rewrite SiLU/GELU with single-op MUFU.TANH "
+                "(tanh.approx.f32, 15.99 op/cy: SiLU(x)=fma(0.5x, tanh(0.5x), 0.5x)) for "
+                "1.33-1.73x faster activation throughput (Note #019)."
+            ),
+            estimated_impact="1.33-1.73x activation throughput",
+            recommended_pass="forge",
+            metadata={
+                "pair_count": len(pairs),
+                "pairs": pairs[:32],
+            },
+        )
+    ]
+
+
+def rule_s103_011_redux_and_r2ur_hazard(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-011: B300 `R2UR` `<8c/10c` stall hazard (ignores `W0/B0`, #020) & `REDUX` vs `CREDUX` (#023)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("s103_011", {})
+    r2ur_udp_floor = int(cfg.get("r2ur_udp_floor", 8))
+    r2ur_vec_floor = int(cfg.get("r2ur_vec_floor", 10))
+
+    findings: list[AuditFinding] = []
+
+    # 1. R2UR fixed-latency hazard (ignores hardware scoreboards W0/B0! Note #020)
+    r2ur_hazards: list[dict[str, Any]] = []
+    r2ur_idxs: list[int] = []
+    for blk in k.blocks:
+        for i in range(blk.start, blk.end):
+            ins = k.insns[i]
+            if ins.base_op.upper() != "R2UR" or ins.ctrl is None:
+                continue
+            dst_u = set(ins.dst_ugprs())
+            if not dst_u:
+                continue
+
+            acc_cycles = 0
+            for j in range(i + 1, blk.end):
+                prev = k.insns[j - 1]
+                acc_cycles += prev.ctrl.stall if prev.ctrl is not None else 1
+                if acc_cycles >= max(r2ur_udp_floor, r2ur_vec_floor):
+                    break
+                cons = k.insns[j]
+                if dst_u & set(cons.src_ugprs()):
+                    cons_op = cons.base_op.upper()
+                    is_udp = cons_op in _UDP_CONSUMER_OPS
+                    req = r2ur_udp_floor if is_udp else r2ur_vec_floor
+                    if acc_cycles < req:
+                        relied_sb = ins.ctrl.write_bar is not None
+                        r2ur_hazards.append({
+                            "r2ur_idx": i,
+                            "consumer_idx": j,
+                            "consumer_op": cons.opcode_full,
+                            "consumer_kind": "udp" if is_udp else "vector",
+                            "have_cycles": acc_cycles,
+                            "required_cycles": req,
+                            "relied_on_scoreboard": relied_sb,
+                            "write_bar": ins.ctrl.write_bar,
+                        })
+                        r2ur_idxs.extend([i, j])
+                    break
+                # Stop if destination UR is overwritten before any read
+                if dst_u <= set(cons.dst_ugprs()):
+                    break
+
+    if r2ur_hazards:
+        idxs = sorted(set(r2ur_idxs))
+        sb_cnt = sum(1 for h in r2ur_hazards if h["relied_on_scoreboard"])
+        findings.append(
+            AuditFinding(
+                rule_id="S103-011",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="B300 R2UR <8c/10c Fixed-Latency Hazard (Ignores W0/B0 Scoreboard)",
+                detail=(
+                    f"{len(r2ur_hazards)} R2UR -> consumer edge(s) violate Blackwell's fixed-latency "
+                    f"R2UR floor ({r2ur_udp_floor}c UDP / {r2ur_vec_floor}c Vector; {sb_cnt} site(s) "
+                    "set W-barrier expecting interlock). Hardware scoreboards W0/B0 DO NOT interlock "
+                    "R2UR on B300/SM120 — consumers read STALE UR data unless explicit stall >= 8c "
+                    "(UDP) or >= 10c (Vector) is scheduled (Note #020)."
+                ),
+                estimated_impact="Correctness / silent stale UR corruption",
+                recommended_pass="tune",
+                metadata={
+                    "kind": "r2ur_stall_hazard",
+                    "hazard_count": len(r2ur_hazards),
+                    "hazards": r2ur_hazards[:32],
+                },
+            )
+        )
+
+    # 2. Legacy REDUX.{MAX,MIN} on B300 -> should be fast CREDUX.{MAX,MIN}.S32 (0x2cc, 17.98 cy)
+    redux_maxmin = [
+        ins.idx
+        for ins in k.insns
+        if ins.base_op.upper() == "REDUX"
+        and (ins.has_modifier("MAX") or ins.has_modifier("MIN"))
+    ]
+    if redux_maxmin:
+        findings.append(
+            AuditFinding(
+                rule_id="S103-011",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(redux_maxmin[0], redux_maxmin[-1] + 1),
+                insn_indices=redux_maxmin,
+                title="Legacy REDUX.{MAX,MIN} Used Instead of Fast B300 CREDUX",
+                detail=(
+                    f"{len(redux_maxmin)} legacy REDUX.{{MAX,MIN}} op(s) (0x3c4, 44.10 cy / "
+                    "0.499 ops/cy/SM) detected on B300. Use fast CREDUX.{MAX,MIN}.S32 (0x2cc, "
+                    "17.98 cy / 1.522 ops/cy/SM — 3.05x throughput, Note #023)."
+                ),
+                estimated_impact="3.05x integer warp max/min speedup",
+                recommended_pass="forge",
+                metadata={
+                    "kind": "redux_max_min_use_credux",
+                    "count": len(redux_maxmin),
+                },
+            )
+        )
+
+    # 3. REDUX.SUM.S32 stranded on slow 0x3c4 (44.10 cy) vs fast CREDUX.MAX.S32 (17.98 cy, Note #023)
+    redux_sum = [
+        ins.idx
+        for ins in k.insns
+        if ins.base_op.upper() == "REDUX" and ins.has_modifier("SUM")
+    ]
+    if redux_sum:
+        in_loop = any(k.loop_of(i) is not None for i in redux_sum)
+        findings.append(
+            AuditFinding(
+                rule_id="S103-011",
+                severity="medium" if in_loop else "low",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(redux_sum[0], redux_sum[-1] + 1),
+                insn_indices=redux_sum,
+                title="B300 REDUX.SUM Stranded on Slow Legacy 0x3c4 Path (44.1 cy)",
+                detail=(
+                    f"{len(redux_sum)} REDUX.SUM op(s) execute on legacy 0x3c4 (44.10 cy, "
+                    "0.499 ops/cy/SM) on B300 — unlike CREDUX.MAX.S32 (0x2cc, 17.98 cy, "
+                    "1.522 ops/cy/SM). Prefer CREDUX.{MAX,MIN}.S32 where max/min reductions "
+                    "suffice, or avoid putting REDUX.SUM on the inner hot-loop critical path "
+                    "(Note #023)."
+                ),
+                estimated_impact="2.45x higher latency / 3.05x lower TP vs CREDUX.MAX.S32",
+                recommended_pass=None,
+                metadata={
+                    "kind": "redux_sum_legacy_latency",
+                    "count": len(redux_sum),
+                    "in_loop": in_loop,
+                },
+            )
+        )
+
+    return findings
+
+
 SM103A_RULES = (
     ("S103-001", rule_s103_001_ffma2_anti_pairing),
     ("S103-002", rule_s103_002_ffma2_rf_wall),
@@ -686,4 +1285,9 @@ SM103A_RULES = (
     ("S103-004", rule_s103_004_tmem_cliffs),
     ("S103-005", rule_s103_005_credux),
     ("S103-006", rule_s103_006_hopper_k128_promotion),
+    ("S103-007", rule_s103_007_sts128_throttle),
+    ("S103-008", rule_s103_008_icache_32kb),
+    ("S103-009", rule_s103_009_l2_policy_and_ltc256b),
+    ("S103-010", rule_s103_010_ex2_rcp_to_tanh),
+    ("S103-011", rule_s103_011_redux_and_r2ur_hazard),
 )

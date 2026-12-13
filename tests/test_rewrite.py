@@ -57,10 +57,17 @@ def test_pass_registry_and_spec_parsing() -> None:
     specs = [
         ("reuse-inject", "reuse-inject"),
         ("ws-yield-polarize", "ws-yield-polarize"),
+        ("sm120-shfl-ffma-y0", "sm120-shfl-ffma-y0"),
+        ("sm120-shfl-ffma-y0:s2", "sm120-shfl-ffma-y0"),
         ("l2-policy:evict-first", "l2-policy"),
+        ("l2-policy:evict-normal", "l2-policy"),
+        ("l2-policy:evict-last", "l2-policy"),
+        ("l2-policy:evict-unchanged", "l2-policy"),
         ("l2-policy:fix-enl2", "l2-policy"),
         ("rewrite:l2-policy --fix-enl2", "l2-policy"),
         ("rewrite:l2-policy --evict-first", "l2-policy"),
+        ("rewrite:l2-policy --evict-normal", "l2-policy"),
+        ("rewrite:l2-policy --evict-last", "l2-policy"),
         ("sm120-port-balance", "sm120-port-balance"),
         ("b300-ffma2-ur", "b300-ffma2-ur"),
         ("b300-credux", "b300-credux"),
@@ -71,8 +78,12 @@ def test_pass_registry_and_spec_parsing() -> None:
         p = get_pass(spec, bridge=bridge)
         assert p.name == expected_name
     assert "l2-policy" in PASS_REGISTRY
+    assert "sm120-shfl-ffma-y0" in PASS_REGISTRY
     assert get_pass("l2-policy:fix-enl2").mode == "fix-enl2"  # type: ignore[attr-defined]
     assert get_pass("l2-policy:evict-first").mode == "evict-first"  # type: ignore[attr-defined]
+    assert get_pass("l2-policy:evict-normal").desc_val == 0x16F00000  # type: ignore[attr-defined]
+    assert get_pass("l2-policy:evict-last").desc_val == 0x14F00000  # type: ignore[attr-defined]
+    assert get_pass("sm120-shfl-ffma-y0:s2").set_stall_2 is True  # type: ignore[attr-defined]
 
     with pytest.raises(KeyError):
         get_pass("nonexistent-pass")
@@ -398,16 +409,51 @@ L_w:
     assert r.applied is True
     assert r.rolled_back is False
     assert r.sites_applied == 4
-    assert "UMOV UR8, 0x12f00000 ;" in res.final_sass
-    assert "UMOV UR9, URZ ;" in res.final_sass
+    # Verified 64-bit little-endian Blackwell desc[URk] layout (Notes #008, #021):
+    #   even UR8 (bits[31:0])  = URZ (0x00000000)
+    #   odd  UR9 (bits[63:32]) = 0x12f00000 (L2::evict_first, bits[63:52] = 0x12f)
+    assert "UMOV UR8, URZ ;" in res.final_sass
+    assert "UMOV UR9, 0x12f00000 ;" in res.final_sass
+    assert "UMOV UR8, 0x12f00000 ;" not in res.final_sass
     assert "desc[UR8]" in res.final_sass
     assert "desc[UR4]" not in res.final_sass
     # UMOV setup must appear BEFORE the loop label L_w:
-    assert res.final_sass.index("UMOV UR8, 0x12f00000") < res.final_sass.index("L_w:")
+    assert res.final_sass.index("UMOV UR8, URZ") < res.final_sass.index("L_w:")
+    assert res.final_sass.index("UMOV UR9, 0x12f00000") < res.final_sass.index("L_w:")
 
     _assert_legality_clean(bridge, res.final_sass, "sm_120")
     rep_after = AuditEngine(bridge=bridge, enabled_rules={"S120-003"}).audit_sass(res.final_sass, arch="sm_120")
     assert rep_after.findings == []
+
+    # Also verify evict-normal (0x16f00000) and evict-last (0x14f00000) modes emit exact HI/LO words
+    res_en = pipe.run(sass, ["l2-policy:evict-normal"], arch="sm_120")
+    assert res_en.pass_results[0].applied is True
+    assert "UMOV UR8, URZ ;" in res_en.final_sass
+    assert "UMOV UR9, 0x16f00000 ;" in res_en.final_sass
+    _assert_legality_clean(bridge, res_en.final_sass, "sm_120")
+
+    res_el = pipe.run(sass, ["l2-policy:evict-last"], arch="sm_120")
+    assert res_el.pass_results[0].applied is True
+    assert "UMOV UR8, URZ ;" in res_el.final_sass
+    assert "UMOV UR9, 0x14f00000 ;" in res_el.final_sass
+    _assert_legality_clean(bridge, res_el.final_sass, "sm_120")
+
+    # Verify B300 l2-policy:evict-normal rescues bare LDG.E.LU.128 (Note #021, S103-009 1->0)
+    b300_lu = """.entry b300_lu_rescue
+    .regcount 32
+    [B------:R-:W0:Y:S02] LDG.E.LU.128 R4, desc[UR4][R2.64] ;
+    [B0-----:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    eng_s103 = AuditEngine(bridge=bridge, enabled_rules={"S103-009"})
+    assert len(eng_s103.audit_sass(b300_lu, arch="sm_103a").findings) == 1
+    res_b300_en = pipe.run(b300_lu, ["l2-policy:evict-normal"], arch="sm_103a")
+    assert res_b300_en.pass_results[0].applied is True
+    assert res_b300_en.pass_results[0].rolled_back is False
+    assert "UMOV UR6, URZ ;" in res_b300_en.final_sass
+    assert "UMOV UR7, 0x16f00000 ;" in res_b300_en.final_sass
+    _assert_legality_clean(bridge, res_b300_en.final_sass, "sm_103a")
+    assert eng_s103.audit_sass(res_b300_en.final_sass, arch="sm_103a").findings == []
 
 
 # ---------------------------------------------------------------------------
@@ -706,7 +752,8 @@ L_top:
     r = res.pass_results[0]
     assert r.applied is True
     assert r.rolled_back is False
-    assert "UMOV UR6, 0x12f00000 ;" in res.final_sass
+    assert "UMOV UR6, URZ ;" in res.final_sass
+    assert "UMOV UR7, 0x12f00000 ;" in res.final_sass
     assert "desc[UR6]" in res.final_sass
     assert "STG.E.EF.128" in res.final_sass
     assert "R4.reuse" in res.final_sass
@@ -845,7 +892,99 @@ L_top:
         arch="sm_120",
     )
     assert all(r.applied and not r.rolled_back for r in res_multi.pass_results)
-    assert "0x12f00000" in res_multi.final_sass
+    # Before reg-rescue, l2-policy allocated UR6:UR7 (UR6=URZ, UR7=0x12f00000)
+    assert "UMOV UR6, URZ ;" in res_multi.pass_results[0].sass_text
+    assert "UMOV UR7, 0x12f00000 ;" in res_multi.pass_results[0].sass_text
+    # After reg-rescue compacts URs -> UR0:UR1, little-endian HI/LO pair order stays preserved!
+    assert "UMOV UR0, URZ ;" in res_multi.final_sass
+    assert "UMOV UR1, 0x12f00000 ;" in res_multi.final_sass
     assert ".reuse" in res_multi.final_sass
     assert ".regcount 64" not in res_multi.final_sass
     _assert_legality_clean(bridge, res_multi.final_sass, "sm_120")
+    assert AuditEngine(bridge=bridge, enabled_rules={"S120-003"}).audit_sass(res_multi.final_sass, arch="sm_120").findings == []
+
+
+# ---------------------------------------------------------------------------
+# 12. RD6 Note #023: sm120-shfl-ffma-y0 (1-bit hi[45]: 1->0 on vector FFMA)
+# ---------------------------------------------------------------------------
+
+
+def test_sm120_shfl_ffma_y0_exact_bit45_flip_and_s2_mode() -> None:
+    import struct
+
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    # Split-warp SM120 SHFL || FFMA kernel: 4 vector FFMA ops in L_ffma with Y=1 (hi[45]=1)
+    # including one with .reuse (must be stripped cleanly for Gate 1 without_yield == 0),
+    # and co-resident SHFL.BFLY loop in L_shfl.
+    sass = """.entry split_shfl_ffma_k
+    .regcount 32
+    [B------:R-:W-:-:S05] @P1 BRA L_shfl ;
+L_ffma:
+    [B------:R-:W-:Y:S01] FFMA R10, R4.reuse, R5, R10 ;
+    [B------:R-:W-:Y:S01] FFMA R11, R4, R6, R11 ;
+    [B------:R-:W-:Y:S01] FFMA R12, R7, R8, R12 ;
+    [B------:R-:W-:Y:S01] FFMA R13, R7, R9, R13 ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_ffma ;
+    [B------:R-:W-:-:S05] EXIT ;
+L_shfl:
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R21, R20, 0x10, 0x1f ;
+    [B0-----:R-:W-:-:S13] ISETP.NE.AND P2, PT, R21, RZ, PT ;
+    [B------:R-:W-:-:S05] @P2 BRA L_shfl ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    seed_cubin, _ = bridge.asm_standalone(sass, arch="sm_120")
+    _assert_legality_clean(bridge, sass, "sm_120")
+
+    rep_before = AuditEngine(bridge=bridge, enabled_rules={"S120-006"}).audit_sass(sass, arch="sm_120")
+    assert len(rep_before.findings) == 1
+
+    # 1. Default mode (s1): exact 1-bit hi[45] 1->0 flip preserving S01!
+    res = pipe.run(sass, ["sm120-shfl-ffma-y0"], arch="sm_120")
+    r = res.pass_results[0]
+    assert r.applied is True
+    assert r.rolled_back is False
+    assert r.sites_applied == 4
+    assert res.final_cubin is not None
+
+    k_out = parse_frozen_sass(res.final_sass, arch="sm_120")[0]
+    ffmas = [ins for ins in k_out.insns if ins.base_op == "FFMA"]
+    assert len(ffmas) == 4
+    assert all(
+        ins.ctrl is not None and ins.ctrl.yield_flag is False and ins.ctrl.stall == 1 and not ins.has_reuse
+        for ins in ffmas
+    )
+
+    # Verify exact hardware hi[45] bit flip on assembled ELF64 cubin words for non-reuse FFMA R12, R7, R8, R12!
+    lo_r12, _ = bridge.encode("FFMA R12, R7, R8, R12", arch="sm_120")
+    needle = struct.pack("<Q", lo_r12)
+    pos_before = seed_cubin.find(needle)
+    pos_after = res.final_cubin.find(needle)
+    assert pos_before >= 0 and pos_after >= 0
+    _lo_b, hi_before = struct.unpack_from("<QQ", seed_cubin, pos_before)
+    _lo_a, hi_after = struct.unpack_from("<QQ", res.final_cubin, pos_after)
+    assert ((hi_before >> 45) & 1) == 1
+    assert ((hi_after >> 45) & 1) == 0
+    assert (hi_before ^ hi_after) == (1 << 45), "Must flip strictly bit 45 (hi[45]: 1->0)!"
+
+    _assert_legality_clean(bridge, res.final_sass, "sm_120")
+    rep_after = AuditEngine(bridge=bridge, enabled_rules={"S120-006"}).audit_sass(res.final_sass, arch="sm_120")
+    assert rep_after.findings == []
+
+    # 2. s2 mode (yield=0, stall=2 -> eta=1.92, -47.8% wall time)
+    res_s2 = pipe.run(sass, ["sm120-shfl-ffma-y0:s2"], arch="sm_120")
+    assert res_s2.pass_results[0].applied is True
+    assert res_s2.pass_results[0].rolled_back is False
+    k_s2 = parse_frozen_sass(res_s2.final_sass, arch="sm_120")[0]
+    ffmas_s2 = [ins for ins in k_s2.insns if ins.base_op == "FFMA"]
+    assert all(ins.ctrl is not None and ins.ctrl.yield_flag is False and ins.ctrl.stall == 2 for ins in ffmas_s2)
+    _assert_legality_clean(bridge, res_s2.final_sass, "sm_120")
+
+    # 3. Safety boundary: must SKIP cleanly on B300 (sm_103a) — never touch B300 FFMA2!
+    res_b300 = pipe.run(sass, ["sm120-shfl-ffma-y0"], arch="sm_103a")
+    assert res_b300.pass_results[0].applied is False
+    assert "Skipped" in res_b300.pass_results[0].detail
+

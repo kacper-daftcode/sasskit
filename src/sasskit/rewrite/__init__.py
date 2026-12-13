@@ -17,6 +17,7 @@ from sasskit.rewrite.pipeline import (
 from sasskit.rewrite.reg_rescue import RegRescuePass
 from sasskit.rewrite.reuse_inject import ReuseInjectPass
 from sasskit.rewrite.sm120_port_balance import Sm120PortBalancePass
+from sasskit.rewrite.sm120_shfl_ffma_y0 import Sm120ShflFfmaY0Pass
 from sasskit.rewrite.ws_yield_polarize import WsYieldPolarizePass
 
 __all__ = [
@@ -33,6 +34,7 @@ __all__ = [
     "RewriteResult",
     "Site",
     "Sm120PortBalancePass",
+    "Sm120ShflFfmaY0Pass",
     "WsYieldPolarizePass",
     "get_pass",
     "register_pass",

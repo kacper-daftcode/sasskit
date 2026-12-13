@@ -1,5 +1,5 @@
 # Declarative silicon-law thresholds for NVIDIA Blackwell B300 SXM6 (SM103a / SM100a).
-# Empirically derived from blackwellsmatter.com Notes #007-#015 and cubit/tables/*_sm103a.json.
+# Empirically derived from blackwellsmatter.com Notes #007-#023 and cubit/tables/*_sm103a.json.
 
 [meta]
 arch = "sm_103a"
@@ -96,3 +96,39 @@ speedup = 4.04
 min_fp32_accum_ops = 4
 high_regcount_threshold = 128
 speedup = 1.78
+
+[s103_007]
+# B300 7/8 (112 B/cy) STS.128 / STSM.*.4 SMEM store throttle -> 2x STS.64 / STSM.*.2 (#023)
+min_consecutive_stores = 3
+max_intervening_insns = 1
+throttled_bw_b_per_cy = 112.0
+full_bw_b_per_cy = 128.0
+epilogue_gain_min_pct = 13.93
+epilogue_gain_max_pct = 15.67
+
+[s103_008]
+# B300 Halved 32 KB/TPC L1 I-Cache Cliff (#020; SM120 is 64 KB/TPC)
+icache_l1_bytes = 32768          # 32 KB/TPC (2,048 insns)
+icache_high_cliff_bytes = 49152  # 48 KB (2.46x W=1 cliff)
+icache_l15_bytes = 131072        # 128 KB/GPC L1.5
+insn_size_bytes = 16
+
+[s103_009]
+# B300 LDG.*.LTC256B over-fetch (-37% BW, prefer LTC64B -154 W) & bare LDG.E.{NA,LU}.128 (#021)
+bare_widths = ["64", "128"]
+ltc256b_bw_penalty_pct = -37.0
+ltc64b_power_savings_w = 153.6
+
+[s103_010]
+# 2-MUFU SiLU/GELU (MUFU.EX2 + MUFU.RCP -> single-op MUFU.TANH, 1.33-1.73x, #019)
+max_ex2_to_rcp_insns = 12
+ex2_rate_ops_per_cy = 31.95
+rcp_rate_ops_per_cy = 15.99
+tanh_rate_ops_per_cy = 15.99
+
+[s103_011]
+# B300 R2UR fixed-latency floor (ignores W0/B0, #020) & REDUX.SUM.S32 vs CREDUX.MAX.S32 (#023)
+r2ur_udp_floor = 8
+r2ur_vec_floor = 10
+redux_sum_latency_cy = 44.10
+credux_max_s32_latency_cy = 17.98
