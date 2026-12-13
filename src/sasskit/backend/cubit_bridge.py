@@ -88,9 +88,10 @@ def _candidate_table_dirs(module: Any | None = None) -> list[Path]:
             cand = parent / "tables"
             if cand not in dirs:
                 dirs.append(cand)
-    # Standard sibling workspace layout
+    # Standard sibling workspace layout (prefer /workspace/cubit ahead of /root/workspace/cubit)
     repo_root = Path(__file__).resolve().parents[3]
     for cand in (
+        Path("/workspace/cubit/tables"),
         repo_root.parent / "cubit" / "tables",
         Path("/root/workspace/cubit/tables"),
     ):
@@ -171,6 +172,7 @@ class CubitBridge:
             return on_path
         repo_root = Path(__file__).resolve().parents[3]
         for cand in (
+            Path("/workspace/cubit/target/release/cubit"),
             repo_root.parent / "cubit" / "target" / "release" / "cubit",
             Path("/root/workspace/cubit/target/release/cubit"),
         ):

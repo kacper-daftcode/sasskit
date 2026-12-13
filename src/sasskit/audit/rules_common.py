@@ -1,12 +1,13 @@
-"""Common silicon-law audit rules COM-001 through COM-008 (all Blackwell targets)."""
+"""Common silicon-law audit rules COM-001 through COM-013 (all Blackwell targets)."""
 
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, replace
 from typing import Any
 
 from sasskit.audit.engine import AuditContext, AuditFinding
-from sasskit.ir.model import SassInsn, compute_gpr_liveness
+from sasskit.ir.model import ControlWord, KernelIR, SassInsn, compute_gpr_liveness
 
 # Default variable-latency / non-fixed-ALU ops skipped by COM-003 stall floor check
 _DEFAULT_VAR_LAT_OPS = frozenset({
@@ -17,9 +18,9 @@ _DEFAULT_VAR_LAT_OPS = frozenset({
     "I2F", "F2I", "F2F", "FLO", "POPC", "B2R", "TEX", "TLD", "TXQ",
     "GETLMEMBASE", "LDTM", "UTCATOMSWS", "SYNCS", "ACQBULK",
     "HMMA", "QMMA", "IMMA", "DMMA", "OMMA",
-    "UTCHMMA", "UTCQMMA", "UTCCP", "UTCBAR", "UTMALDG", "UTMASTG", "UBLKCP",
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCCP", "UTCBAR", "UTMALDG", "UTMASTG", "UBLKCP",
     "BAR", "BSYNC", "BSSY", "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU",
-    "CALL", "EXIT", "RET", "TRAP", "NOP", "WARPSYNC", "MEMBAR", "ERRBAR",
+    "CALL", "EXIT", "RET", "TRAP", "NOP", "WARPSYNC", "MEMBAR", "FENCE", "ERRBAR",
     "CGAERRBAR", "DEPBAR", "CCTL", "ENDCOLLECTIVE", "NANOSLEEP",
     "USETMAXREG", "SETMAXREG",
 })
@@ -28,11 +29,11 @@ _DEFAULT_VAR_LAT_OPS = frozenset({
 # Coupled-pipe ALU (FFMA/FFMA2/IADD3/IMAD/MOV/ISETP/UIADD3/CS2R/CS2UR/...) slips straight past!
 _BAR_DEFER_BLOCKING_FENCE_OPS = frozenset({
     # mio_pipe fences & memory/LSU/TMEM/TMA/TMU ops
-    "MEMBAR", "ERRBAR", "CGAERRBAR", "DEPBAR", "CCTL",
+    "MEMBAR", "FENCE", "ERRBAR", "CGAERRBAR", "DEPBAR", "CCTL",
     "LDS", "STS", "LDSM", "STSM", "LDG", "STG", "LDL", "STL", "LD", "ST", "LDGSTS",
     "ATOM", "ATOMG", "ATOMS", "RED", "REDG", "REDS",
     "LDTM", "STTM", "UTMALDG", "UTMASTG", "UTMACCTL", "UTMACMDFLUSH",
-    "UBLKCP", "UTCCP", "UTCBAR", "UTCHMMA", "UTCQMMA", "UTCATOMSWS",
+    "UBLKCP", "UTCCP", "UTCBAR", "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCATOMSWS",
     "TEX", "TLD", "TLD4", "TXQ",
     # cbu_pipe control-flow, sync, sleep & warp collectives
     "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU", "CALL", "RET", "EXIT", "TRAP",
@@ -41,6 +42,30 @@ _BAR_DEFER_BLOCKING_FENCE_OPS = frozenset({
 })
 
 _TIMER_SR_RE = re.compile(r"\bSR_(?:CLOCK|GLOBALTIMER)(?:LO|HI)?\b", re.IGNORECASE)
+_DIRECT_GPR_RE = re.compile(r"^[+-|!~]*R(\d+)\b")
+_DIRECT_UGPR_RE = re.compile(r"^[+-|!~]*UR(\d+)\b")
+_BRACKET_GPR_RE = re.compile(r"\[[^\]]*\bR(\d+)\b")
+_REUSE_TOKEN_RE = re.compile(r"\.reuse\b", re.IGNORECASE)
+
+# Unary 1-source scalar ops whose single source GPR is encoded in hardware slot 1 (src1)
+_UNARY_SLOT1_OPS = frozenset({"MOV", "MUFU", "I2F", "F2I", "F2F", "FLO", "POPC", "IABS"})
+_MEM_LOAD_SLOT_OPS = frozenset({"LDG", "LDS", "LDL", "LDSM", "LD"})
+_MEM_STORE_SLOT_OPS = frozenset({"STG", "STS", "STL", "STSM", "ST"})
+_ASYNC_PROXY_CONSUMER_OPS = frozenset({"UTMASTG", "UTCHMMA", "UTCQMMA", "UTCOMMA"})
+_UNIFORM_ALU_QUAD_OPS = frozenset({
+    "UIADD3", "UIMAD", "ULOP3", "USHF", "ULEA", "UISETP", "UFSETP",
+    "USEL", "UPRMT", "UFFMA", "UFMUL", "UFADD", "UIMNMX", "UFMNMX",
+    "UVIADD", "UIADD", "UMOV", "USGXT", "UFLO", "UPOPC",
+})
+_NO_DST_SLOT_OPS = frozenset({
+    "STG", "STS", "STL", "ST", "STSM", "STTM",
+    "UTMASTG", "UTMALDG", "UTMACCTL", "UTMACMDFLUSH",
+    "UBLKCP", "UTCCP", "UTCBAR", "UTCHMMA", "UTCQMMA", "UTCOMMA",
+    "LDGSTS", "BAR", "BSYNC", "BSSY", "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU",
+    "CALL", "EXIT", "RET", "TRAP", "NOP", "WARPSYNC", "MEMBAR", "FENCE",
+    "ERRBAR", "CGAERRBAR", "DEPBAR", "CCTL", "SYNCS", "RED", "REDG", "REDS",
+    "USETMAXREG", "SETMAXREG", "ENDCOLLECTIVE", "NANOSLEEP", "ACQBULK",
+})
 
 # Ops that support `.reuse` on GPR source operands
 _REUSE_ELIGIBLE_OPS = frozenset({
@@ -254,6 +279,14 @@ def _build_dep_lookup(
         "pred_operand": int(common_cfg.get("default_pred_operand_floor", 4)),
         "uniform": int(common_cfg.get("default_uniform_floor", 6)),
     }
+    mov_pipe_flip: dict[str, int] = {}
+    if "mov_to_ffma_floor" in common_cfg:
+        mv_ffma = int(common_cfg["mov_to_ffma_floor"])
+        mov_pipe_flip["FFMA"] = mv_ffma
+        mov_pipe_flip["FFMA2"] = mv_ffma
+    if "mov_to_iadd3_floor" in common_cfg:
+        mov_pipe_flip["IADD3"] = int(common_cfg["mov_to_iadd3_floor"])
+
     var_lat = set(_DEFAULT_VAR_LAT_OPS)
     pair_role: dict[tuple[str, str, str], int] = {}
     pair_data: dict[tuple[str, str], int] = {}
@@ -288,6 +321,7 @@ def _build_dep_lookup(
 
     return {
         "defaults": defaults,
+        "mov_pipe_flip": mov_pipe_flip,
         "var_lat": var_lat,
         "pair_role": pair_role,
         "pair_data": pair_data,
@@ -331,6 +365,11 @@ def _lookup_floor(
             return 1
         return dep_idx["pair_data"].get((p, c), defaults["uniform"])
 
+    # RD7 #024: Explicit MOV pipe-placement flip (B300: MOV->FFMA=5c, MOV->IADD3=4c;
+    # SM120: MOV->FFMA=4c, MOV->IADD3=5c) overrides missing dep_latency cells.
+    if p == "MOV" and c in dep_idx.get("mov_pipe_flip", {}):
+        return int(dep_idx["mov_pipe_flip"][c])
+
     # Standard GPR data dependency
     if (p, c) in dep_idx["pair_data"]:
         return dep_idx["pair_data"][(p, c)]
@@ -365,7 +404,7 @@ def _dep_kind_between(prod: SassInsn, cons: SassInsn) -> str | None:
 
 
 def rule_com_003_overstalled_alu(ctx: AuditContext) -> list[AuditFinding]:
-    """COM-003: Over-stalled ALU / Guard vs Silicon Floor (`dep_latency_*.json`)."""
+    """COM-003: Over-stalled ALU / Guard vs Silicon Floor & `MOV` Pipe-Flip RAW Floor (`#024`)."""
     k = ctx.kernel
     if not k.insns:
         return []
@@ -375,6 +414,83 @@ def rule_com_003_overstalled_alu(ctx: AuditContext) -> list[AuditFinding]:
     dep_idx = _build_dep_lookup(ctx.dep_table, cfg)
     var_lat = dep_idx["var_lat"]
     res_grp = dep_idx["resource_group"]
+    mov_flip = dep_idx.get("mov_pipe_flip", {})
+
+    findings: list[AuditFinding] = []
+
+    # (a) RD7 #024: MOV pipe-placement flip RAW under-stall hazard
+    #     B300:  MOV -> FFMA/FFMA2 requires >= 5c (INT32 pipe), MOV -> IADD3 >= 4c
+    #     SM120: MOV -> IADD3 requires >= 5c (FP32 pipe), MOV -> FFMA/FFMA2 >= 4c
+    if mov_flip:
+        mov_hazards: list[dict[str, Any]] = []
+        mov_indices: list[int] = []
+        for blk in k.blocks:
+            for i in range(blk.start, blk.end):
+                ins = k.insns[i]
+                if ins.ctrl is None or ins.base_op.upper() != "MOV":
+                    continue
+                if ins.guard == "@!PT":
+                    continue
+                p_gprs = set(ins.dst_gprs())
+                if not p_gprs:
+                    continue
+                acc_hw = 0
+                for j in range(i + 1, min(blk.end, i + 7)):
+                    prev_ins = k.insns[j - 1]
+                    acc_hw += prev_ins.ctrl.hw_stall() if prev_ins.ctrl else 1
+                    cons = k.insns[j]
+                    if cons.guard == "@!PT":
+                        continue
+                    dk = _dep_kind_between(ins, cons)
+                    if dk == "data":
+                        c_op = cons.base_op.upper()
+                        if c_op in mov_flip:
+                            req = int(mov_flip[c_op])
+                            if acc_hw < req:
+                                mov_hazards.append({
+                                    "producer_idx": i,
+                                    "consumer_idx": j,
+                                    "producer_op": ins.opcode_full,
+                                    "consumer_op": cons.opcode_full,
+                                    "have_cycles": acc_hw,
+                                    "required_cycles": req,
+                                })
+                                mov_indices.extend([i, j])
+                        break
+                    # Stop if MOV dst is unconditionally overwritten before read
+                    cons_guard = cons.guard_pred()
+                    is_uncond = cons_guard is None or cons_guard[0] in ("PT", "UPT")
+                    if is_uncond and p_gprs <= set(cons.dst_gprs()):
+                        break
+
+        if mov_hazards:
+            m_idxs = sorted(set(mov_indices))
+            findings.append(
+                AuditFinding(
+                    rule_id="COM-003",
+                    severity="critical",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(m_idxs[0], m_idxs[-1] + 1),
+                    insn_indices=m_idxs,
+                    title="MOV Pipe-Flip RAW Latency Floor Violation",
+                    detail=(
+                        f"{len(mov_hazards)} MOV -> consumer RAW edge(s) violate {ctx.arch}'s "
+                        f"MOV pipe-placement latency floor "
+                        f"(MOV->FFMA={mov_flip.get('FFMA', 4)}c, MOV->IADD3={mov_flip.get('IADD3', 4)}c; "
+                        "MOV runs on INT32 pipe on B300 vs FP32 pipe on SM120, Note #024)."
+                    ),
+                    estimated_impact="Correctness / silent stale RAW read",
+                    recommended_pass="tune",
+                    metadata={
+                        "kind": "mov_pipe_flip_raw_hazard",
+                        "hazard_count": len(mov_hazards),
+                        "hazards": mov_hazards[:32],
+                        "mov_to_ffma_floor": mov_flip.get("FFMA"),
+                        "mov_to_iadd3_floor": mov_flip.get("IADD3"),
+                    },
+                )
+            )
 
     spans: list[tuple[tuple[int, int] | None, set[int]]] = []
     if k.loops:
@@ -383,7 +499,6 @@ def rule_com_003_overstalled_alu(ctx: AuditContext) -> list[AuditFinding]:
     else:
         spans.append((None, set(range(k.tail))))
 
-    findings: list[AuditFinding] = []
     for win, span_set in spans:
         total_excess = 0
         overstalled_sites: list[dict[str, Any]] = []
@@ -484,6 +599,7 @@ def rule_com_003_overstalled_alu(ctx: AuditContext) -> list[AuditFinding]:
                     estimated_impact="3-20% IPC",
                     recommended_pass="tune",
                     metadata={
+                        "kind": "overstalled_alu",
                         "total_excess_cycles": total_excess,
                         "site_count": len(offending_indices),
                         "sites": overstalled_sites[:32],
@@ -495,8 +611,374 @@ def rule_com_003_overstalled_alu(ctx: AuditContext) -> list[AuditFinding]:
     return findings
 
 
+# ---------------------------------------------------------------------------
+# RD7 #024: 6-Entry (3 slots x 2 banks) Universal Zero-Write-Snoop RFC Model
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _RFCEntry:
+    """Single slot in Blackwell's 6-entry ``(slot in {0,1,2} x bank in {0,1})`` RFC."""
+
+    reg: int
+    cached_at: int
+    dirty_by: int | None = None
+    dirty_op: str = ""
+    dirty_var_lat: bool = False
+    dirty_write_bar: int | None = None
+    dirty_bar_waited: bool = False
+    self_overwrite: bool = False
+
+
+def _direct_non_rz_gpr_token(tok: str) -> int | None:
+    s = tok.strip()
+    if s.startswith(("[", "desc[", "c[", "tmem[", "UR", "-UR", "|UR", "RZ", "-RZ")):
+        return None
+    if s.lstrip("+-|!~").startswith("RZ"):
+        return None
+    m = _DIRECT_GPR_RE.match(s)
+    if not m:
+        return None
+    r = int(m.group(1))
+    return None if r >= 255 else r
+
+
+def _is_pred_token(tok: str) -> bool:
+    s = tok.strip().lstrip("!")
+    return bool(re.match(r"^(?:U?P(?:[0-6]|T))\b", s))
+
+
+def extract_rfc_src_slots(ins: SassInsn) -> list[tuple[int, int, bool]]:
+    """Map source GPR operands of ``ins`` onto Blackwell's 3 hardware RF read slots ``(0, 1, 2)``.
+
+    Returns ``[(slot, gpr_num, is_reuse), ...]``.
+    - Unary 1-source ops (``MOV``, ``MUFU``, ``I2F``, ``F2I``, ``F2F``, ``FLO``, ``POPC``, ``IABS``)
+      encode their single source GPR in hardware slot 1 (``bits[39:32]``).
+    - Memory loads encode address GPR(s) in slot 0; memory stores encode address in slot 0 and
+      store value in slot 1.
+    - 2/3-source ALU/FMA/IMAD/FFMA2 ops map operands sequentially to slots 0, 1, 2.
+    """
+    if ins.guard == "@!PT" or not ins.operands:
+        return []
+
+    op_up = ins.base_op.upper()
+    out: list[tuple[int, int, bool]] = []
+
+    if op_up in _MEM_LOAD_SLOT_OPS:
+        for op in ins.operands[1:]:
+            if op.strip().lower().startswith(("c[", "tmem[")):
+                continue
+            m = _BRACKET_GPR_RE.search(op)
+            if m:
+                r = int(m.group(1))
+                if r < 255:
+                    out.append((0, r, False))
+                    if ".64" in op and r + 1 < 255:
+                        out.append((0, r + 1, False))
+                break
+        return out
+
+    if op_up in _MEM_STORE_SLOT_OPS:
+        # Store syntax: ST* [addr], Rval
+        addr_tok = ins.operands[0]
+        m = _BRACKET_GPR_RE.search(addr_tok)
+        if m:
+            r = int(m.group(1))
+            if r < 255:
+                out.append((0, r, False))
+                if ".64" in addr_tok and r + 1 < 255:
+                    out.append((0, r + 1, False))
+        if len(ins.operands) >= 2:
+            val_tok = ins.operands[1]
+            rv = _direct_non_rz_gpr_token(val_tok)
+            if rv is not None:
+                is_reuse = bool(_REUSE_TOKEN_RE.search(val_tok))
+                width = 4 if ins.has_modifier("128") else (2 if ins.has_modifier("64") else 1)
+                for off in range(width):
+                    if rv + off < 255:
+                        out.append((1, rv + off, is_reuse))
+        return out
+
+    if op_up in _UNARY_SLOT1_OPS:
+        if len(ins.operands) >= 2:
+            tok = ins.operands[1]
+            r = _direct_non_rz_gpr_token(tok)
+            if r is not None:
+                is_reuse = bool(_REUSE_TOKEN_RE.search(tok))
+                out.append((1, r, is_reuse))
+                if (".64" in tok or ins.has_modifier("64")) and r + 1 < 255:
+                    out.append((1, r + 1, is_reuse))
+        return out
+
+    # Determine starting operand index for source slot 0
+    if op_up in _NO_DST_SLOT_OPS:
+        src_start = 0
+    elif op_up == "IADD3":
+        src_start = 1
+        while src_start < len(ins.operands) and _is_pred_token(ins.operands[src_start]):
+            src_start += 1
+    elif op_up == "IMAD":
+        src_start = 2 if (len(ins.operands) >= 2 and _is_pred_token(ins.operands[1])) else 1
+    elif op_up == "LOP3":
+        src_start = 2 if (len(ins.operands) >= 2 and _is_pred_token(ins.operands[0])) else 1
+    elif op_up in ("SHFL", "ATOM", "ATOMG", "ATOMS", "MATCH"):
+        src_start = 2 if (len(ins.operands) >= 2 and _is_pred_token(ins.operands[0])) else 1
+    elif op_up in ("ISETP", "FSETP", "DSETP", "HSETP2"):
+        src_start = 0
+        while src_start < min(2, len(ins.operands)) and _is_pred_token(ins.operands[src_start]):
+            src_start += 1
+    elif op_up == "LDTM" and ins.has_modifier("STAT"):
+        src_start = 2
+    else:
+        src_start = 1
+
+    is_wide_imad = op_up == "IMAD" and ins.has_modifier("WIDE")
+    slot_pos = 0
+    for op_idx in range(src_start, len(ins.operands)):
+        if slot_pos >= 3:
+            break
+        tok = ins.operands[op_idx].strip()
+        r = _direct_non_rz_gpr_token(tok)
+        if r is not None:
+            is_reuse = bool(_REUSE_TOKEN_RE.search(tok))
+            tok_up = tok.upper()
+            is_pair = (
+                ".64" in tok
+                or ".F32X2" in tok_up
+                or (
+                    op_up in ("FFMA2", "FMUL2", "FADD2")
+                    and not (".F32" in tok_up and ".F32X2" not in tok_up)
+                )
+                or (is_wide_imad and slot_pos == 2)
+            )
+            out.append((slot_pos, r, is_reuse))
+            if is_pair and r + 1 < 255:
+                out.append((slot_pos, r + 1, is_reuse))
+        slot_pos += 1
+
+    return out
+
+
+def _apply_insn_override(
+    ins: SassInsn,
+    overrides: dict[int, tuple[ControlWord | None, tuple[str, ...]]] | None,
+) -> SassInsn:
+    if not overrides or ins.idx not in overrides:
+        return ins
+    new_ctrl, new_ops = overrides[ins.idx]
+    reuse_ops = tuple(op for op in new_ops if _REUSE_TOKEN_RE.search(op))
+    return replace(
+        ins,
+        ctrl=new_ctrl,
+        operands=new_ops,
+        has_reuse=bool(reuse_ops),
+        reuse_operands=reuse_ops,
+    )
+
+
+def analyze_rfc_zero_write_snoop(
+    kernel: KernelIR,
+    *,
+    bypass_close_cycles: int = 6,
+    overrides: dict[int, tuple[ControlWord | None, tuple[str, ...]]] | None = None,
+) -> list[dict[str, Any]]:
+    """Per-basic-block 6-entry ``(slot in {0,1,2} x bank in {0,1})`` zero-write-snoop RFC verifier.
+
+    Models Note #024 certified Blackwell RFC silicon behavior across ALL execution pipes:
+    - ``.reuse`` with ``Y=1`` (``hi[45]=1``) caches ``(slot, r%2) -> (r, insn_idx, dirty_by=None)``.
+    - ANY instruction writing ``r`` marks matching RFC entries ``dirty_by`` (ZERO write-snooping,
+      including self-overwrite ``FFMA R16, R16.reuse, ...``).
+    - A subsequent read of ``r' != r`` with ``r'%2 == r%2`` on the same ``slot`` evicts ``(slot, bank)``;
+      a non-reuse read of ``r`` on ``slot`` clears the valid bit after reading.
+    - ANY ``Y=0`` (``hi[45]=0``) instruction unconditionally flushes ALL 6 RFC entries (even at ``W=1``).
+    - Reading a ``dirty`` entry at ``elapsed >= bypass_close_cycles`` (``S >= 6``) or after a
+      variable-latency write/barrier, or self-overwriting ``.reuse``, emits a critical soundness hazard.
+    """
+    if not kernel.insns:
+        return []
+
+    eff_insns = [_apply_insn_override(ins, overrides) for ins in kernel.insns]
+    hazards: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, int, int, int, int, int]] = set()
+
+    def record(item: dict[str, Any]) -> None:
+        key = (
+            str(item["kind"]),
+            int(item["cached_at"]),
+            int(item["dirty_by"]),
+            int(item["consumer_idx"]),
+            int(item["slot"]),
+            int(item["reg_num"]),
+        )
+        if key not in seen_keys:
+            seen_keys.add(key)
+            hazards.append(item)
+
+    blk_ranges: list[tuple[int, int, tuple[int, ...]]] = (
+        [(blk.start, blk.end, blk.succ) for blk in kernel.blocks]
+        if kernel.blocks
+        else [(0, len(eff_insns), ())]
+    )
+    blk_by_id = {blk.id: blk for blk in kernel.blocks}
+
+    def step_insn(
+        ins: SassInsn,
+        rfc: dict[tuple[int, int], _RFCEntry],
+        cur_cy: int,
+        dirty_start_cy: dict[int, int],
+        *,
+        allow_populate: bool = True,
+    ) -> int:
+        i = ins.idx
+        hw_st = ins.ctrl.hw_stall() if ins.ctrl is not None else 1
+
+        # @!PT never executes its body, though warp-level Y=0 still flushes RFC
+        if ins.guard == "@!PT":
+            if ins.ctrl is not None and not ins.ctrl.yield_flag:
+                rfc.clear()
+            return cur_cy + hw_st
+
+        # Track scoreboard waits satisfying variable-latency dirty writers
+        if ins.ctrl is not None and ins.ctrl.wait_mask:
+            wm = ins.ctrl.wait_mask
+            for ent in rfc.values():
+                if ent.dirty_by is not None and ent.dirty_write_bar is not None:
+                    if wm & (1 << ent.dirty_write_bar):
+                        ent.dirty_bar_waited = True
+
+        gp = ins.guard_pred()
+        is_cond_guard = gp is not None and gp[0] not in ("PT", "UPT")
+        has_y1 = ins.ctrl is None or ins.ctrl.yield_flag
+
+        src_slots = extract_rfc_src_slots(ins)
+        dst_set = set(ins.dst_gprs())
+
+        # Step A: Source reads (check dirty RFC hits, non-reuse clear, and read-evictions)
+        for slot, reg, is_reuse in src_slots:
+            key = (slot, reg % 2)
+            ent = rfc.get(key)
+            if ent is not None:
+                if ent.reg == reg:
+                    if ent.dirty_by is not None:
+                        elapsed = cur_cy - dirty_start_cy.get(ent.dirty_by, cur_cy)
+                        bypass_closed = (
+                            elapsed >= bypass_close_cycles
+                            or ent.dirty_bar_waited
+                            or (ent.dirty_var_lat and (elapsed >= 2 or ins.ctrl is None))
+                            or ent.self_overwrite
+                            or ins.ctrl is None
+                        )
+                        if bypass_closed:
+                            record({
+                                "kind": "dirty_rfc_hit",
+                                "cached_at": ent.cached_at,
+                                "dirty_by": ent.dirty_by,
+                                "dirty_op": ent.dirty_op,
+                                "consumer_idx": i,
+                                "consumer_op": ins.opcode_full,
+                                "reg": f"R{reg}",
+                                "reg_num": reg,
+                                "slot": slot,
+                                "bank": reg % 2,
+                                "cycles_since_dirty": elapsed,
+                                "self_overwrite": ent.self_overwrite,
+                            })
+                    if not is_reuse and not is_cond_guard:
+                        # Non-reuse read clears RFC valid bit (Note #024)
+                        rfc.pop(key, None)
+                else:
+                    # Different reg on same (slot, bank) -> read-eviction!
+                    if not is_cond_guard:
+                        rfc.pop(key, None)
+
+        # Populate RFC entries for .reuse operands when Y=1 (hi[45]=1)
+        if allow_populate and has_y1:
+            for slot, reg, is_reuse in src_slots:
+                if not is_reuse:
+                    continue
+                key = (slot, reg % 2)
+                if reg in dst_set:
+                    # Self-overwriting .reuse (e.g. FFMA R16, R16.reuse, R21, R23)
+                    dirty_start_cy[i] = cur_cy
+                    record({
+                        "kind": "self_overwrite_reuse",
+                        "cached_at": i,
+                        "dirty_by": i,
+                        "dirty_op": ins.opcode_full,
+                        "consumer_idx": i,
+                        "consumer_op": ins.opcode_full,
+                        "reg": f"R{reg}",
+                        "reg_num": reg,
+                        "slot": slot,
+                        "bank": reg % 2,
+                        "cycles_since_dirty": 0,
+                        "self_overwrite": True,
+                    })
+                    rfc[key] = _RFCEntry(
+                        reg=reg,
+                        cached_at=i,
+                        dirty_by=i,
+                        dirty_op=ins.opcode_full,
+                        dirty_var_lat=False,
+                        dirty_write_bar=None,
+                        dirty_bar_waited=False,
+                        self_overwrite=True,
+                    )
+                else:
+                    rfc[key] = _RFCEntry(reg=reg, cached_at=i, dirty_by=None)
+
+        # Step B: Writes (ZERO write-snooping across ALL execution pipes!)
+        if dst_set:
+            is_vl = (
+                ins.base_op.upper() in _DEFAULT_VAR_LAT_OPS
+                or (ins.ctrl is not None and ins.ctrl.write_bar is not None)
+            )
+            wb = ins.ctrl.write_bar if ins.ctrl is not None else None
+            for ent in rfc.values():
+                if ent.reg in dst_set and not (ent.self_overwrite and ent.dirty_by == i):
+                    dirty_start_cy[i] = cur_cy
+                    ent.dirty_by = i
+                    ent.dirty_op = ins.opcode_full
+                    ent.dirty_var_lat = is_vl
+                    ent.dirty_write_bar = wb
+                    ent.dirty_bar_waited = False
+
+        # Step C: hi[45]=0 (Y=0) unconditionally flushes ALL 6 RFC entries (even @ W=1)
+        if ins.ctrl is not None and not ins.ctrl.yield_flag:
+            rfc.clear()
+
+        return cur_cy + hw_st
+
+    for b_start, b_end, b_succ in blk_ranges:
+        rfc: dict[tuple[int, int], _RFCEntry] = {}
+        dirty_start_cy: dict[int, int] = {}
+        cur_cy = 0
+        for i in range(b_start, b_end):
+            cur_cy = step_insn(eff_insns[i], rfc, cur_cy, dirty_start_cy, allow_populate=True)
+
+        # If a dirty RFC entry survived block exit (no Y=0 flush on terminator),
+        # check immediate successor block(s) for dirty hits before eviction / Y=0 flush.
+        dirty_survivors = {k_sb: replace(v) for k_sb, v in rfc.items() if v.dirty_by is not None}
+        if dirty_survivors and b_succ:
+            for sbid in b_succ:
+                sblk = blk_by_id.get(sbid)
+                if sblk is None:
+                    continue
+                s_rfc = {k_sb: replace(v) for k_sb, v in dirty_survivors.items()}
+                s_dirty_cy = dict(dirty_start_cy)
+                s_cy = cur_cy
+                for si in range(sblk.start, sblk.end):
+                    if not any(v.dirty_by is not None for v in s_rfc.values()):
+                        break
+                    s_cy = step_insn(
+                        eff_insns[si], s_rfc, s_cy, s_dirty_cy, allow_populate=False
+                    )
+
+    return hazards
+
+
 def rule_com_004_reuse(ctx: AuditContext) -> list[AuditFinding]:
-    """COM-004: Dead `.reuse` (`Y=0` kills reuse 100% on Blackwell) & Missing `.reuse` (#011)."""
+    """COM-004: Zero-Write-Snoop RFC Hazards (#024), Dead `.reuse` (`Y=0`) & Missing `.reuse` (#011)."""
     k = ctx.kernel
     if not k.insns:
         return []
@@ -504,8 +986,52 @@ def rule_com_004_reuse(ctx: AuditContext) -> list[AuditFinding]:
     cfg = ctx.laws.get("common", {})
     reuse_window = int(cfg.get("reuse_window_insns", 6))
     min_opps = int(cfg.get("reuse_min_opportunities", 3))
+    bypass_close_cy = int(cfg.get("rfc_bypass_close_cycles", 6))
 
     findings: list[AuditFinding] = []
+
+    # (0) P0 Soundness (RD7 #024): Universal Zero-Write-Snoop 6-entry RFC Hazard
+    rfc_hazards = analyze_rfc_zero_write_snoop(k, bypass_close_cycles=bypass_close_cy)
+    if rfc_hazards:
+        hz_idxs = sorted({
+            idx
+            for h in rfc_hazards
+            for idx in (int(h["cached_at"]), int(h["dirty_by"]), int(h["consumer_idx"]))
+        })
+        self_ovw_cnt = sum(1 for h in rfc_hazards if h["kind"] == "self_overwrite_reuse")
+        dirty_hit_cnt = sum(1 for h in rfc_hazards if h["kind"] == "dirty_rfc_hit")
+        sample = rfc_hazards[0]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-004",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(hz_idxs[0], hz_idxs[-1] + 1),
+                insn_indices=hz_idxs,
+                title="Universal Zero-Write-Snoop .reuse RFC Hazard (Stale Read)",
+                detail=(
+                    f"{len(rfc_hazards)} RFC coherency hazard(s) detected "
+                    f"(dirty_hit={dirty_hit_cnt}, self_overwrite={self_ovw_cnt}; e.g. "
+                    f"{sample['reg']} cached at insn {sample['cached_at']} slot {sample['slot']} "
+                    f"bank {sample['bank']}, overwritten by {sample['dirty_op']} at insn "
+                    f"{sample['dirty_by']}, read at insn {sample['consumer_idx']} after "
+                    f"{sample['cycles_since_dirty']}c). Blackwell's 6-entry RFC has ZERO "
+                    "write-snooping across all pipes at S>=6; flush via Y=0 (hi[45]=0), "
+                    "read-evict (slot, R%2), or strip .reuse (Note #024)."
+                ),
+                estimated_impact="Correctness / silent stale-register corruption",
+                recommended_pass="rewrite:reuse-inject",
+                metadata={
+                    "kind": "rfc_zero_write_snoop_hazard",
+                    "hazard_count": len(rfc_hazards),
+                    "dirty_hit_count": dirty_hit_cnt,
+                    "self_overwrite_count": self_ovw_cnt,
+                    "bypass_close_cycles": bypass_close_cy,
+                    "hazards": rfc_hazards[:32],
+                },
+            )
+        )
 
     # (a) Dead .reuse on Y=0 instructions
     dead_idxs = [
@@ -559,15 +1085,13 @@ def rule_com_004_reuse(ctx: AuditContext) -> list[AuditFinding]:
                 eligible = ins.base_op.upper() in _REUSE_ELIGIBLE_OPS
                 reused_regs: set[int] = set()
                 if ins.has_reuse:
-                    import re as _re
-
                     for rop in ins.reuse_operands:
                         rop_up = rop.upper()
                         is_pair = ".64" in rop or ".F32X2" in rop_up or (
                             ins.base_op.upper() in ("FFMA2", "FMUL2", "FADD2")
                             and not (".F32" in rop_up and ".F32X2" not in rop_up)
                         )
-                        for m in _re.finditer(r"\bR(\d+)\b", rop):
+                        for m in re.finditer(r"\bR(\d+)\b", rop):
                             rv = int(m.group(1))
                             reused_regs.add(rv)
                             if is_pair and rv + 1 < 255:
@@ -1250,6 +1774,609 @@ def rule_com_008_bar_defer_blocking_slip_past(ctx: AuditContext) -> list[AuditFi
     ]
 
 
+def _is_fence_view_async_s(ins: SassInsn) -> bool:
+    """True iff ``ins`` is ``FENCE.VIEW.ASYNC.S`` (generic SMEM -> async proxy fence, #025)."""
+    return (
+        ins.base_op.upper() == "FENCE"
+        and ins.has_modifier("VIEW")
+        and ins.has_modifier("ASYNC")
+        and ins.has_modifier("S")
+    )
+
+
+def rule_com_009_fence_proxy_alias(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-009: `fence.proxy.alias` Landmine (adjacent `MEMBAR.SC.SYS` + `CCTL.IVALL`, #025)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("common", {})
+    max_gap = int(cfg.get("fence_proxy_alias_max_gap", 2))
+
+    sites: list[dict[str, int]] = []
+    offending: list[int] = []
+
+    blk_ranges = (
+        [(blk.start, blk.end) for blk in k.blocks]
+        if k.blocks
+        else [(0, len(k.insns))]
+    )
+    for b_start, b_end in blk_ranges:
+        for i in range(b_start, b_end):
+            ins = k.insns[i]
+            if not (
+                ins.base_op.upper() == "MEMBAR"
+                and ins.has_modifier("SC")
+                and ins.has_modifier("SYS")
+            ):
+                continue
+            # Scan forward up to max_gap+1 instructions; ERRBAR/CGAERRBAR indicates fence.sc.sys,
+            # NOT fence.proxy.alias (which lowers directly to MEMBAR.SC.SYS + CCTL.IVALL).
+            for j in range(i + 1, min(b_end, i + 2 + max_gap)):
+                nj = k.insns[j]
+                op_j = nj.base_op.upper()
+                if op_j in ("ERRBAR", "CGAERRBAR"):
+                    break
+                if op_j == "CCTL" and nj.has_modifier("IVALL"):
+                    sites.append({"membar_idx": i, "cctl_idx": j})
+                    offending.extend([i, j])
+                    break
+
+    if not sites:
+        return []
+
+    idxs = sorted(set(offending))
+    in_loop = any(k.loop_of(i) is not None for i in idxs)
+    return [
+        AuditFinding(
+            rule_id="COM-009",
+            severity="high",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(idxs[0], idxs[-1] + 1),
+            insn_indices=idxs,
+            title="fence.proxy.alias Landmine (MEMBAR.SC.SYS + CCTL.IVALL)",
+            detail=(
+                f"Detected {len(sites)} adjacent MEMBAR.SC.SYS + CCTL.IVALL pair(s) "
+                "(PTX `fence.proxy.alias` lowering without ERRBAR/CGAERRBAR). On Blackwell, "
+                "this stalls the SM 1,643c (B300) / 800c (SM120) and wipes the entire 64 KB "
+                "L1D cache (3.75-3.81x refill penalty); replace with scoped `fence.proxy.async` "
+                "(`FENCE.VIEW.ASYNC.S`) or explicit `.cg` loads (Note #025)."
+            ),
+            estimated_impact="1,643c B300 / 800c SM120 stall + 3.81x L1D wipe",
+            recommended_pass=None,
+            metadata={
+                "kind": "fence_proxy_alias",
+                "count": len(sites),
+                "in_loop": in_loop,
+                "sites": sites[:32],
+            },
+        )
+    ]
+
+
+def rule_com_010_async_proxy_fence(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-010: `STS`/`STSM` -> `UTMASTG`/`UTCHMMA`/`UTCQMMA`/`UTCOMMA` Missing `FENCE.VIEW.ASYNC.S` (#025)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    has_sts = any(ins.base_op.upper() in ("STS", "STSM") for ins in k.insns)
+    has_async_cons = any(ins.base_op.upper() in _ASYNC_PROXY_CONSUMER_OPS for ins in k.insns)
+    if not (has_sts and has_async_cons):
+        return []
+
+    sites: list[dict[str, Any]] = []
+    offending: list[int] = []
+
+    if k.blocks:
+        num_b = len(k.blocks)
+        # Forward dataflow: can a path enter/leave block b with un-fenced STS/STSM?
+        dirty_in = [False] * num_b
+        dirty_out = [False] * num_b
+        insuff_in = [False] * num_b
+        insuff_out = [False] * num_b
+        src_sts_in: list[int | None] = [None] * num_b
+        src_sts_out: list[int | None] = [None] * num_b
+
+        changed = True
+        while changed:
+            changed = False
+            for blk in k.blocks:
+                b = blk.id
+                d = dirty_in[b]
+                insuff = insuff_in[b]
+                s_idx = src_sts_in[b]
+                for i in range(blk.start, blk.end):
+                    ins = k.insns[i]
+                    if ins.guard == "@!PT":
+                        continue
+                    op = ins.base_op.upper()
+                    if op in ("STS", "STSM"):
+                        d = True
+                        s_idx = i
+                        insuff = False
+                    elif _is_fence_view_async_s(ins):
+                        d = False
+                        s_idx = None
+                        insuff = False
+                    elif op in ("MEMBAR", "BAR") and d:
+                        insuff = True
+
+                if d != dirty_out[b] or insuff != insuff_out[b] or (src_sts_out[b] is None and s_idx is not None):
+                    dirty_out[b] = d
+                    insuff_out[b] = insuff
+                    if s_idx is not None:
+                        src_sts_out[b] = s_idx
+                    changed = True
+
+                if d:
+                    for succ in blk.succ:
+                        if 0 <= succ < num_b:
+                            if not dirty_in[succ]:
+                                dirty_in[succ] = True
+                                changed = True
+                            if insuff and not insuff_in[succ]:
+                                insuff_in[succ] = True
+                                changed = True
+                            if src_sts_in[succ] is None and src_sts_out[b] is not None:
+                                src_sts_in[succ] = src_sts_out[b]
+                                changed = True
+
+        for blk in k.blocks:
+            b = blk.id
+            d = dirty_in[b]
+            insuff = insuff_in[b]
+            s_idx = src_sts_in[b]
+            for i in range(blk.start, blk.end):
+                ins = k.insns[i]
+                if ins.guard == "@!PT":
+                    continue
+                op = ins.base_op.upper()
+                if op in ("STS", "STSM"):
+                    d = True
+                    s_idx = i
+                    insuff = False
+                elif _is_fence_view_async_s(ins):
+                    d = False
+                    s_idx = None
+                    insuff = False
+                elif op in ("MEMBAR", "BAR") and d:
+                    insuff = True
+                elif op in _ASYNC_PROXY_CONSUMER_OPS and d:
+                    sites.append({
+                        "sts_idx": s_idx,
+                        "async_idx": i,
+                        "async_op": ins.opcode_full,
+                        "had_insufficient_membar_or_bar": insuff,
+                    })
+                    if s_idx is not None:
+                        offending.append(s_idx)
+                    offending.append(i)
+    else:
+        d = False
+        insuff = False
+        s_idx = None
+        for ins in k.insns:
+            if ins.guard == "@!PT":
+                continue
+            op = ins.base_op.upper()
+            if op in ("STS", "STSM"):
+                d = True
+                s_idx = ins.idx
+                insuff = False
+            elif _is_fence_view_async_s(ins):
+                d = False
+                s_idx = None
+                insuff = False
+            elif op in ("MEMBAR", "BAR") and d:
+                insuff = True
+            elif op in _ASYNC_PROXY_CONSUMER_OPS and d:
+                sites.append({
+                    "sts_idx": s_idx,
+                    "async_idx": ins.idx,
+                    "async_op": ins.opcode_full,
+                    "had_insufficient_membar_or_bar": insuff,
+                })
+                if s_idx is not None:
+                    offending.append(s_idx)
+                offending.append(ins.idx)
+
+    if not sites:
+        return []
+
+    idxs = sorted(set(offending))
+    insuff_cnt = sum(1 for s in sites if s["had_insufficient_membar_or_bar"])
+    ops_seen = sorted({str(s["async_op"]) for s in sites})[:6]
+    return [
+        AuditFinding(
+            rule_id="COM-010",
+            severity="critical",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(idxs[0], idxs[-1] + 1),
+            insn_indices=idxs,
+            title="STS -> Async Proxy Missing FENCE.VIEW.ASYNC.S (Silent Corruption)",
+            detail=(
+                f"{len(sites)} async proxy consumer(s) ({', '.join(ops_seen)}) are reachable from "
+                f"generic SMEM store(s) (STS/STSM) without an intervening FENCE.VIEW.ASYNC.S "
+                f"({insuff_cnt} site(s) had only MEMBAR.CTA or BAR in between). On Blackwell, "
+                "MEMBAR.{ALL,SC}.CTA and BAR DO NOT drain the generic SMEM MIO queue to TMA/tcgen05 "
+                "(3.80-26.11% live corruption on UTMASTG, 7.27-8.59% on UTCHMMA); emit "
+                "`fence.proxy.async.shared::cta` (`FENCE.VIEW.ASYNC.S`, Note #025)."
+            ),
+            estimated_impact="Correctness / 3.8-26.1% silent async proxy corruption",
+            recommended_pass=None,
+            metadata={
+                "kind": "sts_to_async_missing_fence_view",
+                "count": len(sites),
+                "insufficient_membar_or_bar_count": insuff_cnt,
+                "sites": sites[:32],
+            },
+        )
+    ]
+
+
+def rule_com_011_cctl_ivall_and_atomg_redg(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-011: `CCTL.IVALL` Inside Loops / Polling Loops & Dead-Dst `ATOMG` vs `REDG` (#025)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    findings: list[AuditFinding] = []
+
+    # (a) CCTL.IVALL inside natural loops (e.g. ld.acquire.gpu spin-polling loops)
+    for lp in k.loops:
+        ivall_idxs = [
+            i
+            for i in lp.body_insns
+            if k.insns[i].base_op.upper() == "CCTL" and k.insns[i].has_modifier("IVALL")
+        ]
+        if not ivall_idxs:
+            continue
+        has_load = any(k.insns[i].base_op.upper() in ("LDG", "LD", "ATOMG") for i in lp.body_insns)
+        has_sleep = any(k.insns[i].base_op.upper() == "NANOSLEEP" for i in lp.body_insns)
+        is_poll_loop = has_load and (len(lp.body_insns) <= 32 or has_sleep)
+        findings.append(
+            AuditFinding(
+                rule_id="COM-011",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(lp.start, lp.end),
+                insn_indices=ivall_idxs,
+                title="CCTL.IVALL L1D-Wipe Inside Loop / Spin-Poll",
+                detail=(
+                    f"{len(ivall_idxs)} CCTL.IVALL instruction(s) execute inside natural loop "
+                    f"[{lp.start}, {lp.end}) (poll_loop={is_poll_loop}). Every iteration wipes the "
+                    "entire 64 KB L1D cache (3.75-3.81x refill penalty). Poll using `ld.relaxed.gpu` "
+                    "(0 CCTL.IVALL) and use `LDG.E.CG` (`__ldcg`) or a single post-loop acquire fence "
+                    "(1.40x isolated / 3.57x with REDG, Note #025)."
+                ),
+                estimated_impact="1.40x..3.57x reduction/poll speedup (avoid 3.81x L1D wipe)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "cctl_ivall_in_loop",
+                    "ivall_count": len(ivall_idxs),
+                    "ivall_indices": ivall_idxs,
+                    "is_poll_loop": is_poll_loop,
+                },
+            )
+        )
+
+    # (b) Dead-destination ATOMG reduction vs fire-and-forget REDG
+    atomg_candidates = [
+        ins
+        for ins in k.insns
+        if ins.base_op.upper() == "ATOMG"
+        and not (ins.has_modifier("CAS") or ins.has_modifier("EXCH"))
+    ]
+    if atomg_candidates:
+        _li, live_out, _peak = compute_gpr_liveness(k)
+        dead_atomg_idxs: list[int] = []
+        dead_atomg_sites: list[dict[str, Any]] = []
+        for ins in atomg_candidates:
+            if not ins.operands:
+                continue
+            dst_op_idx = 1 if (len(ins.operands) >= 2 and _is_pred_token(ins.operands[0])) else 0
+            dst_tok = ins.operands[dst_op_idx].strip().upper()
+            dst_is_rz = dst_tok == "RZ"
+            dst_gprs = ins.dst_gprs()
+            dst_is_dead_gpr = bool(dst_gprs) and all(r not in live_out[ins.idx] for r in dst_gprs)
+            if dst_is_rz or dst_is_dead_gpr:
+                dead_atomg_idxs.append(ins.idx)
+                dead_atomg_sites.append({
+                    "idx": ins.idx,
+                    "opcode": ins.opcode_full,
+                    "dst": dst_tok,
+                    "dst_is_rz": dst_is_rz,
+                })
+
+        if dead_atomg_idxs:
+            in_loop = any(k.loop_of(i) is not None for i in dead_atomg_idxs)
+            findings.append(
+                AuditFinding(
+                    rule_id="COM-011",
+                    severity="high" if (in_loop or len(dead_atomg_idxs) >= 2) else "medium",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(dead_atomg_idxs[0], dead_atomg_idxs[-1] + 1),
+                    insn_indices=dead_atomg_idxs,
+                    title="Dead-Destination ATOMG Reduction (Use Fire-and-Forget REDG)",
+                    detail=(
+                        f"{len(dead_atomg_idxs)} ATOMG reduction(s) discard their return value "
+                        "(RZ or dead GPR). Replace with fire-and-forget REDG (49.61 Gops/s vs "
+                        "contended ATOMG 1.54-5.37 Gops/s; 2.54x isolated / 3.57x combined with "
+                        "0 CCTL.IVALL, Note #025)."
+                    ),
+                    estimated_impact="2.54x..3.57x atomic reduction throughput",
+                    recommended_pass=None,
+                    metadata={
+                        "kind": "atomg_dead_dst_use_redg",
+                        "count": len(dead_atomg_idxs),
+                        "in_loop": in_loop,
+                        "sites": dead_atomg_sites[:32],
+                    },
+                )
+            )
+
+    return findings
+
+
+def _parse_imad_wide_srcs(ins: SassInsn) -> tuple[int | None, int | None, int | None] | None:
+    """Extract direct non-RZ GPR indices ``(r0, r1, r2)`` for ``IMAD.WIDE Rd, [P,] src0, src1, src2``."""
+    if ins.base_op.upper() != "IMAD" or not ins.has_modifier("WIDE"):
+        return None
+    src_start = 2 if (len(ins.operands) >= 2 and _is_pred_token(ins.operands[1])) else 1
+    if len(ins.operands) < src_start + 3:
+        return None
+    r0 = _direct_non_rz_gpr_token(ins.operands[src_start])
+    r1 = _direct_non_rz_gpr_token(ins.operands[src_start + 1])
+    r2 = _direct_non_rz_gpr_token(ins.operands[src_start + 2])
+    return (r0, r1, r2)
+
+
+def rule_com_012_imad_wide_bank_conflict(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-012: `IMAD.WIDE` Uncached Same-Parity `src0, src1` (`EE`/`OO`) & `src2` Non-Dedup (#024)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("common", {})
+    min_conflicts = int(cfg.get("imad_wide_min_conflicts", 1))
+
+    spans: list[tuple[tuple[int, int] | None, set[int]]] = (
+        [((lp.start, lp.end), set(lp.body_insns)) for lp in k.loops]
+        if k.loops
+        else [(None, set(range(k.tail)))]
+    )
+
+    findings: list[AuditFinding] = []
+    for win, span_set in spans:
+        ee_count = 0
+        oo_count = 0
+        src2_non_dedup_count = 0
+        conflict_idxs: list[int] = []
+        conflict_sites: list[dict[str, Any]] = []
+
+        blk_ranges = (
+            [(blk.start, blk.end) for blk in k.blocks]
+            if k.blocks
+            else [(0, len(k.insns))]
+        )
+        for b_start, b_end in blk_ranges:
+            # Track live 6-entry RFC state (slot, bank) -> reg to distinguish uncached vs RFC-hit
+            rfc_live: dict[tuple[int, int], int] = {}
+            for i in range(b_start, b_end):
+                ins = k.insns[i]
+                if ins.guard == "@!PT":
+                    if ins.ctrl is not None and not ins.ctrl.yield_flag:
+                        rfc_live.clear()
+                    continue
+
+                if i in span_set and ins.base_op.upper() == "IMAD" and ins.has_modifier("WIDE"):
+                    parsed = _parse_imad_wide_srcs(ins)
+                    if parsed is not None:
+                        r0, r1, r2 = parsed
+                        if r2 is not None:
+                            r0_cached = r0 is not None and rfc_live.get((0, r0 % 2)) == r0
+                            r1_cached = r1 is not None and rfc_live.get((1, r1 % 2)) == r1
+                            r2_lo_cached = rfc_live.get((2, r2 % 2)) == r2
+                            r2_hi = r2 + 1
+                            r2_hi_cached = r2_hi < 255 and rfc_live.get((2, r2_hi % 2)) == r2_hi
+
+                            reasons: list[str] = []
+                            # (1) Uncached same-parity src0, src1 (EE or OO; hardware dedups src0 == src1)
+                            if r0 is not None and r1 is not None and r0 != r1 and (r0 % 2 == r1 % 2):
+                                bank = r0 % 2
+                                r2_bank_cached = r2_lo_cached if (r2 % 2 == bank) else r2_hi_cached
+                                if not (r0_cached or r1_cached or r2_bank_cached):
+                                    if bank == 0:
+                                        ee_count += 1
+                                        reasons.append("uncached_EE")
+                                    else:
+                                        oo_count += 1
+                                        reasons.append("uncached_OO")
+
+                            # (2) src0/1 in {src2, src2+1} non-dedup RF bank collision
+                            src2_pair = {r2, r2_hi} if r2_hi < 255 else {r2}
+                            ovl0 = (
+                                r0 is not None
+                                and r0 in src2_pair
+                                and not r0_cached
+                                and not (r2_lo_cached if r0 == r2 else r2_hi_cached)
+                            )
+                            ovl1 = (
+                                r1 is not None
+                                and r1 in src2_pair
+                                and not r1_cached
+                                and not (r2_lo_cached if r1 == r2 else r2_hi_cached)
+                            )
+                            if ovl0 or ovl1:
+                                src2_non_dedup_count += 1
+                                reasons.append("src2_non_dedup")
+
+                            if reasons:
+                                conflict_idxs.append(i)
+                                conflict_sites.append({
+                                    "idx": i,
+                                    "opcode": ins.opcode_full,
+                                    "src0": f"R{r0}" if r0 is not None else None,
+                                    "src1": f"R{r1}" if r1 is not None else None,
+                                    "src2_pair": f"R{r2}:R{r2_hi}",
+                                    "reasons": reasons,
+                                })
+
+                # Advance 6-entry RFC state for ins
+                gp = ins.guard_pred()
+                is_cond = gp is not None and gp[0] not in ("PT", "UPT")
+                has_y1 = ins.ctrl is None or ins.ctrl.yield_flag
+                src_slots = extract_rfc_src_slots(ins)
+                for slot, reg, is_reuse in src_slots:
+                    key = (slot, reg % 2)
+                    if not is_cond and not is_reuse:
+                        rfc_live.pop(key, None)
+                    elif not is_cond and key in rfc_live and rfc_live[key] != reg:
+                        rfc_live.pop(key, None)
+                if has_y1:
+                    for slot, reg, is_reuse in src_slots:
+                        if is_reuse:
+                            rfc_live[(slot, reg % 2)] = reg
+                if ins.ctrl is not None and not ins.ctrl.yield_flag:
+                    rfc_live.clear()
+
+        if len(conflict_idxs) < min_conflicts:
+            continue
+
+        same_parity_total = ee_count + oo_count
+        severity = "high" if (len(conflict_idxs) >= 4 or (win is not None and len(conflict_idxs) >= 2)) else "medium"
+        findings.append(
+            AuditFinding(
+                rule_id="COM-012",
+                severity=severity,
+                arch=ctx.arch,
+                kernel=k.name,
+                window=win or (conflict_idxs[0], conflict_idxs[-1] + 1),
+                insn_indices=sorted(conflict_idxs),
+                title="IMAD.WIDE Uncached Same-Parity / src2 Non-Dedup RF Bank Conflict",
+                detail=(
+                    f"{len(conflict_idxs)} IMAD.WIDE instruction(s) incur RF bank conflicts "
+                    f"(uncached same-parity={same_parity_total} [EE={ee_count}, OO={oo_count}], "
+                    f"src0/1==src2 non-dedup={src2_non_dedup_count}). Uncached EE/OO hits a "
+                    "3-on-1 bank wall (+25%, 5c vs 4c) and Blackwell performs zero deduplication "
+                    "of src0/1 against 64-bit src2:src2+1; pair opposite-parity EO/OE first, warm "
+                    ".reuse, or use UR operands (Note #024)."
+                ),
+                estimated_impact="+8..25% IMAD.WIDE throughput (5c -> 4c)",
+                recommended_pass="rewrite:reuse-inject",
+                metadata={
+                    "kind": "imad_wide_rf_bank_conflict",
+                    "total_conflicts": len(conflict_idxs),
+                    "same_parity_count": same_parity_total,
+                    "ee_count": ee_count,
+                    "oo_count": oo_count,
+                    "src2_non_dedup_count": src2_non_dedup_count,
+                    "sites": conflict_sites[:32],
+                },
+            )
+        )
+
+    return findings
+
+
+def rule_com_013_urf_128b_quad_conflict(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-013: 128-Bit Aligned Quad URF (`UR[4k:4k+3]`, `UR >> 2`) Multi-Quad Uniform Reads (#024)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("common", {})
+    min_quads = int(cfg.get("urf_quad_min_quads", 2))
+
+    spans: list[tuple[tuple[int, int] | None, list[int]]] = (
+        [((lp.start, lp.end), list(lp.body_insns)) for lp in k.loops]
+        if k.loops
+        else [(None, list(range(k.tail)))]
+    )
+
+    findings: list[AuditFinding] = []
+    for win, idxs in spans:
+        sites: list[dict[str, Any]] = []
+        offending: list[int] = []
+        max_quads = 0
+        two_q = 0
+        three_q = 0
+
+        for i in idxs:
+            ins = k.insns[i]
+            op_up = ins.base_op.upper()
+            if op_up not in _UNIFORM_ALU_QUAD_OPS or ins.guard == "@!PT":
+                continue
+
+            src_urs = [u for u in ins.src_ugprs() if 0 <= u < 63]
+            if len(src_urs) < 2:
+                continue
+
+            # Expand 64-bit uniform source pairs (e.g. UIMAD.WIDE src2 or .64)
+            expanded_urs = list(src_urs)
+            if (op_up == "UIMAD" and ins.has_modifier("WIDE")) or ins.has_modifier("64"):
+                last_u = src_urs[-1]
+                if last_u + 1 < 63 and (last_u + 1) not in expanded_urs:
+                    expanded_urs.append(last_u + 1)
+
+            quads = sorted({u >> 2 for u in expanded_urs})
+            q_cnt = len(quads)
+            if q_cnt >= min_quads:
+                offending.append(i)
+                max_quads = max(max_quads, q_cnt)
+                if q_cnt == 2:
+                    two_q += 1
+                elif q_cnt >= 3:
+                    three_q += 1
+                sites.append({
+                    "idx": i,
+                    "opcode": ins.opcode_full,
+                    "src_urs": [f"UR{u}" for u in src_urs],
+                    "quads": [f"Q{q}(UR{q * 4}..UR{q * 4 + 3})" for q in quads],
+                    "quad_count": q_cnt,
+                })
+
+        if not sites:
+            continue
+
+        severity = "high" if (max_quads >= 3 or (win is not None and len(sites) >= 2)) else "medium"
+        findings.append(
+            AuditFinding(
+                rule_id="COM-013",
+                severity=severity,
+                arch=ctx.arch,
+                kernel=k.name,
+                window=win or (offending[0], offending[-1] + 1),
+                insn_indices=sorted(offending),
+                title="URF 128-Bit Quad Read-Port Conflict (|{UR >> 2}| >= 2)",
+                detail=(
+                    f"{len(sites)} uniform ALU instruction(s) read operands across >= {min_quads} "
+                    f"distinct 128-bit aligned URF quads UR[4k:4k+3] (2-quad={two_q}, >=3-quad={three_q}, "
+                    f"max={max_quads} quads). Blackwell has a single 128-bit quad URF read port "
+                    "with cyc = max(II_ALU, |{UR_i >> 2}|) (no banking, no .reuse); co-allocate "
+                    "simultaneously read UR operands into the same UR[4k:4k+3] quad (Note #024)."
+                ),
+                estimated_impact="2x..3x uniform ALU throughput (2-3c -> 1c)",
+                recommended_pass="forge",
+                metadata={
+                    "kind": "urf_128b_quad_conflict",
+                    "site_count": len(sites),
+                    "max_quads": max_quads,
+                    "two_quad_count": two_q,
+                    "three_quad_count": three_q,
+                    "sites": sites[:32],
+                },
+            )
+        )
+
+    return findings
+
+
 COMMON_RULES = (
     ("COM-001", rule_com_001_regcount_gap),
     ("COM-002", rule_com_002_spill_cliff),
@@ -1259,4 +2386,9 @@ COMMON_RULES = (
     ("COM-006", rule_com_006_silent_traps),
     ("COM-007", rule_com_007_pdl_ldg_constant_hoist),
     ("COM-008", rule_com_008_bar_defer_blocking_slip_past),
+    ("COM-009", rule_com_009_fence_proxy_alias),
+    ("COM-010", rule_com_010_async_proxy_fence),
+    ("COM-011", rule_com_011_cctl_ivall_and_atomg_redg),
+    ("COM-012", rule_com_012_imad_wide_bank_conflict),
+    ("COM-013", rule_com_013_urf_128b_quad_conflict),
 )

@@ -358,14 +358,43 @@ def find_free_ur_pair(
     min_ur: int = 4,
     max_ur: int = 60,
     exclude: set[int] | None = None,
+    prefer_quad: int | None = None,
 ) -> int | None:
-    """Find an unused even-aligned uniform register pair ``URk:URk+1`` in ``[min_ur, max_ur]``."""
+    """Find an unused even-aligned uniform register pair ``URk:URk+1`` in ``[min_ur, max_ur]``.
+
+    When ``prefer_quad`` (``UR >> 2``) is given, prefers a free even pair inside that
+    128-bit aligned URF quad ``UR[4*q : 4*q+3]`` before scanning other quads (Note #024).
+    """
     used = used_ugprs_in_kernel(kernel, bridge)
     if exclude:
         used |= exclude
     start = min_ur if min_ur % 2 == 0 else min_ur + 1
+    if prefer_quad is not None and prefer_quad >= 0:
+        q_base = prefer_quad * 4
+        for k in (q_base, q_base + 2):
+            if start <= k <= max_ur and k not in used and (k + 1) not in used and (k + 1) < 63:
+                return k
     for k in range(start, max_ur + 1, 2):
         if k not in used and (k + 1) not in used and (k + 1) < 63:
+            return k
+    return None
+
+
+def find_free_ur_quad(
+    kernel: KernelIR,
+    bridge: CubitBridge | None = None,
+    *,
+    min_ur: int = 4,
+    max_ur: int = 56,
+    exclude: set[int] | None = None,
+) -> int | None:
+    """Find an unused 128-bit aligned URF quad ``UR[4k:4k+3]`` in ``[min_ur, max_ur]`` (#024)."""
+    used = used_ugprs_in_kernel(kernel, bridge)
+    if exclude:
+        used |= exclude
+    start = ((min_ur + 3) // 4) * 4
+    for k in range(start, max_ur + 1, 4):
+        if k + 3 < 63 and all((k + off) not in used for off in range(4)):
             return k
     return None
 
@@ -377,11 +406,21 @@ def find_free_ur(
     min_ur: int = 4,
     max_ur: int = 62,
     exclude: set[int] | None = None,
+    prefer_quad: int | None = None,
 ) -> int | None:
-    """Find a single unused uniform register ``URk`` in ``[min_ur, max_ur]``."""
+    """Find a single unused uniform register ``URk`` in ``[min_ur, max_ur]``.
+
+    When ``prefer_quad`` (``UR >> 2``) is supplied, co-locates the returned ``UR`` inside
+    the same 128-bit aligned URF quad ``UR[4*q : 4*q+3]`` whenever a lane is free (#024).
+    """
     used = used_ugprs_in_kernel(kernel, bridge)
     if exclude:
         used |= exclude
+    if prefer_quad is not None and prefer_quad >= 0:
+        q_base = prefer_quad * 4
+        for k in range(q_base, q_base + 4):
+            if min_ur <= k <= max_ur and k not in used and k < 63:
+                return k
     for k in range(min_ur, max_ur + 1):
         if k not in used and k < 63:
             return k
@@ -907,7 +946,13 @@ def _ensure_builtin_passes_registered() -> None:
     from sasskit.rewrite.sm120_shfl_ffma_y0 import Sm120ShflFfmaY0Pass
     from sasskit.rewrite.ws_yield_polarize import WsYieldPolarizePass
 
-    register_pass("reuse-inject", lambda _arg, b: ReuseInjectPass(bridge=b))
+    register_pass(
+        "reuse-inject",
+        lambda arg, b: ReuseInjectPass(
+            force_ffma2_y1=(arg in ("force-ffma2-y1", "force_ffma2_y1")),
+            bridge=b,
+        ),
+    )
     register_pass("ws-yield-polarize", lambda _arg, b: WsYieldPolarizePass(bridge=b))
     register_pass("sm120-shfl-ffma-y0", lambda arg, b: Sm120ShflFfmaY0Pass(mode=arg, bridge=b))
     register_pass("l2-policy", lambda arg, b: L2PolicyPass(mode=(arg or "evict-first"), bridge=b))

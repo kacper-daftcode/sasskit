@@ -1,5 +1,5 @@
 # Declarative silicon-law thresholds for NVIDIA Blackwell B300 SXM6 (SM103a / SM100a).
-# Empirically derived from blackwellsmatter.com Notes #007-#023 and cubit/tables/*_sm103a.json.
+# Empirically derived from blackwellsmatter.com Notes #007-#027 and cubit/tables/*_sm103a.json.
 
 [meta]
 arch = "sm_103a"
@@ -35,10 +35,19 @@ default_guard_floor = 13
 default_uguard_floor = 10
 default_pred_operand_floor = 5
 default_uniform_floor = 10
+# MOV pipe-placement flip (#024): INT32 pipe on B300 (4c -> IADD3, 5c -> FFMA)
+mov_to_ffma_floor = 5
+mov_to_iadd3_floor = 4
 
-# COM-004: Dead / Missing .reuse (#011)
+# COM-004: Dead / Missing .reuse (#011) & Universal Zero-Write-Snoop RFC (#024)
 reuse_window_insns = 6
 reuse_min_opportunities = 3
+rfc_bypass_close_cycles = 6
+
+# COM-009..COM-013: RD7 Fence, Reduction, IMAD.WIDE & 128b Quad URF Laws (#024, #025)
+fence_proxy_alias_max_gap = 2
+imad_wide_min_conflicts = 1
+urf_quad_min_quads = 2
 
 # COM-005: Scoreboard Pressure / Phantom RB / Barrier Starvation
 sb_phantom_lds_threshold = 1
@@ -77,7 +86,7 @@ bf16x2_regression_pct = -9.86
 
 [s103_004]
 # TMEM Cliffs (#007, #011) with STSM_T transpose awareness
-ldtm_16x256b_cliff = 2.25
+ldtm_16x256b_cliff = 2.78  # RD3 #011 equal-16KB cliff (updated from RD1 initial 2.25x)
 sttm_16x256b_cliff = 3.24
 ldtm_16x256b_bw_b_per_cy_sm = 187.7
 ldtm_32x32b_bw_b_per_cy_sm = 435.6
@@ -132,3 +141,8 @@ r2ur_udp_floor = 8
 r2ur_vec_floor = 10
 redux_sum_latency_cy = 44.10
 credux_max_s32_latency_cy = 17.98
+
+[s103_012]
+# ptxas 13.3 hoisted SYNCS.ARRIVE / BAR.SYNC above trailing STTM stores when
+# tcgen05.fence::before_thread_sync (NOP) is omitted (#025)
+sttm_hoist_max_window = 16

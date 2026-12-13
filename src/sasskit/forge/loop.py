@@ -179,11 +179,22 @@ def format_audit_feedback(
                         f"cliff={md.get('cliff_multiplier')}x"
                     )
                 elif f.rule_id == "COM-003":
-                    metric_bits.append(
-                        f"excess_stalls=+{md.get('total_excess_cycles')}cy across {md.get('site_count')} site(s)"
-                    )
+                    if md.get("kind") == "mov_pipe_flip_raw_hazard":
+                        metric_bits.append(
+                            f"mov_pipe_flip_raw_hazards={md.get('hazard_count')} "
+                            f"(MOV->FFMA={md.get('mov_to_ffma_floor')}c, MOV->IADD3={md.get('mov_to_iadd3_floor')}c)"
+                        )
+                    else:
+                        metric_bits.append(
+                            f"excess_stalls=+{md.get('total_excess_cycles')}cy across {md.get('site_count')} site(s)"
+                        )
                 elif f.rule_id == "COM-004":
-                    if md.get("kind") == "dead_reuse":
+                    if md.get("kind") == "rfc_zero_write_snoop_hazard":
+                        metric_bits.append(
+                            f"rfc_zero_write_snoop={md.get('hazard_count')} hazard(s) "
+                            f"(dirty_hit={md.get('dirty_hit_count')}, self_overwrite={md.get('self_overwrite_count')})"
+                        )
+                    elif md.get("kind") == "dead_reuse":
                         metric_bits.append(
                             f"dead_reuse_Y0={md.get('dead_count')} site(s) (Y=0 kills .reuse 100%)"
                         )
@@ -191,6 +202,32 @@ def format_audit_feedback(
                         metric_bits.append(
                             f"missing_reuse={md.get('opportunity_count')} repeated GPR read(s)"
                         )
+                elif f.rule_id == "COM-009":
+                    metric_bits.append(f"fence.proxy.alias={md.get('count')} site(s) (MEMBAR.SC.SYS+CCTL.IVALL)")
+                elif f.rule_id == "COM-010":
+                    metric_bits.append(
+                        f"sts_to_async_missing_fence_view={md.get('count')} site(s) "
+                        f"(insuff_membar_or_bar={md.get('insufficient_membar_or_bar_count')})"
+                    )
+                elif f.rule_id == "COM-011":
+                    if md.get("kind") == "cctl_ivall_in_loop":
+                        metric_bits.append(f"cctl_ivall_in_loop={md.get('ivall_count')} (poll={md.get('is_poll_loop')})")
+                    else:
+                        metric_bits.append(f"dead_dst_atomg={md.get('count')} -> use REDG")
+                elif f.rule_id == "COM-012":
+                    metric_bits.append(
+                        f"imad_wide_conflicts={md.get('total_conflicts')} "
+                        f"(EE={md.get('ee_count')}, OO={md.get('oo_count')}, src2_non_dedup={md.get('src2_non_dedup_count')})"
+                    )
+                elif f.rule_id == "COM-013":
+                    metric_bits.append(
+                        f"urf_multi_quad={md.get('site_count')} site(s) (max={md.get('max_quads')} quads)"
+                    )
+                elif f.rule_id == "S103-012":
+                    metric_bits.append(
+                        f"hoisted_sync_above_sttm={md.get('site_count')} site(s) "
+                        f"(trailing_sttm={md.get('trailing_sttm_count')})"
+                    )
                 elif f.rule_id == "S120-001":
                     ratio = float(md.get("max_port_b_ratio", 0.0)) * 100.0
                     metric_bits.append(

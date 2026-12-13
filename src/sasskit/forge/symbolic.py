@@ -159,7 +159,12 @@ class SymbolicRegs:
         return sym
 
     def ur(self, width: int = 1, name: str | None = None) -> SymReg:
-        """Allocate a symbolic Uniform GPR (scalar, `% 2 == 0` pair, or `% 4 == 0` quad)."""
+        """Allocate a symbolic Uniform GPR (scalar, `% 2 == 0` pair, or `% 4 == 0` 128-bit quad).
+
+        Blackwell's URF implements a single 128-bit aligned quad read port ``UR[4k:4k+3]``
+        indexed by ``UR >> 2`` (Note #024); co-allocate simultaneously read uniform operands
+        via ``ur(width=4)`` or :meth:`ur_quad` to avoid multi-quad stalls.
+        """
         align = _required_alignment(width)
         base = -(-self._next_ur // align) * align
         if base + width > self.max_ur:
@@ -174,6 +179,29 @@ class SymbolicRegs:
         self.symbols[key] = sym
         self.widths[key] = width
         return sym
+
+    def ur_quad(self, *names: str) -> tuple[SymReg, ...]:
+        """Co-allocate 1..4 scalar Uniform GPRs into a single 128-bit aligned quad ``UR[4k:4k+3]`` (#024)."""
+        count = len(names) if names else 4
+        if count < 1 or count > 4:
+            raise ValueError(f"ur_quad supports 1..4 uniform registers per 128-bit quad, got {count}.")
+        base = -(-self._next_ur // 4) * 4
+        if base + 4 > self.max_ur:
+            raise ValueError(
+                f"Symbolic UR budget exceeded: requested 128-bit quad at UR{base} "
+                f"(needs {base + 4} > max {self.max_ur})."
+            )
+        self._next_ur = base + count
+        out: list[SymReg] = []
+        for off in range(count):
+            nm = names[off] if names else None
+            sym = SymReg("UR", base + off, width=1, name=nm)
+            key = nm if nm is not None else str(sym)
+            self.ur_map[key] = base + off
+            self.symbols[key] = sym
+            self.widths[key] = 1
+            out.append(sym)
+        return tuple(out)
 
     def p(self, name: str | None = None) -> SymReg:
         """Allocate a symbolic predicate (`P0`..`P6`, max 7)."""
@@ -264,6 +292,7 @@ def _find_cubit_cli(bridge: CubitBridge) -> str | None:
         return on_path
     repo_root = Path(__file__).resolve().parents[3]
     for cand in (
+        Path("/workspace/cubit/target/release/cubit"),
         repo_root.parent / "cubit" / "target" / "release" / "cubit",
         Path("/root/workspace/cubit/target/release/cubit"),
     ):

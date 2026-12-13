@@ -1,5 +1,5 @@
 # Declarative silicon-law thresholds for NVIDIA Blackwell GB202 (SM120 / SM121a).
-# Empirically derived from blackwellsmatter.com Notes #003-#023 and cubit/tables/*_sm120.json.
+# Empirically derived from blackwellsmatter.com Notes #003-#027 and cubit/tables/*_sm120.json.
 
 [meta]
 arch = "sm_120"
@@ -35,10 +35,20 @@ default_guard_floor = 13
 default_uguard_floor = 10
 default_pred_operand_floor = 4
 default_uniform_floor = 6
+# MOV pipe-placement flip (#024): FP32 pipe on SM120 (4c -> FFMA, 5c -> IADD3;
+# multi-warp safe alongside dep_latency_sm120.json where MOV->FADD/FMUL stay 5c)
+mov_to_ffma_floor = 4
+mov_to_iadd3_floor = 5
 
-# COM-004: Dead / Missing .reuse (#011)
+# COM-004: Dead / Missing .reuse (#011) & Universal Zero-Write-Snoop RFC (#024)
 reuse_window_insns = 6
 reuse_min_opportunities = 3
+rfc_bypass_close_cycles = 6
+
+# COM-009..COM-013: RD7 Fence, Reduction, IMAD.WIDE & 128b Quad URF Laws (#024, #025)
+fence_proxy_alias_max_gap = 2
+imad_wide_min_conflicts = 1
+urf_quad_min_quads = 2
 
 # COM-005: Scoreboard Pressure / Phantom RB / Barrier Starvation
 sb_phantom_lds_threshold = 1

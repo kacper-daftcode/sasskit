@@ -40,7 +40,7 @@ def test_toml_laws_and_profiles_load() -> None:
     assert l103["common"]["spill_cliff_smem_bytes"] == 229376
     assert l103["common"]["spill_cliff_regs"] == 56
     assert l103["s103_003"]["gold_hw_cy_per_ex2"] == pytest.approx(5.46)
-    assert l103["s103_004"]["ldtm_16x256b_cliff"] == pytest.approx(2.25)
+    assert l103["s103_004"]["ldtm_16x256b_cliff"] == pytest.approx(2.78)
     assert l103["s103_004"]["sttm_16x256b_cliff"] == pytest.approx(3.24)
 
     for prof_name in (

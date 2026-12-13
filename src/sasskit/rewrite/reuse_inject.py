@@ -1,17 +1,21 @@
-"""Legal ``.reuse`` flag repair & injection with Blackwell ``Y=1`` enforcement (Note #011).
+"""Legal ``.reuse`` flag repair & injection with Blackwell ``Y=1`` & RFC safety guards (Notes #011, #024).
 
-Two silicon-safe transformations:
+Three silicon-safe transformations:
+0. **Zero-write-snoop RFC hazard repair (#024):** Detects pre-existing ``Y=1`` ``.reuse``
+   entries overwritten without read-eviction or ``Y=0`` flush before a subsequent read at
+   ``S >= 6`` (or self-overwriting ``.reuse``) and strips the poisoned ``.reuse`` flag.
 1. **Dead ``.reuse`` repair:** On Blackwell, ``Y=0`` disables the operand reuse cache
    100%. For instructions carrying ``.reuse`` with ``Y=0``:
-   - If ``stall < 12`` (OPEX-safe) and the reused source is not overwritten by the same
-     instruction, enables ``Y=1``.
-   - Otherwise (``stall >= 12``, where ``Y=1`` would trigger OPEX ``BUG-036/L5-2``, or
-     if self-overwritten), strips the dead/unsafe ``.reuse`` flag.
+   - Guards against naive ``h0 -> h1`` (``Y=0 -> Y=1``) flipping on ``FFMA2`` inside
+     ``LDS.128``-backed loops (``-3.7%`` regression per Note #024) unless ``force_ffma2_y1=True``.
+   - Runs the 6-entry ``(3 slots x 2 banks)`` zero-write-snoop RFC abstract interpreter
+     before enabling ``Y=1``; if ``stall < 12`` (OPEX-safe), not self-overwritten, and
+     RFC-safe, enables ``Y=1``; otherwise strips the dead/unsafe ``.reuse`` flag.
 2. **Short-window ``.reuse`` injection:** Within straight-line basic blocks, finds repeated
    GPR source reads within a 1..4-instruction collector window on eligible ALU/FMA/IMAD/FFMA2
    instructions where the source register is not overwritten in between (nor by the earlier
-   instruction itself) and the operand slot accepts ``.reuse`` in ``cubit.encode``. Injects
-   ``.reuse`` on the earlier read operand and ensures ``Y=1`` (requiring ``stall < 12``).
+   instruction itself), respects the ``LDS.128`` ``FFMA2`` ``h0 -> h1`` guard, verifies
+   the 6-entry zero-write-snoop RFC safety guard, and confirms ``cubit.encode`` acceptance.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from dataclasses import replace
 from typing import Any
 
 from sasskit.audit.engine import AuditPlan
+from sasskit.audit.rules_common import analyze_rfc_zero_write_snoop
 from sasskit.backend.cubit_bridge import CubitBridge
 from sasskit.ir.model import ControlWord, KernelIR, SassInsn
 from sasskit.rewrite.pipeline import (
@@ -152,8 +157,51 @@ def _strip_reuse(operand: str) -> str:
     return _STRIP_REUSE_RE.sub("", operand)
 
 
+def _rfc_hazard_key(h: dict[str, Any]) -> tuple[str, int, int, int, int, int]:
+    return (
+        str(h["kind"]),
+        int(h["cached_at"]),
+        int(h["dirty_by"]),
+        int(h["consumer_idx"]),
+        int(h["slot"]),
+        int(h["reg_num"]),
+    )
+
+
+def _lds128_loop_insns(kernel: KernelIR) -> set[int]:
+    """Return all instruction indices belonging to natural loops that contain ``LDS.128``."""
+    out: set[int] = set()
+    for lp in kernel.loops:
+        has_lds128 = any(
+            kernel.insns[i].base_op.upper() == "LDS" and kernel.insns[i].has_modifier("128")
+            for i in lp.body_insns
+        )
+        if has_lds128:
+            out.update(lp.body_insns)
+    return out
+
+
+def _has_reused_self_clobber(ins: SassInsn) -> bool:
+    dst_set = set(ins.dst_gprs())
+    if not dst_set:
+        return False
+    op_up = ins.base_op.upper()
+    for rop in ins.reuse_operands:
+        m = _DIRECT_GPR_RE.match(rop.strip())
+        if not m:
+            continue
+        r = int(m.group(1))
+        rop_up = rop.upper()
+        is_pair = ".64" in rop or ".F32X2" in rop_up or (
+            op_up in ("FFMA2", "FMUL2", "FADD2") and not (".F32" in rop_up and ".F32X2" not in rop_up)
+        )
+        if r in dst_set or (is_pair and (r + 1) in dst_set):
+            return True
+    return False
+
+
 class ReuseInjectPass:
-    """Fix dead ``.reuse`` on ``Y=0`` words and inject legal ``.reuse`` in short windows."""
+    """Fix dead ``.reuse`` on ``Y=0`` words and inject legal ``.reuse`` with RFC & LDS.128 guards."""
 
     name: str = "reuse-inject"
     supported_archs: frozenset[str] = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
@@ -162,28 +210,121 @@ class ReuseInjectPass:
         self,
         *,
         window_insns: int = 4,
+        force_ffma2_y1: bool = False,
+        bypass_close_cycles: int = 6,
         bridge: CubitBridge | None = None,
     ) -> None:
         self.window_insns = window_insns
+        self.force_ffma2_y1 = force_ffma2_y1
+        self.bypass_close_cycles = bypass_close_cycles
         self.bridge = bridge
 
     def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
         sites: list[Site] = []
         dead_handled: set[int] = set()
+        lds128_insns = _lds128_loop_insns(kernel)
 
-        # Phase 1: Dead .reuse on Y=0 instructions
+        committed_overrides: dict[int, tuple[ControlWord | None, tuple[str, ...]]] = {}
+
+        # Phase 0: Repair any pre-existing zero-write-snoop RFC hazards on live Y=1 .reuse (#024)
+        base_hazards = analyze_rfc_zero_write_snoop(
+            kernel,
+            bypass_close_cycles=self.bypass_close_cycles,
+        )
+        poisoned_by_insn: dict[int, set[int]] = {}
+        for hz in base_hazards:
+            poisoned_by_insn.setdefault(int(hz["cached_at"]), set()).add(int(hz["reg_num"]))
+
+        for c_idx, bad_regs in sorted(poisoned_by_insn.items()):
+            ins_c = kernel.insns[c_idx]
+            if not ins_c.has_reuse:
+                continue
+            strip_ois: list[int] = []
+            new_ops = list(ins_c.operands)
+            op_up = ins_c.base_op.upper()
+            for oi, tok in enumerate(new_ops):
+                if not _STRIP_REUSE_RE.search(tok):
+                    continue
+                m = _DIRECT_GPR_RE.match(tok.strip())
+                if not m:
+                    continue
+                rv = int(m.group(1))
+                tok_up = tok.upper()
+                is_pair = ".64" in tok or ".F32X2" in tok_up or (
+                    op_up in ("FFMA2", "FMUL2", "FADD2") and not (".F32" in tok_up and ".F32X2" not in tok_up)
+                )
+                span = {rv, rv + 1} if (is_pair and rv + 1 < 255) else {rv}
+                if span & bad_regs:
+                    strip_ois.append(oi)
+                    new_ops[oi] = _strip_reuse(tok)
+            if strip_ois:
+                committed_overrides[c_idx] = (ins_c.ctrl, tuple(new_ops))
+                sites.append(
+                    Site(
+                        insn_idx=c_idx,
+                        end_idx=c_idx + 1,
+                        detail=(
+                            f"Strip unsafe .reuse on insn[{c_idx}] {ins_c.opcode_full} "
+                            "(zero-write-snoop RFC hazard, Note #024)."
+                        ),
+                        metadata={
+                            "action": "strip_reuse_operands",
+                            "operand_indices": strip_ois,
+                            "reason": "rfc_zero_write_snoop_hazard",
+                        },
+                    )
+                )
+
+        active_base_keys = {
+            _rfc_hazard_key(h)
+            for h in analyze_rfc_zero_write_snoop(
+                kernel,
+                bypass_close_cycles=self.bypass_close_cycles,
+                overrides=committed_overrides or None,
+            )
+        }
+
+        def introduces_rfc_hazard(
+            cand_idx: int,
+            cand_ctrl: ControlWord | None,
+            cand_ops: tuple[str, ...],
+        ) -> bool:
+            trial = dict(committed_overrides)
+            trial[cand_idx] = (cand_ctrl, cand_ops)
+            hz_list = analyze_rfc_zero_write_snoop(
+                kernel,
+                bypass_close_cycles=self.bypass_close_cycles,
+                overrides=trial,
+            )
+            return any(_rfc_hazard_key(h) not in active_base_keys for h in hz_list)
+
+        # Phase 1: Dead .reuse on Y=0 instructions (with LDS.128 FFMA2 & RFC zero-write-snoop guards)
         for ins in kernel.insns:
             if not ins.has_reuse or ins.ctrl is None or ins.ctrl.yield_flag:
                 continue
-            dst_set = set(ins.dst_gprs())
-            reused_self_clobber = False
-            for rop in ins.reuse_operands:
-                m = _DIRECT_GPR_RE.match(rop.strip())
-                if m and int(m.group(1)) in dst_set:
-                    reused_self_clobber = True
-                    break
 
-            if ins.ctrl.stall < 12 and not reused_self_clobber:
+            # Guard (#024): refuse naive h0->h1 (Y=0->Y=1) on FFMA2 inside LDS.128-backed loops
+            # (-3.7% multi-warp LDS pacing regression) unless force_ffma2_y1=True.
+            if (
+                ins.base_op.upper() == "FFMA2"
+                and ins.idx in lds128_insns
+                and not self.force_ffma2_y1
+            ):
+                dead_handled.add(ins.idx)
+                continue
+
+            reused_self_clobber = _has_reused_self_clobber(ins)
+            can_enable = ins.ctrl.stall < 12 and not reused_self_clobber
+            rfc_unsafe = False
+            if can_enable:
+                cand_ctrl = replace(ins.ctrl, yield_flag=True)
+                if introduces_rfc_hazard(ins.idx, cand_ctrl, ins.operands):
+                    can_enable = False
+                    rfc_unsafe = True
+
+            if can_enable:
+                cand_ctrl = replace(ins.ctrl, yield_flag=True)
+                committed_overrides[ins.idx] = (cand_ctrl, ins.operands)
                 sites.append(
                     Site(
                         insn_idx=ins.idx,
@@ -193,13 +334,23 @@ class ReuseInjectPass:
                     )
                 )
             else:
-                reason = "stall >= 12 (OPEX)" if ins.ctrl.stall >= 12 else "self-overwritten reused operand"
+                if ins.ctrl.stall >= 12:
+                    reason = "stall >= 12 (OPEX)"
+                elif reused_self_clobber:
+                    reason = "self-overwritten reused operand"
+                else:
+                    reason = "zero-write-snoop RFC overwrite hazard (#024)"
+                stripped_ops = tuple(_strip_reuse(o) for o in ins.operands)
+                committed_overrides[ins.idx] = (ins.ctrl, stripped_ops)
                 sites.append(
                     Site(
                         insn_idx=ins.idx,
                         end_idx=ins.idx + 1,
                         detail=f"Strip dead .reuse on insn[{ins.idx}] {ins.opcode_full} ({reason}).",
-                        metadata={"action": "strip_reuse"},
+                        metadata={
+                            "action": "strip_reuse",
+                            "rfc_blocked": rfc_unsafe,
+                        },
                     )
                 )
             dead_handled.add(ins.idx)
@@ -210,8 +361,18 @@ class ReuseInjectPass:
                 ins_i = kernel.insns[i]
                 if ins_i.base_op.upper() not in _REUSE_INJECT_OPS:
                     continue
-                if ins_i.ctrl is not None and ins_i.ctrl.stall >= 12:
+                cur_ctrl, cur_ops = committed_overrides.get(i, (ins_i.ctrl, ins_i.operands))
+                if cur_ctrl is not None and cur_ctrl.stall >= 12:
                     # Cannot set Y=1 without causing OPEX
+                    continue
+                # Guard (#024): do not flip Y=0->Y=1 on FFMA2 inside LDS.128-backed loops
+                if (
+                    ins_i.base_op.upper() == "FFMA2"
+                    and i in lds128_insns
+                    and not self.force_ffma2_y1
+                    and cur_ctrl is not None
+                    and not cur_ctrl.yield_flag
+                ):
                     continue
                 # Skip instructions with non-trivial guard to avoid divergent reuse hazards
                 if ins_i.guard is not None:
@@ -229,7 +390,7 @@ class ReuseInjectPass:
                 matched_readers: list[int] = []
 
                 for slot_pos, op_idx, r, span in slots_i:
-                    if _STRIP_REUSE_RE.search(ins_i.operands[op_idx]):
+                    if _STRIP_REUSE_RE.search(cur_ops[op_idx]):
                         continue
                     # Never mark .reuse on a register written by the same instruction!
                     if any(reg in dst_i for reg in span):
@@ -267,17 +428,29 @@ class ReuseInjectPass:
                         continue
 
                     # Verify candidate instruction encodes cleanly with .reuse (respects claim_forbid!)
-                    cand_ops = list(ins_i.operands)
+                    cand_ops = list(cur_ops)
                     cand_ops[op_idx] = _append_reuse(cand_ops[op_idx])
                     cand_body = format_insn_body(ins_i.guard, ins_i.opcode_full, cand_ops)
                     if not try_encode(self.bridge, cand_body, kernel.arch):
                         continue
 
+                    # Guard (#024): 6-entry zero-write-snoop RFC abstract interpreter check
+                    cand_ctrl = (
+                        replace(cur_ctrl, yield_flag=True)
+                        if (cur_ctrl is not None and not cur_ctrl.yield_flag)
+                        else cur_ctrl
+                    )
+                    if introduces_rfc_hazard(i, cand_ctrl, tuple(cand_ops)):
+                        continue
+
+                    cur_ctrl = cand_ctrl
+                    cur_ops = tuple(cand_ops)
                     inject_op_indices.append(op_idx)
                     inject_regs.append(f"R{r}")
                     matched_readers.append(found_j)
 
                 if inject_op_indices:
+                    committed_overrides[i] = (cur_ctrl, cur_ops)
                     sites.append(
                         Site(
                             insn_idx=i,
@@ -330,6 +503,15 @@ class ReuseInjectPass:
                 action = s.metadata.get("action")
                 if action == "strip_reuse":
                     new_ops = [_strip_reuse(o) for o in ops]
+                    if new_ops != ops:
+                        ops = new_ops
+                        changed = True
+                elif action == "strip_reuse_operands":
+                    op_indices = s.metadata.get("operand_indices", [])
+                    new_ops = list(ops)
+                    for oi in op_indices:
+                        if 0 <= oi < len(new_ops):
+                            new_ops[oi] = _strip_reuse(new_ops[oi])
                     if new_ops != ops:
                         ops = new_ops
                         changed = True

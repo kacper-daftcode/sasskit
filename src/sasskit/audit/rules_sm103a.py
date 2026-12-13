@@ -1,4 +1,4 @@
-"""B300 (SM103a / SM100a) silicon-law audit rules S103-001 through S103-011."""
+"""B300 (SM103a / SM100a) silicon-law audit rules S103-001 through S103-012."""
 
 from __future__ import annotations
 
@@ -221,7 +221,27 @@ def rule_s103_002_ffma2_rf_wall(ctx: AuditContext) -> list[AuditFinding]:
         if len(wall_idxs) < min_sites:
             continue
 
-        rec_pass = "rewrite:b300-ffma2-ur" if ur_hoist_candidates else "rewrite:reuse-inject"
+        has_lds128 = any(
+            k.insns[i].base_op.upper() == "LDS" and k.insns[i].has_modifier("128")
+            for i in idxs
+        )
+        all_dead_y0 = bool(dead_reuse_idxs) and len(dead_reuse_idxs) == len(wall_idxs)
+        lds128_caveat = ""
+        if has_lds128:
+            lds128_caveat = (
+                " CAVEAT (#024): loop contains LDS.128 — do NOT blindly flip h0->h1 "
+                "(Y=0->Y=1) on FFMA2 (-3.7% multi-warp LDS pacing regression); prefer "
+                "rewrite:b300-ffma2-ur UR hoisting."
+            )
+
+        if ur_hoist_candidates:
+            rec_pass: str | None = "rewrite:b300-ffma2-ur"
+        elif has_lds128 and all_dead_y0:
+            # Avoid recommending naive h0->h1 flipping inside LDS.128 loops (-3.7% regression, #024)
+            rec_pass = None
+        else:
+            rec_pass = "rewrite:reuse-inject"
+
         findings.append(
             AuditFinding(
                 rule_id="S103-002",
@@ -235,7 +255,7 @@ def rule_s103_002_ffma2_rf_wall(ctx: AuditContext) -> list[AuditFinding]:
                     f"{len(wall_idxs)} FFMA2_R_R_R_R site(s) read 3 distinct non-RZ GPR pairs "
                     f"without effective .reuse ({len(dead_reuse_idxs)} have dead Y=0 .reuse; "
                     f"{len(ur_hoist_candidates)} site(s) have loop-invariant operands eligible "
-                    "for R2UR -> FFMA2_R_R_UR_R, Note #011)."
+                    f"for R2UR -> FFMA2_R_R_UR_R, Note #011).{lds128_caveat}"
                 ),
                 estimated_impact="+41%..+50.5% FFMA2 throughput",
                 recommended_pass=rec_pass,
@@ -243,6 +263,8 @@ def rule_s103_002_ffma2_rf_wall(ctx: AuditContext) -> list[AuditFinding]:
                     "rf_wall_count": len(wall_idxs),
                     "dead_reuse_sites": dead_reuse_idxs,
                     "ur_hoist_candidates": ur_hoist_candidates,
+                    "has_lds128_context": has_lds128,
+                    "lds128_h0_h1_caveat": has_lds128,
                 },
             )
         )
@@ -377,7 +399,7 @@ def rule_s103_004_tmem_cliffs(ctx: AuditContext) -> list[AuditFinding]:
         return []
 
     cfg = ctx.laws.get("s103_004", {})
-    ldtm_cliff = float(cfg.get("ldtm_16x256b_cliff", 2.25))
+    ldtm_cliff = float(cfg.get("ldtm_16x256b_cliff", 2.78))
     sttm_cliff = float(cfg.get("sttm_16x256b_cliff", 3.24))
     utccp_overhead = float(cfg.get("utccp_mma_overhead_pct", 37.2))
     fmnmx3_min = int(cfg.get("fmnmx3_min_without_max_stat", 6))
@@ -1278,6 +1300,147 @@ def rule_s103_011_redux_and_r2ur_hazard(ctx: AuditContext) -> list[AuditFinding]
     return findings
 
 
+_STTM_PHASE_BOUNDARY_OPS = frozenset({
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "LDTM", "UTCBAR", "UTCCP",
+})
+
+
+def _is_sttm_release_sync(ins: SassInsn) -> tuple[bool, bool]:
+    """Return ``(is_syncs_arrive, is_bar_sync)`` for thread-sync release ops."""
+    op = ins.base_op.upper()
+    if op == "SYNCS" and ins.has_modifier("ARRIVE"):
+        return True, False
+    if op == "BAR" and (not ins.modifiers or ins.has_modifier("SYNC")):
+        return False, True
+    return False, False
+
+
+def rule_s103_012_sttm_hoisted_sync(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-012: `SYNCS.ARRIVE` / `BAR.SYNC` Hoisted Above Trailing `STTM` Stores (`ptxas 13.3`, #025)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    if not any(ins.base_op.upper() == "STTM" for ins in k.insns):
+        return []
+
+    cfg = ctx.laws.get("s103_012", {})
+    max_window = int(cfg.get("sttm_hoist_max_window", 16))
+
+    sites: list[dict[str, Any]] = []
+    offending: list[int] = []
+
+    blk_ranges = (
+        [(blk.start, blk.end, blk.succ) for blk in k.blocks]
+        if k.blocks
+        else [(0, len(k.insns), ())]
+    )
+
+    for b_start, b_end, b_succ in blk_ranges:
+        sttm_before: list[int] = []
+        for i in range(b_start, b_end):
+            ins = k.insns[i]
+            if ins.guard == "@!PT":
+                continue
+            op = ins.base_op.upper()
+
+            if op == "STTM":
+                sttm_before.append(i)
+                continue
+
+            if (
+                op in _STTM_PHASE_BOUNDARY_OPS
+                or (op == "FENCE" and ins.has_modifier("T"))
+                or (op == "SYNCS" and not ins.has_modifier("ARRIVE"))
+            ):
+                sttm_before.clear()
+                continue
+
+            is_syncs_arrive, is_bar_sync = _is_sttm_release_sync(ins)
+            if not (is_syncs_arrive or is_bar_sync):
+                continue
+
+            trailing_sttms: list[int] = []
+            closed_by_later_sync = False
+            hit_exit = False
+            for j in range(i + 1, min(b_end, i + 1 + max_window)):
+                nj = k.insns[j]
+                if nj.guard == "@!PT":
+                    continue
+                op_j = nj.base_op.upper()
+                if op_j == "STTM":
+                    trailing_sttms.append(j)
+                elif (
+                    op_j in _STTM_PHASE_BOUNDARY_OPS
+                    or (op_j == "FENCE" and nj.has_modifier("T"))
+                    or (op_j == "SYNCS" and not nj.has_modifier("ARRIVE"))
+                ):
+                    break
+                elif op_j in ("EXIT", "RET"):
+                    hit_exit = True
+                    break
+                else:
+                    later_arr, later_bar = _is_sttm_release_sync(nj)
+                    if later_arr or later_bar:
+                        if trailing_sttms:
+                            closed_by_later_sync = True
+                        break
+
+            is_hoist_bug = False
+            if trailing_sttms and not closed_by_later_sync:
+                if is_syncs_arrive:
+                    is_hoist_bug = True
+                elif is_bar_sync and (bool(sttm_before) or (hit_exit and not b_succ)):
+                    is_hoist_bug = True
+
+            if is_hoist_bug:
+                sites.append({
+                    "sync_idx": i,
+                    "sync_op": ins.opcode_full,
+                    "sttm_before_indices": list(sttm_before),
+                    "trailing_sttm_indices": list(trailing_sttms),
+                })
+                offending.append(i)
+                offending.extend(sttm_before[-2:])
+                offending.extend(trailing_sttms)
+
+            sttm_before.clear()
+
+    if not sites:
+        return []
+
+    idxs = sorted(set(offending))
+    sync_ops = sorted({str(s["sync_op"]) for s in sites})[:4]
+    total_trailing = sum(len(s["trailing_sttm_indices"]) for s in sites)
+    return [
+        AuditFinding(
+            rule_id="S103-012",
+            severity="critical",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(idxs[0], idxs[-1] + 1),
+            insn_indices=idxs,
+            title="ptxas 13.3 Hoisted SYNCS.ARRIVE / BAR.SYNC Above Trailing STTM",
+            detail=(
+                f"{len(sites)} thread-sync release(s) ({', '.join(sync_ops)}) are scheduled "
+                f"ABOVE {total_trailing} trailing STTM store(s) in the same sync window. "
+                "Omitting `tcgen05.fence::before_thread_sync` (which lowers to a 1c NOP) "
+                "lets ptxas 13.3 hoist SYNCS.ARRIVE/BAR.SYNC above trailing STTM stores, "
+                "releasing consumer warps before TMEM writes issue; emit "
+                "`tcgen05.fence::before_thread_sync` with a `\"memory\"` clobber (Note #025)."
+            ),
+            estimated_impact="Correctness / cross-warp TMEM race condition",
+            recommended_pass=None,
+            metadata={
+                "kind": "sttm_hoisted_syncs_arrive",
+                "site_count": len(sites),
+                "trailing_sttm_count": total_trailing,
+                "sites": sites[:32],
+            },
+        )
+    ]
+
+
 SM103A_RULES = (
     ("S103-001", rule_s103_001_ffma2_anti_pairing),
     ("S103-002", rule_s103_002_ffma2_rf_wall),
@@ -1290,4 +1453,5 @@ SM103A_RULES = (
     ("S103-009", rule_s103_009_l2_policy_and_ltc256b),
     ("S103-010", rule_s103_010_ex2_rcp_to_tanh),
     ("S103-011", rule_s103_011_redux_and_r2ur_hazard),
+    ("S103-012", rule_s103_012_sttm_hoisted_sync),
 )
