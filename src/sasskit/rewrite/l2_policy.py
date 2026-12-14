@@ -48,10 +48,117 @@ from sasskit.rewrite.pipeline import (
 )
 
 _DESC_UR_RE = re.compile(r"desc\[\s*UR(\d+)\s*\]", re.IGNORECASE)
+_SMEM_OPERAND_RE = re.compile(
+    r"\[\s*([^\]+\-]+?)\s*(?:\+\s*(0x[0-9a-fA-F]+|\d+))?\s*\]"
+)
 _ENL2_TARGET_WIDTHS = frozenset({"64", "128", "U64", "256"})
 _WIDE_LOAD_WIDTHS = frozenset({"64", "128", "U64", "256"})
 _EVICT_FIRST_DESC = DESC_POLICY_EVICT_FIRST
-_VALID_MODES = frozenset({"fix-enl2", "evict-first-wide", *DESC_POLICY_BY_MODE.keys()})
+_SELECTIVE_STREAM_MODES = frozenset({"selective-stream", "selective-stream0", "selective-stream1"})
+_VALID_MODES = frozenset(
+    {"fix-enl2", "evict-first-wide", *_SELECTIVE_STREAM_MODES, *DESC_POLICY_BY_MODE.keys()}
+)
+
+
+def _parse_smem_dest(operand: str) -> tuple[str, int]:
+    """Extract canonical ``(base_expr, byte_offset)`` from an LDGSTS shared-memory destination."""
+    m = _SMEM_OPERAND_RE.search(operand)
+    if not m:
+        return ("?", 0)
+    base = re.sub(r"\s+", "", m.group(1)).upper()
+    off_s = m.group(2)
+    off = int(off_s, 0) if off_s else 0
+    return (base, off)
+
+
+def partition_ldgsts_streams(
+    kernel: KernelIR,
+    *,
+    already_matching_urs: set[int] | None = None,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Deterministically partition Tensor-Core ``LDGSTS`` loads into two operand streams (A vs B).
+
+    Strategy:
+    1. Split on compiler-allocated SMEM half-space boundary:
+       - If distinct SMEM base registers exist with ``min_off == 0`` and ``min_off > 0``
+         (e.g. ``[R19+0..0x3000]`` vs ``[R21+0x4000..0x7000]``, including asymmetric tiles),
+         the minimum positive ``min_off`` is the exact A/B buffer split.
+       - Otherwise (single SMEM base such as FP8 ``[R108+0..0x3000]``), split at the largest
+         inter-cluster offset gap (when ``> 1.5 * min_step``) or the half-span midpoint.
+    2. Fallback when all offsets are equal (offset baked into SMEM base registers):
+       partition distinct ``(smem_base, desc_ur)`` groups in order of first appearance.
+
+    Returns ``(stream0_targets, stream1_targets)`` as lists of ``(insn_idx, desc_ur)``.
+    Returns ``([], [])`` if fewer than two non-empty streams exist.
+    """
+    skip_urs = already_matching_urs or set()
+    items: list[tuple[int, int, str, int]] = []  # (idx, desc_ur, smem_base, smem_off)
+    for ins in kernel.insns[: kernel.tail]:
+        if ins.base_op.upper() != "LDGSTS":
+            continue
+        if (
+            ins.has_modifier("EF")
+            or ins.has_modifier("EL")
+            or ins.has_modifier("CS")
+            or ins.has_modifier("LU")
+        ):
+            continue
+        desc_ur: int | None = None
+        for op in ins.operands:
+            m = _DESC_UR_RE.search(op)
+            if m:
+                desc_ur = int(m.group(1))
+                break
+        if desc_ur is None or desc_ur in skip_urs:
+            continue
+        smem_base, smem_off = _parse_smem_dest(ins.operands[0] if ins.operands else "")
+        items.append((ins.idx, desc_ur, smem_base, smem_off))
+
+    if len(items) < 2:
+        return ([], [])
+
+    # 1. SMEM offset boundary partition
+    base_min_off: dict[str, int] = {}
+    for _idx, _ur, sb, off in items:
+        if sb not in base_min_off or off < base_min_off[sb]:
+            base_min_off[sb] = off
+
+    zero_bases = [b for b, mo in base_min_off.items() if mo == 0]
+    pos_bases = [b for b, mo in base_min_off.items() if mo > 0]
+    uniq_offs = sorted({off for _, _, _, off in items})
+
+    split: int | None = None
+    if zero_bases and pos_bases:
+        split = min(base_min_off[b] for b in pos_bases)
+    elif len(uniq_offs) >= 2:
+        gaps = [(b - a, b) for a, b in zip(uniq_offs, uniq_offs[1:]) if b > a]
+        min_step = min(g for g, _ in gaps)
+        max_gap, gap_hi = max(gaps, key=lambda x: (x[0], -x[1]))
+        if max_gap * 2 > min_step * 3:
+            split = gap_hi
+        else:
+            span = uniq_offs[-1] + min_step
+            split = span // 2
+
+    if split is not None:
+        s0 = [(idx, ur) for idx, ur, _, off in items if off < split]
+        s1 = [(idx, ur) for idx, ur, _, off in items if off >= split]
+        if s0 and s1:
+            return (s0, s1)
+
+    # 2. Fallback: partition by distinct (smem_base, desc_ur) groups ordered by first appearance
+    groups: dict[tuple[str, int], list[tuple[int, int]]] = {}
+    for idx, ur, sb, _off in items:
+        groups.setdefault((sb, ur), []).append((idx, ur))
+    ordered = sorted(groups.values(), key=lambda g: g[0][0])
+    if len(ordered) >= 2:
+        half = len(ordered) // 2
+        s0 = [pair for grp in ordered[:half] for pair in grp]
+        s1 = [pair for grp in ordered[half:] for pair in grp]
+        if s0 and s1:
+            return (s0, s1)
+
+    return ([], [])
 
 
 def _known_policy_urs(kernel: KernelIR, desc_val: int, mode: str) -> set[int]:
@@ -128,15 +235,23 @@ class L2PolicyPass:
             self.supported_archs = frozenset({"sm_120", "sm_121a"})
             self.desc_val = _EVICT_FIRST_DESC if evict_first_desc is None else int(evict_first_desc)
             self.wide_only = False
+            self.selective_stream: int | None = None
         elif norm_mode == "evict-first-wide":
             self.supported_archs = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
             self.desc_val = DESC_POLICY_EVICT_FIRST if evict_first_desc is None else int(evict_first_desc)
             self.wide_only = True
+            self.selective_stream = None
+        elif norm_mode in _SELECTIVE_STREAM_MODES:
+            self.supported_archs = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
+            self.desc_val = DESC_POLICY_EVICT_FIRST if evict_first_desc is None else int(evict_first_desc)
+            self.wide_only = False
+            self.selective_stream = 0 if norm_mode == "selective-stream0" else 1
         else:
             self.supported_archs = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
             default_desc = DESC_POLICY_BY_MODE[norm_mode]
             self.desc_val = default_desc if evict_first_desc is None else int(evict_first_desc)
             self.wide_only = False
+            self.selective_stream = None
         # Preserve backwards-compatible attribute name
         self.evict_first_desc = self.desc_val
         self.bridge = bridge
@@ -189,41 +304,47 @@ class L2PolicyPass:
         if has_pc_sensitive and not already_matching_urs:
             return []
 
-        # Target streaming LDG/LDGSTS inside hot loops (fallback to whole kernel if no loops)
-        if kernel.loops:
-            candidate_idxs = sorted({i for lp in kernel.loops for i in lp.body_insns})
-        else:
-            candidate_idxs = list(range(kernel.tail))
-
         has_tc = any(ins.base_op.upper() in ("HMMA", "QMMA", "OMMA", "IMMA", "DMMA") for ins in kernel.insns[:kernel.tail])
         targets: list[tuple[int, int]] = []
-        for i in candidate_idxs:
-            ins = kernel.insns[i]
-            bop = ins.base_op.upper()
-            if bop not in ("LDG", "LDGSTS"):
-                continue
-            if self.mode in ("evict-first", "evict-first-wide"):
-                # Never overwrite explicit cache policies (.EF, .EL evict-last, .CS, .LU),
-                # and never apply evict-first to TC-tiled LDGSTS (destroys inter-CTA L2 tile reuse!).
-                if (
-                    ins.has_modifier("EF")
-                    or ins.has_modifier("EL")
-                    or ins.has_modifier("CS")
-                    or ins.has_modifier("LU")
-                    or (has_tc and bop == "LDGSTS")
-                ):
+        if self.selective_stream is not None:
+            if not has_tc:
+                return []
+            s0, s1 = partition_ldgsts_streams(kernel, already_matching_urs=already_matching_urs)
+            targets = s0 if self.selective_stream == 0 else s1
+        else:
+            # Target streaming LDG/LDGSTS inside hot loops (fallback to whole kernel if no loops)
+            if kernel.loops:
+                candidate_idxs = sorted({i for lp in kernel.loops for i in lp.body_insns})
+            else:
+                candidate_idxs = list(range(kernel.tail))
+
+            for i in candidate_idxs:
+                ins = kernel.insns[i]
+                bop = ins.base_op.upper()
+                if bop not in ("LDG", "LDGSTS"):
                     continue
-                if self.wide_only and not any(ins.has_modifier(w) for w in _WIDE_LOAD_WIDTHS):
+                if self.mode in ("evict-first", "evict-first-wide"):
+                    # Never overwrite explicit cache policies (.EF, .EL evict-last, .CS, .LU),
+                    # and never apply evict-first to TC-tiled LDGSTS (destroys inter-CTA L2 tile reuse!).
+                    if (
+                        ins.has_modifier("EF")
+                        or ins.has_modifier("EL")
+                        or ins.has_modifier("CS")
+                        or ins.has_modifier("LU")
+                        or (has_tc and bop == "LDGSTS")
+                    ):
+                        continue
+                    if self.wide_only and not any(ins.has_modifier(w) for w in _WIDE_LOAD_WIDTHS):
+                        continue
+                desc_ur: int | None = None
+                for op in ins.operands:
+                    m = _DESC_UR_RE.search(op)
+                    if m:
+                        desc_ur = int(m.group(1))
+                        break
+                if desc_ur is None or desc_ur in already_matching_urs:
                     continue
-            desc_ur: int | None = None
-            for op in ins.operands:
-                m = _DESC_UR_RE.search(op)
-                if m:
-                    desc_ur = int(m.group(1))
-                    break
-            if desc_ur is None or desc_ur in already_matching_urs:
-                continue
-            targets.append((i, desc_ur))
+                targets.append((i, desc_ur))
 
         if not targets:
             return []

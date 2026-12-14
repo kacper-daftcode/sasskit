@@ -1151,3 +1151,46 @@ def test_live_sm120_hook_all_apis_fatbin_wrapper_ptx_and_failsafe(tmp_path: Path
     assert p_failsafe.returncode == 0, p_failsafe.stderr
     assert p_failsafe.stdout.strip() == "0x11111111"
     assert "passing original" in p_failsafe.stderr
+
+
+def test_hook_dlsym_and_cudart_entrypoint_interposition() -> None:
+    """Verify libsasskit_hook.so intercepts dlsym(dlopen('libcuda.so.1'), 'cuModuleLoad*')
+    used by PyTorch 2.x StaticCudaLauncher (torch.compile / Inductor) and exports
+    cudaGetDriverEntryPoint* wrappers."""
+    assert HOOK_SO.is_file(), f"Missing {HOOK_SO}"
+    probe = r"""
+import ctypes, sys
+libc = ctypes.CDLL(None)
+libc.dlopen.argtypes = [ctypes.c_char_p, ctypes.c_int]
+libc.dlopen.restype = ctypes.c_void_p
+libc.dlsym.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+libc.dlsym.restype = ctypes.c_void_p
+
+h_hook = libc.dlopen(sys.argv[1].encode(), 1)
+assert h_hook, "dlopen hook failed"
+for sym in (b"cudaGetDriverEntryPoint", b"cudaGetDriverEntryPointByVersion"):
+    assert libc.dlsym(h_hook, sym), f"missing export {sym}"
+
+h_cuda = libc.dlopen(b"libcuda.so.1", 1)
+if not h_cuda:
+    print("NO_LIBCUDA")
+    sys.exit(0)
+for sym in (b"cuModuleLoad", b"cuModuleLoadData", b"cuLibraryLoadData", b"cuGetProcAddress_v2"):
+    via_hook = libc.dlsym(h_hook, sym)
+    via_cuda_handle = libc.dlsym(h_cuda, sym)
+    assert via_hook and via_cuda_handle == via_hook, (sym, hex(via_hook or 0), hex(via_cuda_handle or 0))
+print("DLSYM_INTERCEPT_OK")
+"""
+    env = dict(os.environ)
+    env["LD_PRELOAD"] = str(HOOK_SO)
+    env["SASSKIT_MODE"] = "off"
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(HOOK_SO)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stdout.strip() in ("DLSYM_INTERCEPT_OK", "NO_LIBCUDA")
+

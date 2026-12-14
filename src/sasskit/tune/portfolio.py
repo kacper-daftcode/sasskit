@@ -68,6 +68,7 @@ _VALID_SCHED_CONFIG_KEYS = frozenset({
     "bsync_settle",
     "mma_spacing",
     "mma_acc_latency",
+    "keep_barriers",
     "cell_rows",
     "verify_flow",
 })
@@ -394,6 +395,40 @@ def _sm120_portfolio() -> list[PortfolioEntry]:
             "orig",
             "FP16 HMMA.16816.F32 ptxas-13.0 S11 spacing (0 NOP pads) + preset v5",
             ("mma_only", "mma", "preset"),
+        ),
+        (
+            "sm120_mma_interlock2_keep_sb_alu",
+            {
+                "keep_barriers": True,
+                "sync_classes": True,
+                "sched2": True,
+                "sched2_lat": "sm120",
+                "sched2_memstall": "table",
+                "sched2_lower": True,
+                "mma_spacing": 2,
+                "mma_acc_latency": 2,
+                "flag_rule": "alu",
+            },
+            "orig",
+            "SM120 TC hardware-interlock (spacing=2, acc=2, flag_rule=alu) preserving ptxas [B:R:W] scoreboards (0 recycle_stale delta)",
+            ("mma_only", "mma", "yield", "keep_barriers"),
+        ),
+        (
+            "sm120_mma_interlock1_keep_sb_alu",
+            {
+                "keep_barriers": True,
+                "sync_classes": True,
+                "sched2": True,
+                "sched2_lat": "sm120",
+                "sched2_memstall": "table",
+                "sched2_lower": True,
+                "mma_spacing": 1,
+                "mma_acc_latency": 1,
+                "flag_rule": "alu",
+            },
+            "orig",
+            "SM120 TC hardware-interlock (spacing=1, acc=1, flag_rule=alu) preserving ptxas [B:R:W] scoreboards (0 recycle_stale delta)",
+            ("mma_only", "mma", "yield", "keep_barriers"),
         ),
         (
             "sm120_mma_interlock2_alu",
@@ -788,7 +823,10 @@ def run_portfolio_search(
     def _eval_entry(
         entry: PortfolioEntry,
     ) -> tuple[PortfolioCandidate | None, tuple[str, str, str, bool] | None]:
-        cand_sass = ra_cache.get(entry.ra_mode)
+        if entry.config.get("keep_barriers") and entry.ra_mode == "orig":
+            cand_sass = seed_sass
+        else:
+            cand_sass = ra_cache.get(entry.ra_mode)
         if cand_sass is None:
             return None, (entry.name, "ra_variant", f"RA mode {entry.ra_mode!r} unavailable", False)
         cfg = dict(entry.config)

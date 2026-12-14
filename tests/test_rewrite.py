@@ -1259,8 +1259,122 @@ L_0:
     mma_entries = [e for e in p120 if "mma_only" in e.tags]
     assert any(e.config.get("mma_spacing") == 1 and e.config.get("mma_acc_latency") == 1 for e in mma_entries)
     assert any(e.config.get("mma_spacing") == 11 for e in mma_entries)
+    assert any(e.config.get("keep_barriers") is True and e.config.get("mma_spacing") == 2 for e in mma_entries)
     tc = TuneConfig()
     assert tc.skip_stage1_portfolio is False and tc.stage1_large_insn_limit == 5000
+
+
+def test_l2_policy_selective_stream_tc_gemm_and_keep_barriers() -> None:
+    """P1(a)+P1(b): selective-stream0/1 partitions split-base, single-base, and asymmetric TC LDGSTS cleanly."""
+    from sasskit.backend.cubit_bridge import CubitBridge
+    from sasskit.ir import parse_frozen_sass
+    from sasskit.rewrite.l2_policy import L2PolicyPass, partition_ldgsts_streams
+    from sasskit.rewrite.pipeline import RewritePipeline
+    from sasskit.tune.orchestrator import TuneConfig, TuneOrchestrator
+
+    bridge = CubitBridge()
+    if not bridge.has_v2_api:
+        pytest.skip("cubit v2 unavailable")
+
+    # 1. Single-base SMEM layout (FP8 style: [R108+0..0x3000]) + HMMA loop
+    single_base_tc = """.entry tc_single_base
+    .reg R0-R63
+    .regcount 64
+    [B------:R-:W0:Y:S02] LDCU.64 UR4, c[0x0][0x358] ;
+    [B0-----:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R10], desc[UR4][R2.64], P0 ;
+    [B------:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R10+0x1000], desc[UR4][R4.64], P0 ;
+    [B------:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R10+0x2000], desc[UR4][R6.64], P0 ;
+    [B------:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R10+0x3000], desc[UR4][R8.64], P0 ;
+    [B------:R-:W-:Y:S11] HMMA.16816.F32 R32, R16, R20, R32 ;
+    [B------:R-:W-:Y:S11] HMMA.16816.F32 R36, R16, R24, R36 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    k_sb = parse_frozen_sass(single_base_tc, arch="sm_120")[0]
+    s0, s1 = partition_ldgsts_streams(k_sb)
+    assert [idx for idx, _ in s0] == [1, 2]
+    assert [idx for idx, _ in s1] == [3, 4]
+
+    # 2. Asymmetric split-base SMEM layout (e.g. 128x64 tile: A at [R19+0..0x3000], B at [R21+0x4000..0x5000])
+    asym_tc = """.entry tc_asym
+    .reg R0-R63
+    .regcount 64
+    [B------:R-:W0:Y:S02] LDCU.64 UR4, c[0x0][0x358] ;
+    [B0-----:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R19], desc[UR4][R2.64], P0 ;
+    [B------:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R19+0x1000], desc[UR4][R4.64], P0 ;
+    [B------:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R19+0x2000], desc[UR4][R6.64], P0 ;
+    [B------:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R19+0x3000], desc[UR4][R8.64], P0 ;
+    [B------:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R21+0x4000], desc[UR4][R10.64], P0 ;
+    [B------:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R21+0x5000], desc[UR4][R12.64], P0 ;
+    [B------:R-:W-:Y:S11] HMMA.16816.F32 R32, R16, R20, R32 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    k_as = parse_frozen_sass(asym_tc, arch="sm_120")[0]
+    as0, as1 = partition_ldgsts_streams(k_as)
+    assert [idx for idx, _ in as0] == [1, 2, 3, 4]
+    assert [idx for idx, _ in as1] == [5, 6]
+
+    # 3. Full RewritePipeline verification: selective-stream1 rewrites ONLY stream1 to desc[UR6] (UR6=URZ, UR7=0x12f00000)
+    pipe = RewritePipeline(bridge=bridge)
+    res1 = pipe.run(single_base_tc, ["l2-policy:selective-stream1"], arch="sm_120", verify=True)
+    assert res1.pass_results[0].applied is True
+    assert res1.pass_results[0].sites_applied == 2
+    assert "UMOV UR6, URZ ;" in res1.final_sass
+    assert "UMOV UR7, 0x12f00000 ;" in res1.final_sass
+    # Stream0 keeps original desc[UR4], stream1 uses new desc[UR6]
+    assert "[R10], desc[UR4]" in res1.final_sass
+    assert "[R10+0x1000], desc[UR4]" in res1.final_sass
+    assert "[R10+0x2000], desc[UR6]" in res1.final_sass
+    assert "[R10+0x3000], desc[UR6]" in res1.final_sass
+
+    # 4. Non-TC kernel must refuse selective-stream cleanly (0 sites)
+    non_tc = single_base_tc.replace("HMMA.16816.F32 R32, R16, R20, R32 ;", "FFMA R32, R16, R20, R32 ;").replace(
+        "HMMA.16816.F32 R36, R16, R24, R36 ;", "FFMA R36, R16, R24, R36 ;"
+    )
+    assert L2PolicyPass(mode="selective-stream1", bridge=bridge).analyze(parse_frozen_sass(non_tc, arch="sm_120")[0]) == []
+
+    # 5. TuneOrchestrator automatically emits keep_barriers + selective-stream0/1 + _i2 candidates
+    loop_tc = """.entry tc_loop_sel
+    .reg R0-R63
+    .regcount 64
+    [B------:R-:W0:Y:S02] LDCU.64 UR4, c[0x0][0x358] ;
+    [B------:R-:W-:Y:S04] MOV R12, 0x10 ;
+L_loop:
+    [B0-----:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R10], desc[UR4][R2.64], P0 ;
+    [B------:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R10+0x1000], desc[UR4][R4.64], P0 ;
+    [B------:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R10+0x2000], desc[UR4][R6.64], P0 ;
+    [B------:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R10+0x3000], desc[UR4][R8.64], P0 ;
+    [B------:R-:W-:Y:S11] HMMA.16816.F32 R32, R16, R20, R32 ;
+    [B------:R-:W-:Y:S11] HMMA.16816.F32 R36, R16, R24, R36 ;
+    [B------:R-:W-:Y:S11] HMMA.16816.F32 R40, R16, R20, R40 ;
+    [B------:R-:W-:Y:S11] HMMA.16816.F32 R44, R16, R24, R44 ;
+    [B------:R-:W-:Y:S04] IADD3 R12, PT, PT, R12, -0x1, RZ ;
+    [B------:R-:W-:-:S05] ISETP.NE.AND P1, PT, R12, RZ, PT ;
+    [B------:R-:W-:-:S05] @P1 BRA L_loop ;
+    [B------:R-:W-:-:S15] NOP ;
+    [B------:R-:W-:-:S15] NOP ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    seed_cubin, _ = bridge.asm_standalone(loop_tc, arch="sm_120")
+    orch = TuneOrchestrator(bridge=bridge)
+    tres = orch.tune(
+        seed_cubin,
+        config=TuneConfig(
+            arch="sm_120",
+            stage2_enabled=False,
+            run_silicon=False,
+            max_workers=4,
+            max_regression_pct=25.0,
+        ),
+    )
+    cids = {c.candidate_id for c in tres.candidates}
+    assert "rw_l2_sel_stream0_ef" in cids
+    assert "rw_l2_sel_stream1_ef" in cids
+    assert "rw_l2_sel_stream1_ef_i2" in cids
+    assert "sm120_mma_interlock2_keep_sb_alu" in cids
+
 
 
 

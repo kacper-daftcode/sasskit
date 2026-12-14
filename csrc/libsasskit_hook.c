@@ -84,6 +84,19 @@ typedef CUresult (*fn_cuGetProcAddress_v2_t)(
     uint64_t flags,
     int *symbolStatus
 );
+typedef int (*fn_cudaGetDriverEntryPoint_t)(
+    const char *symbol,
+    void **funcPtr,
+    unsigned long long flags,
+    int *driverStatus
+);
+typedef int (*fn_cudaGetDriverEntryPointByVersion_t)(
+    const char *symbol,
+    void **funcPtr,
+    unsigned int cudaVersion,
+    unsigned long long flags,
+    int *driverStatus
+);
 
 /* Forward declarations of exported hook functions */
 CUresult cuModuleLoad(CUmodule *module, const char *fname);
@@ -128,6 +141,32 @@ CUresult cuGetProcAddress_v2(
     int cudaVersion,
     uint64_t flags,
     int *symbolStatus
+);
+int cudaGetDriverEntryPoint(
+    const char *symbol,
+    void **funcPtr,
+    unsigned long long flags,
+    int *driverStatus
+);
+int cudaGetDriverEntryPoint_ptsz(
+    const char *symbol,
+    void **funcPtr,
+    unsigned long long flags,
+    int *driverStatus
+);
+int cudaGetDriverEntryPointByVersion(
+    const char *symbol,
+    void **funcPtr,
+    unsigned int cudaVersion,
+    unsigned long long flags,
+    int *driverStatus
+);
+int cudaGetDriverEntryPointByVersion_ptsz(
+    const char *symbol,
+    void **funcPtr,
+    unsigned int cudaVersion,
+    unsigned long long flags,
+    int *driverStatus
 );
 
 /* =========================================================================
@@ -580,6 +619,11 @@ static fn_cuLibraryLoadData_t g_real_cuLibraryLoadData = NULL;
 static fn_cuLibraryLoadFromFile_t g_real_cuLibraryLoadFromFile = NULL;
 static fn_cuGetProcAddress_t g_real_cuGetProcAddress = NULL;
 static fn_cuGetProcAddress_v2_t g_real_cuGetProcAddress_v2 = NULL;
+static fn_cudaGetDriverEntryPoint_t g_real_cudaGetDriverEntryPoint = NULL;
+static fn_cudaGetDriverEntryPoint_t g_real_cudaGetDriverEntryPoint_ptsz = NULL;
+static fn_cudaGetDriverEntryPointByVersion_t g_real_cudaGetDriverEntryPointByVersion = NULL;
+static fn_cudaGetDriverEntryPointByVersion_t g_real_cudaGetDriverEntryPointByVersion_ptsz = NULL;
+static void *g_libcudart_handle = NULL;
 
 static uint64_t now_ns(void) {
     struct timespec ts;
@@ -841,8 +885,34 @@ static void init_hook_locked(void) {
     }
 }
 
+typedef void *(*fn_dlsym_t)(void *handle, const char *symbol);
+static fn_dlsym_t g_real_dlsym = NULL;
+
+static fn_dlsym_t get_real_dlsym(void) {
+    fn_dlsym_t fn = __atomic_load_n(&g_real_dlsym, __ATOMIC_ACQUIRE);
+    if (fn != NULL) {
+        return fn;
+    }
+    void *sym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+    if (sym == NULL) {
+        sym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+    }
+    if (sym == NULL) {
+        sym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");
+    }
+    if (sym != NULL) {
+        memcpy(&fn, &sym, sizeof(fn));
+        __atomic_store_n(&g_real_dlsym, fn, __ATOMIC_RELEASE);
+    }
+    return fn;
+}
+
 static void *resolve_real_sym_locked(const char *name) {
-    void *sym = dlsym(RTLD_NEXT, name);
+    fn_dlsym_t real_dlsym = get_real_dlsym();
+    if (real_dlsym == NULL) {
+        return NULL;
+    }
+    void *sym = real_dlsym(RTLD_NEXT, name);
     if (sym != NULL) {
         return sym;
     }
@@ -850,7 +920,44 @@ static void *resolve_real_sym_locked(const char *name) {
         g_libcuda_handle = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
     }
     if (g_libcuda_handle != NULL) {
-        sym = dlsym(g_libcuda_handle, name);
+        sym = real_dlsym(g_libcuda_handle, name);
+    }
+    return sym;
+}
+
+static void *resolve_real_cudart_sym_locked(const char *name) {
+    fn_dlsym_t real_dlsym = get_real_dlsym();
+    if (real_dlsym == NULL) {
+        return NULL;
+    }
+    void *sym = real_dlsym(RTLD_NEXT, name);
+    if (sym != NULL) {
+        return sym;
+    }
+    if (g_libcudart_handle == NULL) {
+        static const char *const k_cudart_names[] = {
+            "libcudart.so.13",
+            "libcudart.so.12",
+            "libcudart.so.11.0",
+            "libcudart.so",
+        };
+        for (size_t i = 0; i < sizeof(k_cudart_names) / sizeof(k_cudart_names[0]); ++i) {
+            g_libcudart_handle = dlopen(k_cudart_names[i], RTLD_LAZY | RTLD_NOLOAD);
+            if (g_libcudart_handle != NULL) {
+                break;
+            }
+        }
+        if (g_libcudart_handle == NULL) {
+            for (size_t i = 0; i < sizeof(k_cudart_names) / sizeof(k_cudart_names[0]); ++i) {
+                g_libcudart_handle = dlopen(k_cudart_names[i], RTLD_LAZY | RTLD_LOCAL);
+                if (g_libcudart_handle != NULL) {
+                    break;
+                }
+            }
+        }
+    }
+    if (g_libcudart_handle != NULL) {
+        sym = real_dlsym(g_libcudart_handle, name);
     }
     return sym;
 }
@@ -1556,4 +1663,171 @@ CUresult cuGetProcAddress_v2(
         maybe_override_proc_address(symbol, pfn);
     }
     return rc;
+}
+
+int cudaGetDriverEntryPoint(
+    const char *symbol,
+    void **funcPtr,
+    unsigned long long flags,
+    int *driverStatus
+) {
+    pthread_mutex_lock(&g_mutex);
+    if (g_real_cudaGetDriverEntryPoint == NULL) {
+        void *sym = resolve_real_cudart_sym_locked("cudaGetDriverEntryPoint");
+        memcpy(&g_real_cudaGetDriverEntryPoint, &sym, sizeof(g_real_cudaGetDriverEntryPoint));
+    }
+    fn_cudaGetDriverEntryPoint_t real_fn = g_real_cudaGetDriverEntryPoint;
+    pthread_mutex_unlock(&g_mutex);
+
+    if (real_fn == NULL) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+
+    int rc = real_fn(symbol, funcPtr, flags, driverStatus);
+    if (rc == 0) {
+        maybe_override_proc_address(symbol, funcPtr);
+    }
+    return rc;
+}
+
+int cudaGetDriverEntryPoint_ptsz(
+    const char *symbol,
+    void **funcPtr,
+    unsigned long long flags,
+    int *driverStatus
+) {
+    pthread_mutex_lock(&g_mutex);
+    if (g_real_cudaGetDriverEntryPoint_ptsz == NULL) {
+        void *sym = resolve_real_cudart_sym_locked("cudaGetDriverEntryPoint_ptsz");
+        memcpy(
+            &g_real_cudaGetDriverEntryPoint_ptsz,
+            &sym,
+            sizeof(g_real_cudaGetDriverEntryPoint_ptsz)
+        );
+    }
+    fn_cudaGetDriverEntryPoint_t real_fn = g_real_cudaGetDriverEntryPoint_ptsz;
+    pthread_mutex_unlock(&g_mutex);
+
+    if (real_fn == NULL) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+
+    int rc = real_fn(symbol, funcPtr, flags, driverStatus);
+    if (rc == 0) {
+        maybe_override_proc_address(symbol, funcPtr);
+    }
+    return rc;
+}
+
+int cudaGetDriverEntryPointByVersion(
+    const char *symbol,
+    void **funcPtr,
+    unsigned int cudaVersion,
+    unsigned long long flags,
+    int *driverStatus
+) {
+    pthread_mutex_lock(&g_mutex);
+    if (g_real_cudaGetDriverEntryPointByVersion == NULL) {
+        void *sym = resolve_real_cudart_sym_locked("cudaGetDriverEntryPointByVersion");
+        memcpy(
+            &g_real_cudaGetDriverEntryPointByVersion,
+            &sym,
+            sizeof(g_real_cudaGetDriverEntryPointByVersion)
+        );
+    }
+    fn_cudaGetDriverEntryPointByVersion_t real_fn = g_real_cudaGetDriverEntryPointByVersion;
+    pthread_mutex_unlock(&g_mutex);
+
+    if (real_fn == NULL) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+
+    int rc = real_fn(symbol, funcPtr, cudaVersion, flags, driverStatus);
+    if (rc == 0) {
+        maybe_override_proc_address(symbol, funcPtr);
+    }
+    return rc;
+}
+
+int cudaGetDriverEntryPointByVersion_ptsz(
+    const char *symbol,
+    void **funcPtr,
+    unsigned int cudaVersion,
+    unsigned long long flags,
+    int *driverStatus
+) {
+    pthread_mutex_lock(&g_mutex);
+    if (g_real_cudaGetDriverEntryPointByVersion_ptsz == NULL) {
+        void *sym = resolve_real_cudart_sym_locked("cudaGetDriverEntryPointByVersion_ptsz");
+        memcpy(
+            &g_real_cudaGetDriverEntryPointByVersion_ptsz,
+            &sym,
+            sizeof(g_real_cudaGetDriverEntryPointByVersion_ptsz)
+        );
+    }
+    fn_cudaGetDriverEntryPointByVersion_t real_fn = g_real_cudaGetDriverEntryPointByVersion_ptsz;
+    pthread_mutex_unlock(&g_mutex);
+
+    if (real_fn == NULL) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+
+    int rc = real_fn(symbol, funcPtr, cudaVersion, flags, driverStatus);
+    if (rc == 0) {
+        maybe_override_proc_address(symbol, funcPtr);
+    }
+    return rc;
+}
+
+/* Intercept dlsym(dlopen("libcuda.so.1"), "cuModuleLoad*") used by PyTorch 2.x
+ * StaticCudaLauncher (torch.compile / Inductor), libcaffe2_nvrtc, ctypes, and Triton. */
+void *dlsym(void *handle, const char *symbol) {
+    fn_dlsym_t real_dlsym = get_real_dlsym();
+    if (real_dlsym == NULL) {
+        return NULL;
+    }
+    void *sym = real_dlsym(handle, symbol);
+    if (sym == NULL || handle == RTLD_NEXT) {
+        return sym;
+    }
+    /* Fast first-character reject so non-CUDA dlsym lookups pay ~1 ns. */
+    if (symbol[0] != 'c' || symbol[1] != 'u') {
+        return sym;
+    }
+    void *out = sym;
+    maybe_override_proc_address(symbol, &out);
+    if (out != sym) {
+        return out;
+    }
+    if (strcmp(symbol, "cuGetProcAddress") == 0) {
+        fn_cuGetProcAddress_t fn = cuGetProcAddress;
+        memcpy(&out, &fn, sizeof(out));
+        return out;
+    }
+    if (strcmp(symbol, "cuGetProcAddress_v2") == 0) {
+        fn_cuGetProcAddress_v2_t fn = cuGetProcAddress_v2;
+        memcpy(&out, &fn, sizeof(out));
+        return out;
+    }
+    if (strcmp(symbol, "cudaGetDriverEntryPoint") == 0) {
+        fn_cudaGetDriverEntryPoint_t fn = cudaGetDriverEntryPoint;
+        memcpy(&out, &fn, sizeof(out));
+        return out;
+    }
+    if (strcmp(symbol, "cudaGetDriverEntryPoint_ptsz") == 0) {
+        fn_cudaGetDriverEntryPoint_t fn = cudaGetDriverEntryPoint_ptsz;
+        memcpy(&out, &fn, sizeof(out));
+        return out;
+    }
+    if (strcmp(symbol, "cudaGetDriverEntryPointByVersion") == 0) {
+        fn_cudaGetDriverEntryPointByVersion_t fn = cudaGetDriverEntryPointByVersion;
+        memcpy(&out, &fn, sizeof(out));
+        return out;
+    }
+    if (strcmp(symbol, "cudaGetDriverEntryPointByVersion_ptsz") == 0) {
+        fn_cudaGetDriverEntryPointByVersion_t fn = cudaGetDriverEntryPointByVersion_ptsz;
+        memcpy(&out, &fn, sizeof(out));
+        return out;
+    }
+    return sym;
 }

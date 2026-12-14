@@ -303,6 +303,29 @@ class TuneOrchestrator:
                     ("rw_l2_evict_first_wide", seed_sass, ["l2-policy:evict-first-wide"], False),
                     ("rw_shfl_ffma_y0", seed_sass, ["sm120-shfl-ffma-y0"], False),
                 ]
+                has_tc_ldgsts = bool(
+                    seed_parsed_k is not None
+                    and any(
+                        ins.base_op.upper() in ("HMMA", "QMMA", "OMMA", "IMMA", "DMMA")
+                        for ins in seed_parsed_k.insns[: seed_parsed_k.tail]
+                    )
+                    and sum(
+                        1
+                        for ins in seed_parsed_k.insns[: seed_parsed_k.tail]
+                        if ins.base_op.upper() == "LDGSTS"
+                    )
+                    >= 2
+                )
+                if has_tc_ldgsts:
+                    immediate_bundles.extend([
+                        ("rw_l2_sel_stream0_ef", seed_sass, ["l2-policy:selective-stream0"], False),
+                        ("rw_l2_sel_stream1_ef", seed_sass, ["l2-policy:selective-stream1"], False),
+                    ])
+                    if arch in ("sm_120", "sm_121a"):
+                        immediate_bundles.extend([
+                            ("rw_l2_sel_stream0_ef_i2", seed_sass, ["l2-policy:selective-stream0"], False),
+                            ("rw_l2_sel_stream1_ef_i2", seed_sass, ["l2-policy:selective-stream1"], False),
+                        ])
                 if not auto_skip_s1 and cfg.include_ra_variants:
                     immediate_bundles.append(("rw_reg_rescue", seed_sass, ["reg-rescue"], True))
 
@@ -329,7 +352,21 @@ class TuneOrchestrator:
                         else:
                             rw_sass = in_sass
                         rw_cfg: dict[str, Any] | None = None
-                        if rw_id == "rw_reg_rescue":
+                        if rw_id in ("rw_l2_sel_stream0_ef_i2", "rw_l2_sel_stream1_ef_i2"):
+                            # Preserve original ptxas [B:R:W] scoreboards (0 recycle_stale delta) while
+                            # composing selective stream L2::evict_first with SM120 TC interlock2 + flag_rule=alu.
+                            rw_cfg = {
+                                "keep_barriers": True,
+                                "sync_classes": True,
+                                "sched2": True,
+                                "sched2_lat": "sm120",
+                                "sched2_memstall": "table",
+                                "sched2_lower": True,
+                                "mma_spacing": 2,
+                                "mma_acc_latency": 2,
+                                "flag_rule": "alu",
+                            }
+                        elif rw_id == "rw_reg_rescue":
                             # Compacted registers invalidate old frozen SB assignments; re-schedule cleanly!
                             rw_sass = strip_control_codes(rw_sass)
                             rw_cfg = (
@@ -355,7 +392,7 @@ class TuneOrchestrator:
                             )
                         eff_max_reg = (
                             max(cfg.max_regression_pct, 25.0)
-                            if rw_id == "rw_reg_rescue"
+                            if rw_id in ("rw_reg_rescue", "rw_l2_sel_stream0_ef_i2", "rw_l2_sel_stream1_ef_i2")
                             else cfg.max_regression_pct
                         )
                         cert_rw, cub_rw = funnel.evaluate_cpu_gates(
