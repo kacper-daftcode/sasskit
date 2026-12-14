@@ -129,6 +129,7 @@ def _patch_fatbin_bytes(
     *,
     allow_wildcard: bool,
     location_prefix: str = "fatbin",
+    prefer_in_place: bool = False,
 ) -> tuple[bytes, int, list[dict[str, Any]]]:
     """Patch one or more concatenated ``0xBA55ED50`` fatbin containers in memory."""
     wildcard_ok = False
@@ -216,6 +217,26 @@ def _patch_fatbin_bytes(
                         new_flags = flags
                         new_comp_size = len(stored)
                         new_decomp_size = len(repl_cubin)
+                    elif prefer_in_place and len(repl_cubin) > padded_size:
+                        z_stored = zlib.compress(repl_cubin, level=6)
+                        z_padded_len = _align_up(len(z_stored), 8)
+                        if z_padded_len <= padded_size:
+                            stored = z_stored
+                            new_flags = (
+                                flags
+                                & ~(FATBIN_FLAG_COMPRESSED_LZ4 | FATBIN_FLAG_COMPRESSED_ZSTD)
+                            ) | FATBIN_FLAG_COMPRESSED_ZLIB
+                            new_comp_size = len(z_stored)
+                            new_decomp_size = len(repl_cubin)
+                        else:
+                            stored = repl_cubin
+                            new_flags = flags & ~(
+                                FATBIN_FLAG_COMPRESSED_ZLIB
+                                | FATBIN_FLAG_COMPRESSED_LZ4
+                                | FATBIN_FLAG_COMPRESSED_ZSTD
+                            )
+                            new_comp_size = 0
+                            new_decomp_size = 0
                     else:
                         stored = repl_cubin
                         new_flags = flags & ~(
@@ -337,7 +358,17 @@ def _splice_elf64_section(
         out[old_off:old_end] = new_sec_bytes
         return bytes(out)
 
-    # Preserve 8-byte alignment (and any stronger power-of-two alignment of following sections)
+    # For linked ELF64 binaries with program headers (e.g. ET_DYN .so loaded via dlopen),
+    # prefer zero-shift in-place replacement whenever new_size <= old_size so PT_LOAD segments,
+    # sh_addr virtual addresses, and __fatBinC_Wrapper_t pointers remain 100% untouched.
+    if phnum > 0 and phoff != 0 and new_size < old_size:
+        out = bytearray(elf_bytes)
+        out[old_off : old_off + new_size] = new_sec_bytes
+        out[old_off + new_size : old_end] = b"\x00" * (old_size - new_size)
+        return bytes(out)
+
+    # Preserve 8-byte alignment (and any stronger power-of-two alignment of following sections
+    # AND following PT_LOAD segments so p_offset % p_align == p_vaddr % p_align for dlopen!).
     align = 8
     for idx, sec in enumerate(sec_entries):
         if idx == sec_index:
@@ -348,6 +379,15 @@ def _splice_elf64_section(
         if s_type != SHT_NOBITS and s_off >= old_end and s_align > align and s_align <= 4096:
             if (s_align & (s_align - 1)) == 0:
                 align = s_align
+    if phoff != 0 and phnum > 0 and phentsize >= 56:
+        for pidx in range(phnum):
+            ph_pos = phoff + pidx * phentsize
+            p_type, _pf, p_off, _pv, _pp, _pfsz, _pmsz, p_align = struct.unpack_from(
+                "<IIQQQQQQ", elf_bytes, ph_pos
+            )
+            if p_type == 1 and p_off >= old_end and p_align > align and p_align <= 65536:
+                if (p_align & (p_align - 1)) == 0:
+                    align = p_align
 
     raw_delta = new_size - old_size
     pad_len = (-raw_delta) % align
@@ -432,6 +472,9 @@ def _patch_host_elf_bytes(
     total_applied = 0
     all_details: list[dict[str, Any]] = []
 
+    hdr0 = parse_elf64_header(data)
+    has_phdrs = hdr0["e_phnum"] > 0 and hdr0["e_phoff"] != 0
+
     for sec_idx in fatbin_indices:
         cur_sections = parse_elf64_sections(current)
         sec = cur_sections[sec_idx]
@@ -445,6 +488,7 @@ def _patch_host_elf_bytes(
             bridge,
             allow_wildcard=allow_wildcard,
             location_prefix=prefix,
+            prefer_in_place=has_phdrs,
         )
         if sec_applied > 0:
             current = _splice_elf64_section(current, sec_idx, new_sec_bytes)

@@ -778,6 +778,81 @@ def test_patch_binary_host_elf_same_size_growing_shrinking_and_zlib(tmp_path: Pa
     assert [c.sha256 for c in extract_cubins(out_shrink)] == [smaller_120_sha, opt_103_sha]
 
 
+def test_patch_binary_linked_elf_with_pt_load_zero_shift_and_page_aligned(tmp_path: Path) -> None:
+    """Linked ET_DYN .so binaries with PT_LOAD segments stay dlopen-safe:
+    1. Slightly larger replacement cubins compress via zlib into the existing .nv_fatbin slot (0 byte shift).
+    2. Incompressible growing replacements shift following PT_LOAD segments by a 4096-byte page multiple.
+    """
+    orig_120 = make_minimal_cubin(0x0600_7802, b"\x11" * 4096)
+    slightly_bigger_comp = make_minimal_cubin(0x0600_7802, b"\x22" * 4224)  # +128 B, compresses easily
+    incomp_payload = bytes((i * 131 + (i >> 3) * 17) & 0xFF for i in range(12288))
+    # Mix with PRNG-like bytes so zlib cannot shrink below 4096 B
+    import random
+    rng = random.Random(20261214)
+    incomp_bigger = make_minimal_cubin(0x0600_7802, bytes(rng.getrandbits(8) for _ in range(8192)))
+    orig_sha = hashlib.sha256(orig_120).hexdigest()
+    comp_sha = hashlib.sha256(slightly_bigger_comp).hexdigest()
+    incomp_sha = hashlib.sha256(incomp_bigger).hexdigest()
+
+    fb = make_fatbin_container([(FATBIN_KIND_ELF, 120, orig_120, 0, 0)])
+    # Build minimal linked ELF64 with 2 PT_LOAD segments (p_align=4096):
+    #   seg0 covers header + .shstrtab + .nv_fatbin (p_offset=0, p_vaddr=0)
+    #   seg1 starts at page-aligned 0x3000 covering .data (p_offset=0x3000, p_vaddr=0x3000)
+    shstrtab = b"\x00.shstrtab\x00.nv_fatbin\x00.data\x00"
+    phoff = 64
+    shstr_off = phoff + 2 * 56
+    fb_off = (shstr_off + len(shstrtab) + 7) & ~7
+    fb_end = fb_off + len(fb)
+    seg1_off = (fb_end + 4095) & ~4095
+    data_payload = b"DATA_SEGMENT_SENTINEL"
+    shoff = ((seg1_off + len(data_payload)) + 7) & ~7
+
+    e_ident = bytearray(16)
+    e_ident[0:4] = ELF_MAGIC
+    e_ident[4] = ELFCLASS64
+    e_ident[5] = ELFDATA2LSB
+    e_ident[6] = 1
+    ehdr = bytes(e_ident) + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, phoff, shoff, 0, 64, 56, 2, 64, 4, 1)
+    ph0 = struct.pack("<IIQQQQQQ", 1, 4, 0, 0, 0, fb_end, fb_end, 4096)
+    ph1 = struct.pack("<IIQQQQQQ", 1, 6, seg1_off, seg1_off, seg1_off, len(data_payload), len(data_payload), 4096)
+    sec_null = b"\x00" * 64
+    sec_shstr = struct.pack("<IIQQQQIIQQ", 1, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+    sec_fb = struct.pack("<IIQQQQIIQQ", 11, 1, 2, fb_off, fb_off, len(fb), 0, 0, 8, 0)
+    sec_data = struct.pack("<IIQQQQIIQQ", 22, 1, 3, seg1_off, seg1_off, len(data_payload), 0, 0, 8, 0)
+
+    buf = bytearray(shoff + 4 * 64)
+    buf[0:64] = ehdr
+    buf[phoff : phoff + 56] = ph0
+    buf[phoff + 56 : phoff + 112] = ph1
+    buf[shstr_off : shstr_off + len(shstrtab)] = shstrtab
+    buf[fb_off : fb_end] = fb
+    buf[seg1_off : seg1_off + len(data_payload)] = data_payload
+    buf[shoff : shoff + 64] = sec_null
+    buf[shoff + 64 : shoff + 128] = sec_shstr
+    buf[shoff + 128 : shoff + 192] = sec_fb
+    buf[shoff + 192 : shoff + 256] = sec_data
+
+    in_so = tmp_path / "linked.so"
+    in_so.write_bytes(bytes(buf))
+
+    # 1. +128B compressible cubin -> zlib fits inside original .nv_fatbin -> ZERO file-size shift!
+    out_ip = tmp_path / "linked_inplace.so"
+    rep_ip = patch_binary(in_so, {orig_sha: slightly_bigger_comp}, out_ip)
+    assert rep_ip.replacements_applied == 1 and rep_ip.verified_roundtrip
+    assert rep_ip.new_size == rep_ip.orig_size
+    assert [c.sha256 for c in extract_cubins(out_ip)] == [comp_sha]
+
+    # 2. Incompressible growing cubin -> following PT_LOAD stays page-aligned (p_offset % 4096 == p_vaddr % 4096)!
+    out_gr = tmp_path / "linked_grow.so"
+    rep_gr = patch_binary(in_so, {orig_sha: incomp_bigger}, out_gr)
+    assert rep_gr.replacements_applied == 1 and rep_gr.verified_roundtrip
+    gr_bytes = out_gr.read_bytes()
+    _pt, _pf, new_p_off, new_p_vaddr, _pp, _pfsz, _pmsz, new_p_align = struct.unpack_from("<IIQQQQQQ", gr_bytes, phoff + 56)
+    assert (new_p_off % new_p_align) == (new_p_vaddr % new_p_align)
+    assert gr_bytes[new_p_off : new_p_off + len(data_payload)] == data_payload
+    assert [c.sha256 for c in extract_cubins(out_gr)] == [incomp_sha]
+
+
 def test_patch_binary_wheel_zip(tmp_path: Path) -> None:
     orig_120 = make_minimal_cubin(0x0600_7802, b"\x10" * 32)
     opt_120 = make_minimal_cubin(0x0600_7802, b"\x99" * 160)
