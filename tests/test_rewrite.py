@@ -1051,3 +1051,45 @@ def test_l2_policy_nop_scavenging_and_template_relocation() -> None:
     assert "0x12f00000" in res_reloc.final_sass.lower()
 
 
+def test_l2_policy_skips_el_and_tc_ldgsts_and_portfolio_skips_async_depbar() -> None:
+    """Silicon-proven SM120 safety guards:
+    1. l2-policy:evict-first must never overwrite explicit .EL (evict-last) cache-pinned loads.
+    2. l2-policy:evict-first must never retarget TC-tiled LDGSTS (destroys inter-CTA L2 reuse).
+    3. Stage 1 portfolio must skip control-word stripping on LDGSTS + DEPBAR.LE SB0 async pipelines.
+    """
+    from sasskit.certify.funnel import CertificationFunnel
+    from sasskit.tune.portfolio import run_portfolio_search
+
+    bridge = CubitBridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    sass_el = """
+.entry el_pin_k
+    .reg R0-R15
+    .regcount 32
+    [B------:R-:W0:Y:S04] LDG.E.EL.128 R4, desc[UR4][R2.64] ;
+    [B0-----:R-:W-:Y:S05] EXIT ;
+.endentry
+"""
+    res_el = pipe.run(sass_el, ["l2-policy:evict-first"], arch="sm_120", verify=False)
+    assert res_el.pass_results[0].applied is False
+
+    sass_tc_ldgsts = """
+.entry tc_async_k
+    .reg R0-R31
+    .regcount 40
+    [B------:R-:W-:Y:S04] LDGSTS.E.BYPASS.128 [R4], desc[UR4][R2.64], P0 ;
+    [B------:R-:W-:-:S04] DEPBAR.LE SB0, 0x0 ;
+    [B------:R-:W-:Y:S11] HMMA.16816.F32 R8, R12, R16, R8 ;
+    [B------:R-:W-:Y:S05] EXIT ;
+.endentry
+"""
+    res_tc = pipe.run(sass_tc_ldgsts, ["l2-policy:evict-first"], arch="sm_120", verify=False)
+    assert res_tc.pass_results[0].applied is False
+
+    cub_tc, _ = bridge.asm_standalone(sass_tc_ldgsts, arch="sm_120")
+    funnel = CertificationFunnel(bridge, cub_tc, sass_tc_ldgsts, "tc_async_k", "sm_120")
+    assert run_portfolio_search(funnel, sass_tc_ldgsts, "sm_120", max_workers=1) == []
+
+
+

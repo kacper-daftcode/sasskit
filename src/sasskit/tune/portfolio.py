@@ -674,6 +674,15 @@ def run_portfolio_search(
             funnel.kernel_name,
         )
 
+    up_seed = seed_sass.upper()
+    if "LDGSTS" in up_seed and "DEPBAR" in up_seed:
+        logger.warning(
+            "Async-copy LDGSTS + DEPBAR.LE SB0 pipeline detected in %s: skipping control-word "
+            "stripping portfolio (fail-closed against SB0 async-copy barrier aliasing).",
+            funnel.kernel_name,
+        )
+        return []
+
     portfolio = (
         list(entries)
         if entries is not None

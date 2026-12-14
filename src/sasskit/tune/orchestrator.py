@@ -272,8 +272,37 @@ class TuneOrchestrator:
                         )
                         if rres.final_sass == seed_sass or not any(r.applied for r in rres.pass_results):
                             continue
+                        rw_sass = rres.final_sass
+                        rw_cfg: dict[str, Any] | None = None
+                        if rw_id == "rw_reg_rescue" and not ("LDGSTS" in rw_sass.upper() and "DEPBAR" in rw_sass.upper()):
+                            # Compacted registers invalidate old frozen SB assignments; re-schedule cleanly!
+                            from sasskit.tune.portfolio import strip_control_codes
+
+                            rw_sass = strip_control_codes(rw_sass)
+                            rw_cfg = (
+                                {
+                                    "sync_classes": True,
+                                    "wait_policy": True,
+                                    "sched2": True,
+                                    "sched2_lat": "sm120",
+                                    "sched2_memstall": "table",
+                                    "sched2_lower": True,
+                                    "sb_sm120": "v5",
+                                    "sm120_preset": "1",
+                                }
+                                if arch in ("sm_120", "sm_121a")
+                                else {
+                                    "sync_classes": True,
+                                    "wait_policy": True,
+                                    "sched2": True,
+                                    "sched2_lat": "sm103a",
+                                    "sched2_memstall": "table",
+                                    "sched2_lower": True,
+                                }
+                            )
                         cert_rw, cub_rw = funnel.evaluate_cpu_gates(
-                            rres.final_sass,
+                            rw_sass,
+                            config=rw_cfg,
                             candidate_id=rw_id,
                             standalone=cfg.standalone,
                             allow_regcount_change=cfg.allow_regcount_change or allow_rc,

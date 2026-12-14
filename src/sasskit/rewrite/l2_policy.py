@@ -179,14 +179,23 @@ class L2PolicyPass:
         else:
             candidate_idxs = list(range(kernel.tail))
 
+        has_tc = any(ins.base_op.upper() in ("HMMA", "QMMA", "OMMA", "IMMA", "DMMA") for ins in kernel.insns[:kernel.tail])
         targets: list[tuple[int, int]] = []
         for i in candidate_idxs:
             ins = kernel.insns[i]
-            if ins.base_op.upper() not in ("LDG", "LDGSTS"):
+            bop = ins.base_op.upper()
+            if bop not in ("LDG", "LDGSTS"):
                 continue
             if self.mode == "evict-first":
-                # Skip loads already carrying explicit eviction/streaming modifiers
-                if ins.has_modifier("EF") or ins.has_modifier("CS") or ins.has_modifier("LU"):
+                # Never overwrite explicit cache policies (.EF, .EL evict-last, .CS, .LU),
+                # and never apply evict-first to TC-tiled LDGSTS (destroys inter-CTA L2 tile reuse!).
+                if (
+                    ins.has_modifier("EF")
+                    or ins.has_modifier("EL")
+                    or ins.has_modifier("CS")
+                    or ins.has_modifier("LU")
+                    or (has_tc and bop == "LDGSTS")
+                ):
                     continue
             desc_ur: int | None = None
             for op in ins.operands:
