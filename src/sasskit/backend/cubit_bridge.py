@@ -294,6 +294,7 @@ class CubitBridge:
         kernel: str | None = None,
         allow_regcount_change: bool = False,
         allow_stale_metadata: bool = False,
+        relocate_metadata: bool = False,
         driver_abi: int = 13,
         arch: str | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
@@ -301,15 +302,27 @@ class CubitBridge:
         target_arch = canonical_arch(arch) if arch and arch != "auto" else self.cubin_arch(template_bytes)
         self._auto_select_for_arch(target_arch)
         fn = self._require("asm_template")
-        out_bytes, report = fn(
-            sass_text,
-            template_bytes,
-            config=config,
-            kernel=kernel,
-            allow_regcount_change=allow_regcount_change,
-            allow_stale_metadata=allow_stale_metadata,
-            driver_abi=driver_abi,
-        )
+        try:
+            out_bytes, report = fn(
+                sass_text,
+                template_bytes,
+                config=config,
+                kernel=kernel,
+                allow_regcount_change=allow_regcount_change,
+                allow_stale_metadata=allow_stale_metadata,
+                driver_abi=driver_abi,
+                relocate_metadata=relocate_metadata,
+            )
+        except TypeError:
+            out_bytes, report = fn(
+                sass_text,
+                template_bytes,
+                config=config,
+                kernel=kernel,
+                allow_regcount_change=allow_regcount_change,
+                allow_stale_metadata=allow_stale_metadata,
+                driver_abi=driver_abi,
+            )
         return bytes(out_bytes), dict(report)
 
     def asm_standalone(

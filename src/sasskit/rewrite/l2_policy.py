@@ -337,20 +337,51 @@ class L2PolicyPass:
                 )
             ]
 
-        new_sass = rewrite_insn_lines(
-            kernel.raw_text,
-            replacements,
-            insertions_before_label={0: prologue_insns},
-        )
+        # P0b: In-place NOP slot scavenging in prologue (0 instruction-count change, 0 offset shift!)
+        label_idxs = set(kernel.labels.values())
+        scavenged_slots: list[int] = []
+        for idx in range(0, min(len(kernel.insns), 8)):
+            ins = kernel.insns[idx]
+            if idx in replacements:
+                break
+            if idx > 0 and idx in label_idxs:
+                break
+            if (
+                ins.base_op.upper() == "NOP"
+                and ins.guard is None
+                and (
+                    ins.ctrl is None
+                    or (ins.ctrl.wait_mask == 0 and ins.ctrl.read_bar is None and ins.ctrl.write_bar is None)
+                )
+            ):
+                scavenged_slots.append(idx)
+                if len(scavenged_slots) == len(prologue_insns):
+                    break
+            else:
+                break
+
+        if len(scavenged_slots) == len(prologue_insns):
+            for slot_idx, pline in zip(scavenged_slots, prologue_insns):
+                s_indent, s_lbl, _ = split_inline_label(lines[insn_lines[slot_idx]])
+                replacements[slot_idx] = [f"{s_indent}{s_lbl}{pline.lstrip()}" if s_lbl else pline]
+            new_sass = rewrite_insn_lines(kernel.raw_text, replacements)
+            scav_note = " via in-place NOP scavenging (0 offset shift)"
+        else:
+            new_sass = rewrite_insn_lines(
+                kernel.raw_text,
+                replacements,
+                insertions_before_label={0: prologue_insns},
+            )
+            scav_note = ""
         return RewriteResult(
             pass_name=self.name,
             applied=True,
             sites_found=len(sites),
-            sites_applied=len(replacements),
+            sites_applied=len(sites),
             sass_text=new_sass,
             detail=(
                 f"l2-policy:{self.mode} allocated UR{free_ur}:UR{free_ur + 1} "
                 f"(UR{free_ur}=URZ, UR{free_ur + 1}=0x{desc_val:08x}) "
-                f"and retargeted {len(replacements)} load(s)."
+                f"and retargeted {len(sites)} load(s){scav_note}."
             ),
         )

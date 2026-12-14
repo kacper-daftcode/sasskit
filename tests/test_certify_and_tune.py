@@ -392,7 +392,7 @@ def test_funnel_gate1_opaque_raw_fail_closed_and_portfolio_guard(
         "    [B------:R-:W3:Y:S02] S2R R0, SR_TID.X ;\n"
         "    [B---3--:R-:W-:Y:S01] FFMA R4, R0, R1, R4 ;\n"
         "    [B------:R-:W-:Y:S01] FFMA R5, R0, R2, R5 ;\n"
-        "    __raw__0x008fc8000006000b0000000c0c0b7223 ;\n"
+        "    __raw__0x000fe200000000000000000000007fff ;\n"
         "    [B------:R-:W-:Y:S05] EXIT ;\n"
         ".endentry\n"
     )

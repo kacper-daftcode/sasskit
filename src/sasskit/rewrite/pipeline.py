@@ -616,6 +616,8 @@ class RewritePipeline:
         plan: AuditPlan | None = None,
         config: dict[str, Any] | None = None,
         driver_abi: int = 13,
+        relocate_metadata: bool = True,
+        verify: bool = True,
     ) -> PipelineResult:
         """Apply ``passes`` sequentially with fail-closed Gate 0 + Gate 1 verification."""
         resolved_arch = canonical_arch(arch)
@@ -634,7 +636,7 @@ class RewritePipeline:
         init_kernel = self._parse_kernel(current_sass, resolved_arch, kernel_name)
         target_kname = init_kernel.name
 
-        v2_ready = self.bridge.has_v2_api
+        v2_ready = self.bridge.has_v2_api and verify
         current_legality: list[dict[str, Any]] | None = None
         if v2_ready:
             try:
@@ -757,6 +759,7 @@ class RewritePipeline:
                         kernel=target_kname,
                         allow_regcount_change=allow_regcount,
                         allow_stale_metadata=False,
+                        relocate_metadata=relocate_metadata,
                         driver_abi=driver_abi,
                         arch=resolved_arch,
                     )

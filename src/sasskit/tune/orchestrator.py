@@ -38,8 +38,10 @@ class TuneConfig:
     standalone: bool = False
     allow_regcount_change: bool = False
     allow_stale_metadata: bool = False
+    relocate_metadata: bool = True
     max_regression_pct: float = 5.0
     include_ra_variants: bool = True
+    include_rewrite_variants: bool = True
     # Gate 3 silicon AB/BA settings
     run_silicon: bool = True
     max_silicon_evals: int = 8
@@ -243,6 +245,48 @@ class TuneOrchestrator:
         )
         for pc in s1_cands:
             pool.append((pc.cert, pc.cubin_bytes, pc.frozen_sass or pc.sass_text))
+
+        # 2b. Stage 1b — Deterministic Blackwell Rewrite Passes (Track I/S1: L2 policy, RFC reuse,
+        #     SHFL||FFMA Y=0, reg-rescue) using fail-closed .nv.info offset relocation & NOP scavenging.
+        if cfg.include_rewrite_variants:
+            try:
+                from sasskit.rewrite.pipeline import RewritePipeline
+
+                rpipe = RewritePipeline(bridge=self.bridge)
+                rw_bundles: list[tuple[str, list[str], bool]] = [
+                    ("rw_l2_evict_first", ["l2-policy:evict-first"], False),
+                    ("rw_reuse_inject", ["reuse-inject"], False),
+                    ("rw_l2_ef_reuse", ["l2-policy:evict-first", "reuse-inject"], False),
+                    ("rw_shfl_ffma_y0", ["sm120-shfl-ffma-y0"], False),
+                    ("rw_reg_rescue", ["reg-rescue"], True),
+                ]
+                for rw_id, plist, allow_rc in rw_bundles:
+                    try:
+                        rres = rpipe.run(
+                            seed_sass,
+                            plist,
+                            arch=arch,
+                            kernel_name=kernel_name,
+                            plan=audit_plan,
+                            verify=False,
+                        )
+                        if rres.final_sass == seed_sass or not any(r.applied for r in rres.pass_results):
+                            continue
+                        cert_rw, cub_rw = funnel.evaluate_cpu_gates(
+                            rres.final_sass,
+                            candidate_id=rw_id,
+                            standalone=cfg.standalone,
+                            allow_regcount_change=cfg.allow_regcount_change or allow_rc,
+                            allow_stale_metadata=cfg.allow_stale_metadata,
+                            relocate_metadata=cfg.relocate_metadata,
+                            max_regression_pct=cfg.max_regression_pct,
+                        )
+                        if cert_rw.accepted and cub_rw is not None:
+                            pool.append((cert_rw, cub_rw, funnel.get_cached_frozen_sass(cert_rw.text_sha256) or rres.final_sass))
+                    except Exception:
+                        continue
+            except Exception:
+                pass
 
         self._save_checkpoint(
             cfg.checkpoint_path,

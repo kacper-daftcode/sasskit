@@ -525,6 +525,7 @@ class CertificationFunnel:
         *,
         allow_regcount_change: bool = False,
         allow_stale_metadata: bool = False,
+        relocate_metadata: bool = True,
         standalone: bool = False,
         driver_abi: int = 13,
     ) -> tuple[GateResult, bytes | None, dict[str, Any] | None]:
@@ -547,6 +548,7 @@ class CertificationFunnel:
                     kernel=self.kernel_name,
                     allow_regcount_change=allow_regcount_change,
                     allow_stale_metadata=allow_stale_metadata,
+                    relocate_metadata=relocate_metadata,
                     driver_abi=driver_abi,
                     arch=self.arch,
                 )
@@ -706,6 +708,18 @@ class CertificationFunnel:
             closer_findings = diff.get("closer", [])
             not_comp = diff.get("not_comparable")
 
+            # Support legitimate instruction-count changes (e.g. Track I l2-policy/UDP
+            # prologue insertions) with strict fail-closed zero-regression invariants.
+            lc_reason = ""
+            if not diff_ok and diff.get("verdict") == "not-comparable" and (
+                int(seed_rep.get("instructions", 0)) != int(cand_rep.get("instructions", 0))
+            ):
+                from sasskit.rewrite.pipeline import _validate_length_changed_legality
+
+                diff_ok, lc_reason = _validate_length_changed_legality(
+                    seed_rep, cand_rep, strict_reuse_zero=False
+                )
+
             sb = cand_rep.get("scoreboard", {})
             fl = cand_rep.get("flow", {})
             dep = cand_rep.get("dep", {})
@@ -729,9 +743,13 @@ class CertificationFunnel:
                 sample = (new_findings + closer_findings)[:2]
                 sample_txt = "; ".join(str(x.get("text", x.get("key", ""))) for x in sample)
                 reason = (
-                    f"not-comparable ({not_comp})"
-                    if not_comp
-                    else f"verdict={diff.get('verdict')} new={len(new_findings)} closer={len(closer_findings)}"
+                    f"length-changed legality failed: {lc_reason}"
+                    if lc_reason
+                    else (
+                        f"not-comparable ({not_comp})"
+                        if not_comp
+                        else f"verdict={diff.get('verdict')} new={len(new_findings)} closer={len(closer_findings)}"
+                    )
                 )
                 detail = f"legality_diff REJECTED: {reason}" + (f" [{sample_txt}]" if sample_txt else "")
                 return GateResult(
@@ -1031,6 +1049,7 @@ class CertificationFunnel:
         candidate_id: str | None = None,
         allow_regcount_change: bool = False,
         allow_stale_metadata: bool = False,
+        relocate_metadata: bool = True,
         standalone: bool = False,
         driver_abi: int = 13,
         nvl_verify_bin: str | Path | None = None,
@@ -1048,6 +1067,7 @@ class CertificationFunnel:
             config=cfg or None,
             allow_regcount_change=allow_regcount_change,
             allow_stale_metadata=allow_stale_metadata,
+            relocate_metadata=relocate_metadata,
             standalone=standalone,
             driver_abi=driver_abi,
         )

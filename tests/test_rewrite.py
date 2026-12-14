@@ -988,3 +988,66 @@ L_shfl:
     assert res_b300.pass_results[0].applied is False
     assert "Skipped" in res_b300.pass_results[0].detail
 
+
+def test_l2_policy_nop_scavenging_and_template_relocation() -> None:
+    """P0a + P0b: l2-policy:evict-first scavenges leading NOPs with 0 offset shift when present,
+    and cleanly relocates .nv.info offsets on template cubins when insertion is needed.
+    """
+    bridge = CubitBridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    # Case 1: 2 safe leading NOPs -> in-place NOP scavenging (exact same instruction count, 0 shift!)
+    sass_nops = """
+.entry l2_scav_k
+    .reg R0-R15
+    .regcount 32
+    .param u64 p0 offset=0x0 space=4
+    [B------:R-:W-:Y:S01] NOP ;
+    [B------:R-:W-:Y:S01] NOP ;
+    [B------:R-:W0:Y:S01] LDC.64 R2, c[0x0][0x380] ;
+    [B------:R-:W1:Y:S01] LDCU.64 UR4, c[0x0][0x358] ;
+    [B01----:R-:W2:Y:S04] LDG.E.128 R4, desc[UR4][R2.64] ;
+    [B--2---:R-:W-:Y:S05] EXIT ;
+.endentry
+"""
+    tmpl_nops, _ = bridge.asm_standalone(sass_nops, arch="sm_120")
+    res_scav = pipe.run(
+        sass_nops,
+        ["l2-policy:evict-first"],
+        arch="sm_120",
+        template_bytes=tmpl_nops,
+        relocate_metadata=False,
+    )
+    assert res_scav.pass_results[0].applied is True
+    assert "in-place NOP scavenging" in res_scav.pass_results[0].detail
+    assert res_scav.final_cubin is not None
+    assert len(parse_frozen_sass(res_scav.final_sass, arch="sm_120")[0].insns) == len(
+        parse_frozen_sass(sass_nops, arch="sm_120")[0].insns
+    )
+
+    # Case 2: No leading NOPs -> prologue insertion + fail-closed .nv.info relocation against template cubin!
+    sass_tight = """
+.entry l2_reloc_k
+    .reg R0-R15
+    .regcount 32
+    .param u64 p0 offset=0x0 space=4
+    [B------:R-:W0:Y:S01] LDC.64 R2, c[0x0][0x380] ;
+    [B------:R-:W1:Y:S01] LDCU.64 UR4, c[0x0][0x358] ;
+    [B01----:R-:W2:Y:S04] LDG.E.128 R4, desc[UR4][R2.64] ;
+    [B--2---:R-:W-:Y:S05] EXIT ;
+.endentry
+"""
+    tmpl_tight, _ = bridge.asm_standalone(sass_tight, arch="sm_120")
+    res_reloc = pipe.run(
+        sass_tight,
+        ["l2-policy:evict-first"],
+        arch="sm_120",
+        template_bytes=tmpl_tight,
+        relocate_metadata=True,
+    )
+    assert res_reloc.pass_results[0].applied is True
+    assert res_reloc.pass_results[0].rolled_back is False
+    assert res_reloc.final_cubin is not None
+    assert "0x12f00000" in res_reloc.final_sass.lower()
+
+
