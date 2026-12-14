@@ -45,7 +45,7 @@ from sasskit.rewrite.pipeline import (
 _IMM_OR_RZ_RE = re.compile(r"^(?:RZ|0x[0-9a-fA-F]+|-?\d+)$", re.IGNORECASE)
 _REAL_PRED_RE = re.compile(r"\bU?P[0-6]\b", re.IGNORECASE)
 _REUSE_MOD_RE = re.compile(r"\.reuse\b", re.IGNORECASE)
-_PURE_REMAT_OPS = frozenset({"MOV", "IADD3", "LOP3", "SHF", "LEA"})
+_PURE_REMAT_OPS = frozenset({"MOV", "IADD3", "LOP3", "SHF", "LEA", "IMAD"})
 _GRANULE = 8
 _SHADOW_REGS = 2  # SM120 BUG-040: declared EIATTR_REGCOUNT N exposes R0..R(N-3)
 
@@ -236,6 +236,7 @@ def _apply_remat_sinking(
 
 
 _GPR_TOKEN_RE = re.compile(r"\bR(\d+)\b")
+_UGPR_TOKEN_RE = re.compile(r"\bUR(\d+)\b")
 _INDIRECT_OR_CALL_OPS = frozenset({"BRX", "BRXU", "JMX", "JMXU", "CALL", "RET"})
 _WIDE2_MODS = frozenset({"64", "U64", "S64", "F64", "WIDE"})
 _WIDE2_OPS = frozenset({"DFMA", "DMUL", "DADD", "DSETP", "FFMA2", "FMUL2", "FADD2", "CS2R"})
@@ -305,6 +306,7 @@ def _find_reverse_licm_candidates(kernel: KernelIR) -> list[dict[str, Any]]:
     uses_r: dict[int, list[int]] = {}
     defs_u: dict[int, list[int]] = {}
     wide_touched_r: set[int] = set()
+    wide_touched_u: set[int] = set()
     for ins in kernel.insns:
         bop = ins.base_op.upper()
         mods_up = {m.upper() for m in ins.modifiers}
@@ -330,13 +332,25 @@ def _find_reverse_licm_candidates(kernel: KernelIR) -> list[dict[str, Any]]:
                         for off in range(1, w_extra):
                             if r0 + off < 255:
                                 wide_touched_r.add(r0 + off)
+                for m in _UGPR_TOKEN_RE.finditer(op_tok):
+                    u0 = int(m.group(1))
+                    if u0 < 63:
+                        for off in range(1, min(w_extra, 4)):
+                            if u0 + off < 63:
+                                wide_touched_u.add(u0 + off)
 
     dom = _compute_block_dominators(kernel)
     reach_cache: dict[int, set[int]] = {}
+    b0_loop_cache: dict[tuple[int, int], bool] = {}
 
     raw_cands: list[tuple[SassInsn, int, int]] = []
     for ins in kernel.insns:
-        if ins.base_op.upper() not in _PURE_REMAT_OPS or ins.guard is not None:
+        bop = ins.base_op.upper()
+        mods_up = {m.upper() for m in ins.modifiers}
+        if bop not in _PURE_REMAT_OPS or ins.guard is not None:
+            continue
+        # Reject wide/64-bit/carry-in variants (e.g. IMAD.WIDE, IMAD.X, IADD.64, MOV.64)
+        if mods_up & (_WIDE2_MODS | {"128", "X"}):
             continue
         if ins.ctrl is not None and (
             ins.ctrl.wait_mask != 0
@@ -366,32 +380,55 @@ def _find_reverse_licm_candidates(kernel: KernelIR) -> list[dict[str, Any]]:
         # Definition block must dominate use block and all uses must lie in b0
         if b_def.id not in dom.get(b0.id, ()) or any(kernel.block_of(u) != b0 for u in uses):
             continue
-        # Every source GPR/UR must be single-def dominating def_idx and never re-executable
-        # along any CFG path leaving b_def without passing through b_def again.
+        # Every source GPR/UR must not be aliased by a wide write and must have NO redefinition
+        # on any CFG path from ins.idx+1 to first_use (and, if b0 loops under b_def, anywhere in b0).
         src_gprs = ins.src_gprs()
         src_ugprs = ins.src_ugprs()
-        if any(
-            sr == rx or sr in wide_touched_r or len(defs_r.get(sr, ())) != 1 or defs_r[sr][0] >= ins.idx
-            for sr in src_gprs
-        ):
+        if any(sr == rx or sr in wide_touched_r for sr in src_gprs):
             continue
-        if any(
-            len(defs_u.get(su, ())) != 1 or defs_u[su][0] >= ins.idx
-            for su in src_ugprs
-        ):
+        if any(su in wide_touched_u for su in src_ugprs):
             continue
-        if b_def.id not in reach_cache:
-            reach_cache[b_def.id] = _reachable_without(kernel, b_def.succ, b_def.id)
-        reach_no_def = reach_cache[b_def.id]
-        src_safe = True
-        for s_def_idx in [defs_r[sr][0] for sr in src_gprs] + [defs_u[su][0] for su in src_ugprs]:
-            b_src = kernel.block_of(s_def_idx)
-            if b_src is None or b_src.id not in dom.get(b_def.id, ()):
-                src_safe = False
-                break
-            if b_src.id != b_def.id and b_src.id in reach_no_def:
-                src_safe = False
-                break
+
+        if b_def.id == b0.id:
+            src_safe = True
+            for sr in src_gprs:
+                if any(ins.idx < w < first_use for w in defs_r.get(sr, ())):
+                    src_safe = False
+                    break
+            if src_safe:
+                for su in src_ugprs:
+                    if any(ins.idx < w < first_use for w in defs_u.get(su, ())):
+                        src_safe = False
+                        break
+        else:
+            if b_def.id not in reach_cache:
+                reach_cache[b_def.id] = _reachable_without(kernel, b_def.succ, b_def.id)
+            reach_no_def = reach_cache[b_def.id]
+            loop_key = (b0.id, b_def.id)
+            if loop_key not in b0_loop_cache:
+                b0_loop_cache[loop_key] = b0.id in _reachable_without(kernel, b0.succ, b_def.id)
+            b0_in_loop = b0_loop_cache[loop_key]
+
+            def _def_intervenes(w_idx: int) -> bool:
+                b_w = kernel.block_of(w_idx)
+                if b_w is None:
+                    return True
+                if b_w.id == b_def.id:
+                    return w_idx > ins.idx
+                if b_w.id == b0.id:
+                    return True if b0_in_loop else (w_idx < first_use)
+                return b_w.id in reach_no_def
+
+            src_safe = True
+            for sr in src_gprs:
+                if any(_def_intervenes(w) for w in defs_r.get(sr, ())):
+                    src_safe = False
+                    break
+            if src_safe:
+                for su in src_ugprs:
+                    if any(_def_intervenes(w) for w in defs_u.get(su, ())):
+                        src_safe = False
+                        break
         if not src_safe:
             continue
         raw_cands.append((ins, rx, first_use))
@@ -503,13 +540,9 @@ class RegRescuePass:
                 allow_uninit_entry=(ra_target is not None),
             )
         except Exception:
-            if ra_target is not None:
-                try:
-                    out_text, reports = self.bridge.ra_full(sass_text, arch=arch)
-                except Exception:
-                    return None
-            else:
-                return None
+            # Fail closed on SM120/SM121a: NEVER silently fall back to target-neutral RA,
+            # which ignores BUG-488 64/128-bit pair alignment and CALL/RET ABI guards.
+            return None
         for rep in reports:
             if rep.get("name") == kernel_name or len(reports) == 1:
                 full = rep.get("full")
@@ -549,7 +582,7 @@ class RegRescuePass:
         # <= 168 [3 CTA/SM] or <= 128 [4 CTA/SM] with zero extra instructions and 0 spills).
         if orig_granule > 32 and self.bridge is not None and self.bridge.has_func("ra_full"):
             rlicm_cands = _find_reverse_licm_candidates(kernel)
-            if len(rlicm_cands) >= 4:
+            if rlicm_cands:
                 sunk_sass = _apply_reverse_licm_sinking(kernel, rlicm_cands)
                 ra_c = self._run_ra(sunk_sass, kernel.name, kernel.arch)
                 if ra_c is not None:

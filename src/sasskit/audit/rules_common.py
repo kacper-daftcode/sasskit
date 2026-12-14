@@ -2171,7 +2171,19 @@ def rule_com_012_imad_wide_bank_conflict(ctx: AuditContext) -> list[AuditFinding
     )
 
     findings: list[AuditFinding] = []
+    # Pre-check which indices actually hold IMAD.WIDE so spans with zero IMAD.WIDE finish in O(1)
+    imad_wide_idxs = {
+        ins.idx
+        for ins in k.insns
+        if ins.base_op.upper() == "IMAD" and ins.has_modifier("WIDE") and ins.guard != "@!PT"
+    }
+    if not imad_wide_idxs:
+        return []
+
     for win, span_set in spans:
+        target_imad = span_set & imad_wide_idxs
+        if not target_imad:
+            continue
         ee_count = 0
         oo_count = 0
         src2_non_dedup_count = 0
@@ -2179,7 +2191,11 @@ def rule_com_012_imad_wide_bank_conflict(ctx: AuditContext) -> list[AuditFinding
         conflict_sites: list[dict[str, Any]] = []
 
         blk_ranges = (
-            [(blk.start, blk.end) for blk in k.blocks]
+            [
+                (blk.start, blk.end)
+                for blk in k.blocks
+                if any(blk.start <= idx < blk.end for idx in target_imad)
+            ]
             if k.blocks
             else [(0, len(k.insns))]
         )

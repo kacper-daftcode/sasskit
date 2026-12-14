@@ -103,6 +103,9 @@ def _choose_fix_enl2_opcode(
     return None
 
 
+_PC_SENSITIVE_OPS = frozenset({"CALL", "RET", "PRET", "BRX", "BRXU", "JMX", "JMXU", "LEPC"})
+
+
 class L2PolicyPass:
     """Blackwell L2 policy pass supporting ``fix-enl2``, ``evict-first``, ``evict-normal``, ``evict-last``, and ``evict-unchanged``."""
 
@@ -179,6 +182,12 @@ class L2PolicyPass:
             return []
 
         already_matching_urs = _known_policy_urs(kernel, self.desc_val, self.mode)
+        # Fail closed: inserting prologue UMOV instructions shifts all subsequent byte offsets,
+        # which breaks hardcoded return-PC immediates (`MOV Rn, 0x... ; CALL.REL.NOINC ; ... RET`),
+        # indirect jump tables (`BRX`/`BRXU`/`JMX`/`JMXU`), and `LEPC` PC-relative math -> infinite GPU loop!
+        has_pc_sensitive = any(ins.base_op.upper() in _PC_SENSITIVE_OPS for ins in kernel.insns)
+        if has_pc_sensitive and not already_matching_urs:
+            return []
 
         # Target streaming LDG/LDGSTS inside hot loops (fallback to whole kernel if no loops)
         if kernel.loops:
@@ -234,16 +243,31 @@ class L2PolicyPass:
 
         policy_label = self.mode.replace("-", "_")
         sites: list[Site] = []
+        # Cache cubit.encode verification by normalized instruction shape (guard, opcode, operand kinds)
+        # so 350+ structurally identical LDGs in 25k-insn kernels don't re-verify the same encoding row.
+        shape_enc_cache: dict[tuple[bool, str, tuple[str, ...]], bool] = {}
         for idx, old_ur in targets:
             ins = kernel.insns[idx]
             new_ops = tuple(
                 _DESC_UR_RE.sub(f"desc[UR{free_ur}]", op) for op in ins.operands
             )
-            if not try_encode(
-                self.bridge,
-                format_insn_body(ins.guard, ins.opcode_full, new_ops),
-                kernel.arch,
-            ):
+            shape_key = (
+                ins.guard is not None,
+                ins.opcode_full,
+                tuple(
+                    "desc_imm" if ("desc[" in op and "+" in op) else ("desc" if "desc[" in op else ("R" if op.startswith("R") else op))
+                    for op in new_ops
+                ),
+            )
+            ok_enc = shape_enc_cache.get(shape_key)
+            if ok_enc is None:
+                ok_enc = try_encode(
+                    self.bridge,
+                    format_insn_body(ins.guard, ins.opcode_full, new_ops),
+                    kernel.arch,
+                )
+                shape_enc_cache[shape_key] = ok_enc
+            if not ok_enc:
                 continue
             sites.append(
                 Site(

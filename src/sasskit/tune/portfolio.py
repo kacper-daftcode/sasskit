@@ -403,6 +403,13 @@ def _sm120_portfolio() -> list[PortfolioEntry]:
             ("mma_only", "mma", "yield"),
         ),
         (
+            "sm120_mma_interlock2_v5_alu",
+            {**preset_v5, "mma_spacing": 2, "mma_acc_latency": 2, "flag_rule": "alu"},
+            "orig",
+            "SM120 TC hardware-interlock (spacing=2, acc=2) + preset v5 + flag_rule=alu",
+            ("mma_only", "mma", "preset", "yield"),
+        ),
+        (
             "sm120_mma_interlock_alu",
             {**base_lower, "mma_spacing": 1, "mma_acc_latency": 1, "flag_rule": "alu"},
             "orig",
@@ -679,6 +686,22 @@ def _apply_ra_variant(
         except Exception:
             return None
     if ra_mode == "ra_no_share":
+        ra_target = "sm120" if canonical_arch(arch) in ("sm_120", "sm_121a") else None
+        # Prefer in-memory PyO3 ra_full with explicit SM120 target + no_share=True
+        if bridge.has_func("ra_full"):
+            try:
+                out_text, _reps = bridge.ra_full(
+                    sass_text,
+                    arch=arch,
+                    target=ra_target,
+                    no_share=True,
+                    allow_uninit_entry=(ra_target is not None),
+                )
+                return out_text
+            except TypeError:
+                pass
+            except Exception:
+                return None
         cli = bridge._find_cli_binary()
         if cli is not None:
             with tempfile.TemporaryDirectory(prefix="sasskit_ra_") as tmpdir:
@@ -687,8 +710,12 @@ def _apply_ra_variant(
                 in_p.write_text(sass_text, encoding="utf-8")
                 env = dict(os.environ)
                 env["CUBIT_TABLE"] = table_spec_for_arch(arch)
+                cmd = [cli, "ra", "--mode", "full", "--no-share"]
+                if ra_target is not None:
+                    cmd.extend(["--target", ra_target, "--allow-uninit-entry"])
+                cmd.extend([str(in_p), "-o", str(out_p)])
                 proc = subprocess.run(
-                    [cli, "ra", "--mode", "full", "--no-share", str(in_p), "-o", str(out_p)],
+                    cmd,
                     capture_output=True,
                     text=True,
                     env=env,
@@ -697,13 +724,6 @@ def _apply_ra_variant(
                 )
                 if proc.returncode == 0 and out_p.is_file():
                     return out_p.read_text(encoding="utf-8")
-        # Fallback to in-memory ra_full when CLI --no-share is unavailable
-        if bridge.has_func("ra_full"):
-            try:
-                out_text, _reps = bridge.ra_full(sass_text, arch=arch)
-                return out_text
-            except Exception:
-                return None
         return None
     return None
 

@@ -314,9 +314,11 @@ def used_ugprs_in_kernel(
     for ins in kernel.insns:
         used.update(ins.dst_ugprs())
         used.update(ins.src_ugprs())
-        # Conservative expansion for wide/descriptor uniform pairs
+        # Conservative expansion for wide/descriptor uniform pairs (covers all 21/21 cr19 UDP ops + desc)
         op_up = ins.base_op.upper()
-        is_uniform_wide_op = op_up in ("LDCU", "ULDC", "UMOV", "ULDG")
+        is_uniform_wide_op = op_up in (
+            "LDCU", "ULDC", "UMOV", "ULDG", "UIMAD", "UIADD3", "USEL", "UISETP", "UIMNMX",
+        )
         for op in ins.operands:
             for m in _DESC_UR_ANY_RE.finditer(op):
                 u = int(m.group(1))
@@ -328,14 +330,22 @@ def used_ugprs_in_kernel(
                     if op_up in ("FFMA2", "FMUL2", "FADD2"):
                         used.add(u + 1)
                     elif is_uniform_wide_op:
-                        if ins.has_modifier("64") or ins.has_modifier("WIDE"):
+                        if any(ins.has_modifier(md) for md in ("64", "U64", "S64", "F64", "WIDE")):
                             used.add(u + 1)
                         elif ins.has_modifier("128"):
                             used.update({u + 1, u + 2, u + 3})
                         elif ins.has_modifier("256"):
                             used.update(range(u, u + 8))
 
-    if bridge is not None and bridge.has_func("reg_liveness") and kernel.raw_text:
+    # For very large kernels (> 3000 insns, e.g. 25k-insn _topk_topp_kernel), the conservative
+    # syntactic scan above is already exact over all UR operands and avoids ~5s per call of
+    # PyO3 reg_liveness dict marshaling.
+    if (
+        len(kernel.insns) <= 3000
+        and bridge is not None
+        and bridge.has_func("reg_liveness")
+        and kernel.raw_text
+    ):
         try:
             reps = bridge.reg_liveness(kernel.raw_text, arch=kernel.arch)
             for rep in reps:
@@ -470,8 +480,13 @@ def update_regcount_directive(sass_text: str, new_regcount: int) -> str:
     return res + "\n" if had_nl else res
 
 
+_OPEX_FAST_RE = re.compile(r":Y:S(?:1[2-9]|[2-9]\d)\]")
+
+
 def has_opex_violation(sass_text: str, arch: str) -> tuple[bool, list[int]]:
     """Return ``(True, bad_indices)`` if any instruction has ``stall >= 12`` with ``Y=1``."""
+    if _OPEX_FAST_RE.search(sass_text) is None:
+        return (False, [])
     kernels = parse_frozen_sass(sass_text, arch=arch)
     bad: list[int] = []
     for k in kernels:
@@ -618,6 +633,7 @@ class RewritePipeline:
         driver_abi: int = 13,
         relocate_metadata: bool = True,
         verify: bool = True,
+        parsed_kernel: KernelIR | None = None,
     ) -> PipelineResult:
         """Apply ``passes`` sequentially with fail-closed Gate 0 + Gate 1 verification."""
         resolved_arch = canonical_arch(arch)
@@ -633,8 +649,13 @@ class RewritePipeline:
 
         current_sass = sass_text
         current_cubin: bytes | None = None
-        init_kernel = self._parse_kernel(current_sass, resolved_arch, kernel_name)
+        init_kernel = (
+            parsed_kernel
+            if parsed_kernel is not None
+            else self._parse_kernel(current_sass, resolved_arch, kernel_name)
+        )
         target_kname = init_kernel.name
+        cached_kernel: KernelIR | None = init_kernel
 
         v2_ready = self.bridge.has_v2_api and verify
         current_legality: list[dict[str, Any]] | None = None
@@ -672,7 +693,11 @@ class RewritePipeline:
                 )
                 continue
 
-            cur_kernel = self._parse_kernel(current_sass, resolved_arch, target_kname)
+            cur_kernel = (
+                cached_kernel
+                if cached_kernel is not None
+                else self._parse_kernel(current_sass, resolved_arch, target_kname)
+            )
             sites = p.analyze(cur_kernel, plan)
             if not sites:
                 pass_results.append(
@@ -727,23 +752,26 @@ class RewritePipeline:
                 continue
 
             if not v2_ready:
-                # Offline fallback: re-parse sanity only
-                try:
-                    self._parse_kernel(cand_sass, resolved_arch, target_kname)
-                except Exception as exc:
-                    pass_results.append(
-                        RewriteResult(
-                            pass_name=res.pass_name or p.name,
-                            applied=False,
-                            sites_found=res.sites_found,
-                            sites_applied=0,
-                            sass_text=pre_sass,
-                            rolled_back=True,
-                            rollback_reason=f"Re-parse failed: {exc}",
-                            detail=res.detail,
+                # Offline fallback: re-parse sanity only when verify=True (skip when caller runs Gate 0+1)
+                if verify:
+                    try:
+                        cached_kernel = self._parse_kernel(cand_sass, resolved_arch, target_kname)
+                    except Exception as exc:
+                        pass_results.append(
+                            RewriteResult(
+                                pass_name=res.pass_name or p.name,
+                                applied=False,
+                                sites_found=res.sites_found,
+                                sites_applied=0,
+                                sass_text=pre_sass,
+                                rolled_back=True,
+                                rollback_reason=f"Re-parse failed: {exc}",
+                                detail=res.detail,
+                            )
                         )
-                    )
-                    continue
+                        continue
+                else:
+                    cached_kernel = None
                 current_sass = cand_sass
                 pass_results.append(res)
                 continue
@@ -885,6 +913,7 @@ class RewritePipeline:
 
             # Accepted! Commit pass output atomically
             current_sass = cand_sass
+            cached_kernel = None
             current_cubin = cand_cubin
             current_legality = cand_legality
             pass_results.append(res)

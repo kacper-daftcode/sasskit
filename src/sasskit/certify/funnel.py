@@ -434,16 +434,32 @@ class CertificationFunnel:
 
         self.cost_table = self.bridge.load_cost_table(self.arch)
 
-        # Cache disassembled frozen SASS of seed_cubin so post-ELF padding matches cand_cubin
+        # Cache disassembled frozen SASS of seed_cubin so post-ELF padding matches cand_cubin.
+        # Reuse `seed_sass` directly when it already came from frozen disassembly (has control codes).
         self._seed_cubin_frozen_sass: str | None = None
         if self.seed_cubin and self.bridge.has_func("disassemble_frozen"):
-            try:
-                kmap = self.bridge.disassemble_frozen(
-                    self.seed_cubin, kernel=self.kernel_name, arch=self.arch
-                )
-                self._seed_cubin_frozen_sass = kmap.get(self.kernel_name) or next(iter(kmap.values()), None)
-            except Exception:
-                self._seed_cubin_frozen_sass = None
+            if "[B" in self.seed_sass and ":S" in self.seed_sass:
+                self._seed_cubin_frozen_sass = self.seed_sass
+            else:
+                try:
+                    kmap = self.bridge.disassemble_frozen(
+                        self.seed_cubin, kernel=self.kernel_name, arch=self.arch
+                    )
+                    self._seed_cubin_frozen_sass = kmap.get(self.kernel_name) or next(iter(kmap.values()), None)
+                except Exception:
+                    self._seed_cubin_frozen_sass = None
+
+        # Precompute PC-sensitive op check & instruction count once (avoids re-parsing in Gate 1)
+        _PC_SENSITIVE = frozenset({"CALL", "RET", "PRET", "BRX", "BRXU", "JMX", "JMXU", "LEPC"})
+        _seed_parsed_once = _pick_parsed_kernel(
+            parse_frozen_sass(self._seed_cubin_frozen_sass or self.seed_sass, arch=self.arch),
+            self.kernel_name,
+        )
+        self._seed_insn_count: int = len(_seed_parsed_once.insns) if _seed_parsed_once is not None else 0
+        self._seed_has_pc_sensitive: bool = bool(
+            _seed_parsed_once is not None
+            and any(ins.base_op.upper() in _PC_SENSITIVE for ins in _seed_parsed_once.insns)
+        )
 
         # Precompute seed legality reports lazily keyed by (use_cubin_frozen, sync_classes)
         # and eagerly populate the default seed_legality attribute.
@@ -453,7 +469,10 @@ class CertificationFunnel:
             use_cubin_frozen=False, sync_classes=False
         )
         if self._seed_cubin_frozen_sass is not None:
-            self._get_seed_legality(use_cubin_frozen=True, sync_classes=False)
+            if self._seed_cubin_frozen_sass == self.seed_sass:
+                self._seed_legality_cache[(True, False)] = self.seed_legality
+            else:
+                self._get_seed_legality(use_cubin_frozen=True, sync_classes=False)
 
         # Precompute seed cost once
         scored_seed_sass = self._seed_cubin_frozen_sass or self.seed_sass
@@ -484,10 +503,19 @@ class CertificationFunnel:
             from physopt.model import load_default_predictor
 
             steady = 0.0 if self.power_mode == "iso-clock" else 1.0
+            warps_per_cta = 4.0
+            if self.executor is not None and hasattr(self.executor, "block"):
+                try:
+                    bx, by, bz = getattr(self.executor, "block")
+                    threads = max(32, int(bx) * int(by) * int(bz))
+                    warps_per_cta = float(max(1, min(32, (threads + 31) // 32)))
+                except Exception:
+                    warps_per_cta = 4.0
             self._phys_history = HistoryContext(
                 regime_steady_state=steady,
                 governor_state_fast=0.8 if steady > 0.5 else 0.05,
                 power_cap_w=self.power_cap_w,
+                active_warps_per_cta=warps_per_cta,
             )
             self._phys_extract = extract_features
             self._phys_predictor = load_default_predictor(kind=self.physics_model or "hybrid")
@@ -657,11 +685,15 @@ class CertificationFunnel:
                 )
                 rt_kmeta = _pick_kernel_entry(rt_meta.get("kernels", []), self.kernel_name, key="name")
                 text_sha256 = str(rt_kmeta.get("text_sha256", ""))
-                # Re-disassemble the re-assembled bytes to confirm 100% roundtrip parity
-                rt_kmap = self.bridge.disassemble_frozen(
-                    rt_bytes, kernel=self.kernel_name, arch=self.arch
-                )
-                roundtrip_ok = (rt_bytes == cand_cubin) or (rt_kmap.get(self.kernel_name) == cand_frozen_sass)
+                # Fast-path: when re-assembled cubin matches cand_cubin byte-for-byte, roundtrip is
+                # proven exact without a redundant third full cubin disassembly!
+                if rt_bytes == cand_cubin:
+                    roundtrip_ok = True
+                else:
+                    rt_kmap = self.bridge.disassemble_frozen(
+                        rt_bytes, kernel=self.kernel_name, arch=self.arch
+                    )
+                    roundtrip_ok = rt_kmap.get(self.kernel_name) == cand_frozen_sass
                 metrics["roundtrip_strict"] = roundtrip_ok
                 metrics["text_sha256"] = text_sha256
                 if text_sha256:
@@ -711,6 +743,28 @@ class CertificationFunnel:
                         detail=(
                             "opaque __raw__ instructions present: scoreboard/barrier reallocation "
                             "forbidden (only non-barrier rewrites like reuse-inject are safe)"
+                        ),
+                        metrics=metrics,
+                    )
+
+            # Step A.6: Fail-closed protection against shifting instruction offsets in kernels
+            # with hardcoded PC immediates / jump tables (CALL/RET/PRET/BRX/BRXU/JMX/JMXU/LEPC).
+            # Inserting prologue instructions (e.g. UMOVs) shifts CALL return addresses (`MOV Rn, 0x...`)
+            # backwards into the CALL itself -> infinite hardware loop on silicon!
+            if self._seed_has_pc_sensitive:
+                cand_cmp_pc = cand_frozen_sass if cand_frozen_sass is not None else cand_sass
+                cand_k_pc = _pick_parsed_kernel(parse_frozen_sass(cand_cmp_pc, arch=self.arch), self.kernel_name)
+                if cand_k_pc is not None and len(cand_k_pc.insns) != self._seed_insn_count:
+                    metrics["pc_sensitive_offset_shift"] = True
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    return GateResult(
+                        gate="gate1_legality",
+                        ok=False,
+                        elapsed_ms=elapsed_ms,
+                        detail=(
+                            f"instruction count shifted ({self._seed_insn_count} -> {len(cand_k_pc.insns)}) "
+                            "in kernel with CALL/RET/BRX/JMX/LEPC: hardcoded return-PC / jump-table offsets "
+                            "cannot be safely shifted"
                         ),
                         metrics=metrics,
                     )

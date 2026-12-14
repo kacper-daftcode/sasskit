@@ -938,3 +938,43 @@ def test_persistent_subprocess_bench_daemon_and_triton_spec(
     ex_guard = CudaDriverBenchExecutor(device=0)
     with pytest.raises(RuntimeError, match="foreign compute processes"):
         ex_guard.run_abba(b"", b"", "k")
+
+
+def test_pc_sensitive_call_ret_offset_shift_guard() -> None:
+    """Kernels with CALL/RET hardcoded return-PC immediates must fail closed on instruction shifts."""
+    from sasskit.backend.cubit_bridge import CubitBridge
+    from sasskit.certify.funnel import CertificationFunnel
+    from sasskit.rewrite.pipeline import RewritePipeline
+
+    bridge = CubitBridge()
+    if not bridge.has_v2_api:
+        pytest.skip("cubit v2 unavailable")
+
+    call_sass = """.entry call_pc_guard
+    .regcount 32
+    [B------:R-:W0:Y:S02] LDCU.64 UR4, c[0x0][0x358] ;
+    [B------:R-:W1:Y:S02] LDC.64 R2, c[0x0][0x380] ;
+    [B01----:R-:W2:Y:S02] LDG.E R6, desc[UR4][R2.64] ;
+    [B------:R-:W-:-:S07] MOV R8, 0x50 ;
+    [B------:R-:W-:Y:S05] CALL.REL.NOINC L_sub ;
+    [B--2---:R-:W-:-:S05] EXIT ;
+L_sub:
+    [B------:R-:W-:Y:S01] MOV R10, 0x1 ;
+    [B------:R-:W-:Y:S06] RET.REL.NODEC R8 0x0 ;
+.endentry
+"""
+    # 1. L2PolicyPass refuses prologue UMOV insertion on CALL/RET kernels
+    rpipe = RewritePipeline(bridge=bridge)
+    rres = rpipe.run(call_sass, ["l2-policy:evict-first"], arch="sm_120", verify=False)
+    assert all(not r.applied for r in rres.pass_results)
+
+    # 2. Gate 1 Step A.6 independently refuses any length-shifted candidate on CALL/RET kernels
+    seed_cubin, _ = bridge.asm_standalone(call_sass, arch="sm_120")
+    funnel = CertificationFunnel(bridge, seed_cubin, call_sass, "call_pc_guard", "sm_120")
+    shifted_sass = call_sass.replace(
+        "    [B------:R-:W0:Y:S02] LDCU.64 UR4, c[0x0][0x358] ;",
+        "    [B------:R-:W-:Y:S01] NOP ;\n    [B------:R-:W0:Y:S02] LDCU.64 UR4, c[0x0][0x358] ;",
+    )
+    g1 = funnel.gate1_legality(shifted_sass, cand_cubin=None)
+    assert not g1.ok
+    assert g1.metrics.get("pc_sensitive_offset_shift") is True

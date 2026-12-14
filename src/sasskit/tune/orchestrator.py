@@ -266,37 +266,71 @@ class TuneOrchestrator:
         #     SHFL||FFMA Y=0, reg-rescue) using fail-closed .nv.info offset relocation & NOP scavenging.
         if cfg.include_rewrite_variants:
             try:
+                from concurrent.futures import ThreadPoolExecutor
                 from sasskit.rewrite.pipeline import RewritePipeline
+                from sasskit.tune.portfolio import strip_control_codes
 
-                rpipe = RewritePipeline(bridge=self.bridge)
-                rw_bundles: list[tuple[str, list[str], bool]] = [
-                    ("rw_l2_evict_first", ["l2-policy:evict-first"], False),
-                    ("rw_l2_evict_first_wide", ["l2-policy:evict-first-wide"], False),
-                    ("rw_reuse_inject", ["reuse-inject"], False),
-                    ("rw_l2_ef_reuse", ["l2-policy:evict-first", "reuse-inject"], False),
-                    ("rw_l2_ef_wide_reuse", ["l2-policy:evict-first-wide", "reuse-inject"], False),
-                    ("rw_shfl_ffma_y0", ["sm120-shfl-ffma-y0"], False),
-                ]
-                if not auto_skip_s1 and cfg.include_ra_variants:
-                    rw_bundles.append(("rw_reg_rescue", ["reg-rescue"], True))
-                for rw_id, plist, allow_rc in rw_bundles:
+                # Pipeline Stage 1b: launch seed-only bundles concurrently with ReuseInjectPass
+                # (1x 25k-insn RFC analysis instead of 3x), then immediately fan out reuse+L2 combos
+                # into the same pool once reuse_base_sass completes!
+                rw_workers = max(1, min(6, int(cfg.max_workers)))
+                rpipe_reuse = RewritePipeline(bridge=self.bridge)
+                seed_parsed_k = None
+                try:
+                    seed_parsed_k = rpipe_reuse._parse_kernel(seed_sass, arch, kernel_name)
+                except Exception:
+                    seed_parsed_k = None
+
+                def _compute_reuse_base() -> str | None:
                     try:
-                        rres = rpipe.run(
+                        rr_reuse = rpipe_reuse.run(
                             seed_sass,
-                            plist,
+                            ["reuse-inject"],
                             arch=arch,
                             kernel_name=kernel_name,
                             plan=audit_plan,
                             verify=False,
+                            parsed_kernel=seed_parsed_k,
                         )
-                        if rres.final_sass == seed_sass or not any(r.applied for r in rres.pass_results):
-                            continue
-                        rw_sass = rres.final_sass
+                        if rr_reuse.final_sass != seed_sass and any(r.applied for r in rr_reuse.pass_results):
+                            return rr_reuse.final_sass
+                    except Exception:
+                        pass
+                    return None
+
+                immediate_bundles: list[tuple[str, str, list[str], bool]] = [
+                    ("rw_l2_evict_first", seed_sass, ["l2-policy:evict-first"], False),
+                    ("rw_l2_evict_first_wide", seed_sass, ["l2-policy:evict-first-wide"], False),
+                    ("rw_shfl_ffma_y0", seed_sass, ["sm120-shfl-ffma-y0"], False),
+                ]
+                if not auto_skip_s1 and cfg.include_ra_variants:
+                    immediate_bundles.append(("rw_reg_rescue", seed_sass, ["reg-rescue"], True))
+
+                def _eval_rw_bundle(
+                    item: tuple[str, str, list[str], bool],
+                ) -> list[tuple[CandidateCert, bytes, str]]:
+                    rw_id, in_sass, plist, allow_rc = item
+                    out_items: list[tuple[CandidateCert, bytes, str]] = []
+                    rpipe_local = RewritePipeline(bridge=self.bridge)
+                    try:
+                        if plist:
+                            rres = rpipe_local.run(
+                                in_sass,
+                                plist,
+                                arch=arch,
+                                kernel_name=kernel_name,
+                                plan=audit_plan,
+                                verify=False,
+                                parsed_kernel=(seed_parsed_k if in_sass is seed_sass else None),
+                            )
+                            if rres.final_sass == in_sass or not any(r.applied for r in rres.pass_results):
+                                return out_items
+                            rw_sass = rres.final_sass
+                        else:
+                            rw_sass = in_sass
                         rw_cfg: dict[str, Any] | None = None
                         if rw_id == "rw_reg_rescue":
                             # Compacted registers invalidate old frozen SB assignments; re-schedule cleanly!
-                            from sasskit.tune.portfolio import strip_control_codes
-
                             rw_sass = strip_control_codes(rw_sass)
                             rw_cfg = (
                                 {
@@ -335,12 +369,12 @@ class TuneOrchestrator:
                             max_regression_pct=eff_max_reg,
                         )
                         if cert_rw.accepted and cub_rw is not None:
-                            frozen_rw = funnel.get_cached_frozen_sass(cert_rw.text_sha256) or rres.final_sass
-                            pool.append((cert_rw, cub_rw, frozen_rw))
+                            frozen_rw = funnel.get_cached_frozen_sass(cert_rw.text_sha256) or rw_sass
+                            out_items.append((cert_rw, cub_rw, frozen_rw))
                             # Compose reg-rescue (occupancy jump) + L2::evict_first cleanly against cub_rw
                             if rw_id == "rw_reg_rescue" and frozen_rw:
                                 try:
-                                    l2_res = rpipe.run(
+                                    l2_res = rpipe_local.run(
                                         frozen_rw,
                                         ["l2-policy:evict-first"],
                                         arch=arch,
@@ -361,11 +395,38 @@ class TuneOrchestrator:
                                             template_override=cub_rw,
                                         )
                                         if cert_rl2.accepted and cub_rl2 is not None:
-                                            pool.append((cert_rl2, cub_rl2, funnel.get_cached_frozen_sass(cert_rl2.text_sha256) or l2_res.final_sass))
+                                            out_items.append((cert_rl2, cub_rl2, funnel.get_cached_frozen_sass(cert_rl2.text_sha256) or l2_res.final_sass))
                                 except Exception:
                                     pass
                     except Exception:
-                        continue
+                        pass
+                    return out_items
+
+                if rw_workers > 1:
+                    with ThreadPoolExecutor(max_workers=rw_workers) as pool_exec:
+                        f_reuse = pool_exec.submit(_compute_reuse_base)
+                        futs = [pool_exec.submit(_eval_rw_bundle, it) for it in immediate_bundles]
+                        reuse_base_sass = f_reuse.result()
+                        if reuse_base_sass is not None:
+                            for it in (
+                                ("rw_reuse_inject", reuse_base_sass, [], False),
+                                ("rw_l2_ef_reuse", reuse_base_sass, ["l2-policy:evict-first"], False),
+                                ("rw_l2_ef_wide_reuse", reuse_base_sass, ["l2-policy:evict-first-wide"], False),
+                            ):
+                                futs.append(pool_exec.submit(_eval_rw_bundle, it))
+                        for f in futs:
+                            pool.extend(f.result())
+                else:
+                    reuse_base_sass = _compute_reuse_base()
+                    all_bundles = list(immediate_bundles)
+                    if reuse_base_sass is not None:
+                        all_bundles.extend([
+                            ("rw_reuse_inject", reuse_base_sass, [], False),
+                            ("rw_l2_ef_reuse", reuse_base_sass, ["l2-policy:evict-first"], False),
+                            ("rw_l2_ef_wide_reuse", reuse_base_sass, ["l2-policy:evict-first-wide"], False),
+                        ])
+                    for item in all_bundles:
+                        pool.extend(_eval_rw_bundle(item))
             except Exception:
                 pass
 

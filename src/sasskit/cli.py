@@ -1134,7 +1134,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional physopt TDP/DVFS/RF-bank Gate 2 triage model (default: none)",
     )
     p_tune.add_argument("--top-k", type=int, default=8, metavar="N", help="Top-K Stage 1 candidates to keep/evaluate")
-    p_tune.add_argument("--workers", type=int, default=4, metavar="N", help="Parallel CPU worker count")
+    p_tune.add_argument("--workers", type=int, default=6, metavar="N", help="Parallel CPU worker count")
     p_tune.add_argument(
         "--stage2",
         action="store_true",

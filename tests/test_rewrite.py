@@ -9,6 +9,8 @@ Every pass is verified with the live `cubit` PyO3 v2 engine:
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from sasskit.audit.engine import AuditEngine, AuditPlan
@@ -876,8 +878,12 @@ L_loop:
     # 5. Multi-pass composition: SM120 l2-policy:evict-first -> reuse-inject -> reg-rescue
     multi_sm120 = """.entry multi_compose
     .regcount 64
+    [B------:R-:W1:Y:S02] LDCU.64 UR4, c[0x0][0x358] ;
+    [B------:R-:W2:Y:S02] LDC.64 R16, c[0x0][0x380] ;
+    [B------:R-:W-:Y:S01] MOV R30, RZ ;
+    [B------:R-:W-:Y:S01] MOV R31, RZ ;
 L_top:
-    [B------:R-:W0:Y:S04] LDG.E.128 R20, desc[UR4][R16.64] ;
+    [B-12---:R-:W0:Y:S04] LDG.E.128 R20, desc[UR4][R16.64] ;
     [B0-----:R-:W-:Y:S06] FFMA R30, R20, R21, R30 ;
     [B------:R-:W-:Y:S06] FFMA R31, R20, R22, R31 ;
     [B------:R-:W-:Y:S06] IADD3 R16, PT, PT, R16, 0x10, RZ ;
@@ -895,13 +901,33 @@ L_top:
     # Before reg-rescue, l2-policy allocated UR6:UR7 (UR6=URZ, UR7=0x12f00000)
     assert "UMOV UR6, URZ ;" in res_multi.pass_results[0].sass_text
     assert "UMOV UR7, 0x12f00000 ;" in res_multi.pass_results[0].sass_text
-    # After reg-rescue compacts URs -> UR0:UR1, little-endian HI/LO pair order stays preserved!
-    assert "UMOV UR0, URZ ;" in res_multi.final_sass
-    assert "UMOV UR1, 0x12f00000 ;" in res_multi.final_sass
+    # After reg-rescue compacts URs with SM120 pair alignment, little-endian HI/LO pair order stays preserved!
+    assert re.search(r"UMOV UR(\d+), URZ ;\s*\[[^\]]+\]\s*UMOV UR(\d+), 0x12f00000 ;", res_multi.final_sass) is not None
+    m_ur = re.search(r"UMOV UR(\d+), URZ ;\s*\[[^\]]+\]\s*UMOV UR(\d+), 0x12f00000 ;", res_multi.final_sass)
+    assert m_ur is not None and int(m_ur.group(1)) % 2 == 0 and int(m_ur.group(2)) == int(m_ur.group(1)) + 1
     assert ".reuse" in res_multi.final_sass
     assert ".regcount 64" not in res_multi.final_sass
     _assert_legality_clean(bridge, res_multi.final_sass, "sm_120")
     assert AuditEngine(bridge=bridge, enabled_rules={"S120-003"}).audit_sass(res_multi.final_sass, arch="sm_120").findings == []
+
+    # 6. Fail-closed SM120 reg-rescue: never falls back to target-neutral RA on CALL/RET kernels
+    call_sm120 = """.entry call_guard_test
+    .regcount 72
+    [B------:R-:W-:Y:S01] MOV R26, 0x1 ;
+    [B------:R-:W-:Y:S01] MOV R27, RZ ;
+    [B------:R-:W-:Y:S07] MOV R52, 0x50 ;
+    [B------:R-:W-:Y:S05] CALL.REL.NOINC L_sub ;
+    [B------:R-:W-:Y:S02] IADD.64 R2, R26, R56 ;
+    [B------:R-:W-:-:S05] EXIT ;
+L_sub:
+    [B------:R-:W-:Y:S01] MOV R56, 0x2 ;
+    [B------:R-:W-:Y:S01] MOV R57, RZ ;
+    [B------:R-:W-:Y:S06] RET.REL.NODEC R52 0x0 ;
+.endentry
+"""
+    res_call = pipe.run(call_sm120, ["reg-rescue"], arch="sm_120")
+    assert res_call.pass_results[0].applied is False
+    assert res_call.final_sass == call_sm120
 
 
 # ---------------------------------------------------------------------------

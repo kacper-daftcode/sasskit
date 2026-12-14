@@ -257,9 +257,16 @@ class AuditEngine:
         laws = load_laws(resolved_arch, self.rules_dir)
         effective_dep = dep_table if dep_table is not None else self.bridge.load_dep_latency_table(resolved_arch)
 
-        # Opportunistically enrich with cubit.ra_full if installed and caller didn't supply ra_report
+        # Opportunistically enrich with cubit.ra_full if installed and caller didn't supply ra_report.
+        # Skip on huge kernels (> 5000 insns, e.g. 25k-insn _topk_topp_kernel) where full RA takes
+        # ~7s and COM-001 already falls back cleanly to fast IR GPR liveness (~0.3s).
         effective_ra = ra_report
-        if effective_ra is None and self.bridge.has_func("ra_full") and kernel_ir.raw_text:
+        if (
+            effective_ra is None
+            and len(kernel_ir.insns) <= 5000
+            and self.bridge.has_func("ra_full")
+            and kernel_ir.raw_text
+        ):
             try:
                 _out, reps = self.bridge.ra_full(kernel_ir.raw_text, arch=resolved_arch)
                 for r in reps:
