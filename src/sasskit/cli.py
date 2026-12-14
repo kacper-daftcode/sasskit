@@ -431,6 +431,7 @@ def _cmd_tune(args: argparse.Namespace) -> int:
         run_silicon=run_silicon,
         max_silicon_evals=max(1, int(args.top_k)),
         power_mode=args.power_mode,
+        physics_model=None if getattr(args, "physics_model", "none") == "none" else args.physics_model,
         sm_slice=args.sm_slice,
         output_cubin_path=None if out_is_sass else (str(out_path) if out_path else None),
         output_cert_path=str(args.cert) if args.cert else None,
@@ -1092,6 +1093,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("iso-clock", "power-cap", "both"),
         default="iso-clock",
         help="Silicon power discipline mode (default: iso-clock)",
+    )
+    p_tune.add_argument(
+        "--physics-model",
+        choices=("none", "physics", "hybrid"),
+        default="none",
+        help="Optional physopt TDP/DVFS/RF-bank Gate 2 triage model (default: none)",
     )
     p_tune.add_argument("--top-k", type=int, default=8, metavar="N", help="Top-K Stage 1 candidates to keep/evaluate")
     p_tune.add_argument("--workers", type=int, default=4, metavar="N", help="Parallel CPU worker count")

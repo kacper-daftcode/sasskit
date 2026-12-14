@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -385,6 +386,10 @@ class CertificationFunnel:
         kernel_name: str,
         arch: str,
         executor: BenchExecutor | None = None,
+        *,
+        physics_model: str | None = None,
+        power_mode: str = "iso-clock",
+        power_cap_w: float = 400.0,
     ) -> None:
         self.bridge = bridge
         self.seed_cubin = seed_cubin
@@ -392,6 +397,13 @@ class CertificationFunnel:
         self.kernel_name = kernel_name
         self.arch = canonical_arch(arch)
         self.executor = executor
+        self.physics_model = physics_model if physics_model not in (None, "", "none") else None
+        self.power_mode = power_mode
+        self.power_cap_w = float(power_cap_w)
+        self._phys_predictor: Any = None
+        self._phys_extract: Any = None
+        self._phys_history: Any = None
+        self._phys_seed_feats: dict[str, float] | None = None
 
         if self.bridge.available and self.arch not in ("auto", "unknown"):
             self.bridge.select_table(self.arch)
@@ -434,6 +446,32 @@ class CertificationFunnel:
         self._seen_text_sha256: dict[str, dict[str, Any]] = {}
         self._frozen_cache: dict[str, str] = {}
         self._cand_counter = 0
+
+        # Optional physopt TDP/DVFS/RF-bank physics triage predictor (graceful if uninstalled)
+        if self.physics_model is not None:
+            self._init_physics_predictor(scored_seed_sass)
+
+    def _init_physics_predictor(self, scored_seed_sass: str) -> None:
+        try:
+            phys_root = Path("/root/workspace/physopt")
+            if phys_root.is_dir() and str(phys_root) not in sys.path:
+                sys.path.insert(0, str(phys_root))
+            from physopt.features import HistoryContext, extract_features
+            from physopt.model import load_default_predictor
+
+            steady = 0.0 if self.power_mode == "iso-clock" else 1.0
+            self._phys_history = HistoryContext(
+                regime_steady_state=steady,
+                governor_state_fast=0.8 if steady > 0.5 else 0.05,
+                power_cap_w=self.power_cap_w,
+            )
+            self._phys_extract = extract_features
+            self._phys_predictor = load_default_predictor(kind=self.physics_model or "hybrid")
+            self._phys_seed_feats = extract_features(scored_seed_sass, history=self._phys_history)
+        except Exception:
+            self._phys_predictor = None
+            self._phys_extract = None
+            self._phys_seed_feats = None
 
     def _next_candidate_id(self) -> str:
         with self._seen_lock:
@@ -826,6 +864,35 @@ class CertificationFunnel:
         improvement_pct = -regression_pct
         ok = regression_pct <= max_regression_pct
 
+        # Optional physopt TDP/DVFS/RF-bank physics triage: preserves cycle-slower / TDP-faster winners!
+        phys_metrics: dict[str, Any] = {}
+        eff_cost = cand_cost
+        if (
+            self._phys_predictor is not None
+            and self._phys_extract is not None
+            and self._phys_seed_feats is not None
+        ):
+            try:
+                cand_feats = self._phys_extract(scored_sass, history=self._phys_history)
+                pr = self._phys_predictor.predict_pair(cand_feats, self._phys_seed_feats)
+                phys_pred_pct = float(pr.pred_pct_change)
+                phys_metrics = {
+                    "physics_model": str(pr.model_name),
+                    "physics_pred_pct": round(phys_pred_pct, 3),
+                    "physics_unc_log": round(float(pr.uncertainty_log), 4),
+                    "physics_abstain": bool(pr.abstain_to_base),
+                    "cost_table_cand": round(cand_cost, 3),
+                    "cost_table_regression_pct": round(regression_pct, 3),
+                }
+                eff_cost = max(0.001, self.seed_cost * (1.0 + phys_pred_pct / 100.0))
+                if not pr.abstain_to_base:
+                    ok = ok or (phys_pred_pct <= max_regression_pct)
+                    regression_pct = phys_pred_pct
+                    improvement_pct = -phys_pred_pct
+            except Exception:
+                pass
+        cand_cost = eff_cost
+
         # Atomic check-and-insert under lock for thread safety
         if deduplicate:
             with self._seen_lock:
@@ -857,6 +924,7 @@ class CertificationFunnel:
             "regression_pct": round(regression_pct, 3),
             "improvement_pct": round(improvement_pct, 3),
             **cost_metrics,
+            **phys_metrics,
         }
         if ok:
             detail = (

@@ -47,6 +47,8 @@ class TuneConfig:
     abba_min_wins: int = 13
     abba_min_gain_pct: float = 1.0
     power_mode: str = "iso-clock"
+    physics_model: str | None = None  # None | "physics" | "hybrid" (physopt TDP/DVFS triage)
+    power_cap_w: float = 400.0
     warmup_us: float = 250.0
     l2_flush_mb: int = 128
     determinism_runs: int = 3
@@ -192,6 +194,9 @@ class TuneOrchestrator:
             kernel_name,
             arch,
             executor=self.executor,
+            physics_model=cfg.physics_model,
+            power_mode=cfg.power_mode,
+            power_cap_w=cfg.power_cap_w,
         )
 
         # Pool of Gate 0-2 passing candidates: (cert, cubin_bytes, sass_text)
