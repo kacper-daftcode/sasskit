@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from sasskit.audit.engine import AuditContext, AuditFinding
+from sasskit.audit.rules_common import analyze_r2ur_hazards
 from sasskit.ir.model import SassInsn, analyze_desc_ur_policies
 
 _DIRECT_GPR_RE = re.compile(r"^[+-|!]*R(\d+)\b")
@@ -18,11 +19,6 @@ _EX2_TAINT_PROP_OPS = frozenset({
 _EX2_TAINT_BARRIER_OPS = frozenset({
     "SHFL", "REDUX", "CREDUX", "BAR", "BSYNC", "WARPSYNC",
     "LDS", "STS", "LDG", "STG", "LDTM", "STTM",
-})
-_UDP_CONSUMER_OPS = frozenset({
-    "UMOV", "UIADD3", "UIMAD", "ULOP3", "USHF", "ULEA", "UISETP", "UFSETP",
-    "UPLOP3", "UFLO", "UPOPC", "USEL", "UPRMT", "USGXT", "UFFMA", "UFMUL", "UFADD",
-    "LDCU", "ULDC", "BRXU", "JMXU", "VOTEU",
 })
 
 
@@ -925,13 +921,18 @@ def rule_s103_008_icache_32kb(ctx: AuditContext) -> list[AuditFinding]:
 
 
 def rule_s103_009_l2_policy_and_ltc256b(ctx: AuditContext) -> list[AuditFinding]:
-    """S103-009: B300 `LDG.*.LTC256B` over-fetch & bare `LDG.E.{NA,LU,EF}.128` 1-way `.EF` demotion (#021)."""
+    """S103-009: B300 `LDG.*.LTC256B` over-fetch & bare `LDG.E.{NA,LU,CS}` HBM3e spill cliffs (#021, #028)."""
     k = ctx.kernel
     if not k.insns:
         return []
 
     cfg = ctx.laws.get("s103_009", {})
     widths = {str(w).upper() for w in cfg.get("bare_widths", ["64", "128"])}
+    na_energy_mult = float(cfg.get("na_energy_multiplier", 3.44))
+    na_memutil_pct = float(cfg.get("na_memutil_pct", 63.7))
+    cs_energy_mult = float(cfg.get("cs_energy_multiplier", 2.28))
+    cs_memutil_pct = float(cfg.get("cs_memutil_pct", 41.1))
+    desc_rescue_pct = float(cfg.get("desc_16f_energy_reduction_pct", -68.1))
 
     valid_policies, swapped_policies = analyze_desc_ur_policies(k)
     rescued_desc_urs = {
@@ -1014,19 +1015,24 @@ def rule_s103_009_l2_policy_and_ltc256b(ctx: AuditContext) -> list[AuditFinding]
             )
         )
 
-    # 3. Bare LDG.E.{NA,LU}.{64,128} (and bare EF) silent 1-way .EF demotion without desc[UR] / .ENL2
+    # 3. Bare LDG.E.{NA,LU}.{64,128} silent 1-way .EF demotion (3.44x, 63.7% MemUtil)
+    #    and bare LDG.E.CS (2.28x, 41.1% MemUtil) HBM3e spill cliffs without desc[UR] / .ENL2
     bare_na_lu_idxs: list[int] = []
+    bare_cs_idxs: list[int] = []
     for ins in k.insns:
-        if ins.base_op.upper() != "LDG" or not ins.has_modifier("E"):
+        if ins.guard == "@!PT" or ins.base_op.upper() != "LDG" or not ins.has_modifier("E"):
             continue
         if ins.has_modifier("ENL2"):
+            continue
+        d_ur = _extract_desc_ur(ins)
+        if d_ur is not None and d_ur in rescued_desc_urs:
+            continue
+        if ins.has_modifier("CS"):
+            bare_cs_idxs.append(ins.idx)
             continue
         if not (ins.has_modifier("NA") or ins.has_modifier("LU")):
             continue
         if not any(ins.has_modifier(w) for w in widths):
-            continue
-        d_ur = _extract_desc_ur(ins)
-        if d_ur is not None and d_ur in rescued_desc_urs:
             continue
         bare_na_lu_idxs.append(ins.idx)
 
@@ -1039,19 +1045,51 @@ def rule_s103_009_l2_policy_and_ltc256b(ctx: AuditContext) -> list[AuditFinding]
                 kernel=k.name,
                 window=(bare_na_lu_idxs[0], bare_na_lu_idxs[-1] + 1),
                 insn_indices=bare_na_lu_idxs,
-                title="Bare LDG.E.{NA,LU}.{64,128} Silent 1-Way .EF L2 Demotion",
+                title="Bare LDG.E.{NA,LU}.{64,128} Silent 1-Way .EF L2 Demotion (3.44x Energy Cliff)",
                 detail=(
                     f"{len(bare_na_lu_idxs)} bare LDG.E.{{NA,LU}}.{{64,128}} load(s) omit .ENL2 "
                     "and lack an explicit desc[UR] L2 policy (URk=URZ, URk+1=0x16f00000/0x14f00000). "
-                    "On B300, bare .v4 .NA/.LU silently confines L2 fills to a single 1/16-way .EF "
-                    "partition (58-62% retention); rescue with desc[0x16f00000/0x14f00000], .v8 "
-                    "(LDG.E.NA.ENL2.256), or cudaAccessPolicyWindow (Note #021)."
+                    f"On B300, bare .v4 .NA/.LU silently confines L2 fills to a 1/16-way .EF "
+                    f"partition ({na_memutil_pct:.1f}% HBM3e MemUtil, {na_energy_mult:.2f}x energy); "
+                    f"rescuing with desc[0x16f00000] restores 0.0% MemUtil ({desc_rescue_pct:.1f}% "
+                    "energy, 2.72x BW, 100% L2 retention; Notes #021, #028)."
                 ),
-                estimated_impact="59.8% -> 100% L2 retention on reused gathers",
+                estimated_impact=f"{desc_rescue_pct:.1f}% energy / 2.72x BW via desc[0x16f00000]",
                 recommended_pass="rewrite:l2-policy --evict-normal",
                 metadata={
                     "kind": "bare_ldg_na_lu_1way_ef",
                     "count": len(bare_na_lu_idxs),
+                    "energy_multiplier": na_energy_mult,
+                    "hbm3e_memutil_pct": na_memutil_pct,
+                    "rescued_desc_urs": sorted(rescued_desc_urs),
+                },
+            )
+        )
+
+    if bare_cs_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="S103-009",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(bare_cs_idxs[0], bare_cs_idxs[-1] + 1),
+                insn_indices=bare_cs_idxs,
+                title="Bare LDG.E.CS HBM3e Energy Spill Cliff (2.28x pJ/B, 41.1% MemUtil)",
+                detail=(
+                    f"{len(bare_cs_idxs)} bare LDG.E.CS load(s) omit .ENL2 and lack an explicit "
+                    "rescue desc[UR] L2 policy (URk=URZ, URk+1=0x16f00000). On B300 (RD8 Front S "
+                    f"C10 / Note #028), bare LDG.E.CS spills to HBM3e ({cs_memutil_pct:.1f}% "
+                    f"MemUtil, {cs_energy_mult:.2f}x dynamic energy vs L2-resident loads); attach "
+                    "desc[0x16f00000] (evict-normal) for L2-reused tensors."
+                ),
+                estimated_impact=f"{cs_energy_mult:.2f}x HBM3e energy spill ({cs_memutil_pct:.1f}% MemUtil)",
+                recommended_pass="rewrite:l2-policy --evict-normal",
+                metadata={
+                    "kind": "bare_ldg_cs_hbm3e_spill",
+                    "count": len(bare_cs_idxs),
+                    "energy_multiplier": cs_energy_mult,
+                    "hbm3e_memutil_pct": cs_memutil_pct,
                     "rescued_desc_urs": sorted(rescued_desc_urs),
                 },
             )
@@ -1151,7 +1189,7 @@ def rule_s103_010_ex2_rcp_to_tanh(ctx: AuditContext) -> list[AuditFinding]:
 
 
 def rule_s103_011_redux_and_r2ur_hazard(ctx: AuditContext) -> list[AuditFinding]:
-    """S103-011: B300 `R2UR` `<8c/10c` stall hazard (ignores `W0/B0`, #020) & `REDUX` vs `CREDUX` (#023)."""
+    """S103-011: B300 `R2UR` `<8c/10c/12c(Y=0)` stall hazard (ignores `W0/B0`, #020/#028) & `REDUX` vs `CREDUX` (#023)."""
     k = ctx.kernel
     if not k.insns:
         return []
@@ -1159,53 +1197,20 @@ def rule_s103_011_redux_and_r2ur_hazard(ctx: AuditContext) -> list[AuditFinding]
     cfg = ctx.laws.get("s103_011", {})
     r2ur_udp_floor = int(cfg.get("r2ur_udp_floor", 8))
     r2ur_vec_floor = int(cfg.get("r2ur_vec_floor", 10))
+    r2ur_stage0_floor = int(cfg.get("r2ur_stage0_floor", 12))
 
     findings: list[AuditFinding] = []
 
-    # 1. R2UR fixed-latency hazard (ignores hardware scoreboards W0/B0! Note #020)
-    r2ur_hazards: list[dict[str, Any]] = []
-    r2ur_idxs: list[int] = []
-    for blk in k.blocks:
-        for i in range(blk.start, blk.end):
-            ins = k.insns[i]
-            if ins.base_op.upper() != "R2UR" or ins.ctrl is None:
-                continue
-            dst_u = set(ins.dst_ugprs())
-            if not dst_u:
-                continue
-
-            acc_cycles = 0
-            for j in range(i + 1, blk.end):
-                prev = k.insns[j - 1]
-                acc_cycles += prev.ctrl.stall if prev.ctrl is not None else 1
-                if acc_cycles >= max(r2ur_udp_floor, r2ur_vec_floor):
-                    break
-                cons = k.insns[j]
-                if dst_u & set(cons.src_ugprs()):
-                    cons_op = cons.base_op.upper()
-                    is_udp = cons_op in _UDP_CONSUMER_OPS
-                    req = r2ur_udp_floor if is_udp else r2ur_vec_floor
-                    if acc_cycles < req:
-                        relied_sb = ins.ctrl.write_bar is not None
-                        r2ur_hazards.append({
-                            "r2ur_idx": i,
-                            "consumer_idx": j,
-                            "consumer_op": cons.opcode_full,
-                            "consumer_kind": "udp" if is_udp else "vector",
-                            "have_cycles": acc_cycles,
-                            "required_cycles": req,
-                            "relied_on_scoreboard": relied_sb,
-                            "write_bar": ins.ctrl.write_bar,
-                        })
-                        r2ur_idxs.extend([i, j])
-                    break
-                # Stop if destination UR is overwritten before any read
-                if dst_u <= set(cons.dst_ugprs()):
-                    break
-
+    # 1. R2UR fixed-latency hazard across all 3 tiers (ignores W0/B0! Note #020 + RD8 Front U C11)
+    r2ur_hazards, idxs = analyze_r2ur_hazards(
+        k,
+        udp_floor=r2ur_udp_floor,
+        vec_floor=r2ur_vec_floor,
+        stage0_floor=r2ur_stage0_floor,
+    )
     if r2ur_hazards:
-        idxs = sorted(set(r2ur_idxs))
         sb_cnt = sum(1 for h in r2ur_hazards if h["relied_on_scoreboard"])
+        stage0_cnt = sum(1 for h in r2ur_hazards if h["consumer_kind"] == "stage0")
         findings.append(
             AuditFinding(
                 rule_id="S103-011",
@@ -1214,19 +1219,21 @@ def rule_s103_011_redux_and_r2ur_hazard(ctx: AuditContext) -> list[AuditFinding]
                 kernel=k.name,
                 window=(idxs[0], idxs[-1] + 1),
                 insn_indices=idxs,
-                title="B300 R2UR <8c/10c Fixed-Latency Hazard (Ignores W0/B0 Scoreboard)",
+                title="B300 R2UR <8c/10c/12c(Y=0) Fixed-Latency Hazard (Ignores W0/B0 Scoreboard)",
                 detail=(
                     f"{len(r2ur_hazards)} R2UR -> consumer edge(s) violate Blackwell's fixed-latency "
-                    f"R2UR floor ({r2ur_udp_floor}c UDP / {r2ur_vec_floor}c Vector; {sb_cnt} site(s) "
-                    "set W-barrier expecting interlock). Hardware scoreboards W0/B0 DO NOT interlock "
-                    "R2UR on B300/SM120 — consumers read STALE UR data unless explicit stall >= 8c "
-                    "(UDP) or >= 10c (Vector) is scheduled (Note #020)."
+                    f"R2UR floor ({r2ur_udp_floor}c UDP / {r2ur_vec_floor}c Vector / "
+                    f"{r2ur_stage0_floor}c with Y=0 for Tier-3 Stage-0 LDCU/LDS/LDG desc[UR]/"
+                    f"ARRIVES/UTCHMMA; stage0={stage0_cnt}, {sb_cnt} site(s) set W-barrier expecting "
+                    "interlock). Hardware scoreboards W0/B0 DO NOT interlock R2UR on B300/SM120, "
+                    "and Y=1 fails all stalls on Stage-0 consumers (Notes #020, #028)."
                 ),
                 estimated_impact="Correctness / silent stale UR corruption",
                 recommended_pass="tune",
                 metadata={
                     "kind": "r2ur_stall_hazard",
                     "hazard_count": len(r2ur_hazards),
+                    "stage0_hazard_count": stage0_cnt,
                     "hazards": r2ur_hazards[:32],
                 },
             )

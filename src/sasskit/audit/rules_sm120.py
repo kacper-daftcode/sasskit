@@ -1,4 +1,4 @@
-"""SM120 (GB202 / RTX 5090 / PRO 6000) silicon-law audit rules S120-001 through S120-006."""
+"""SM120 (GB202 / RTX 5090 / PRO 6000) silicon-law audit rules S120-001 through S120-007."""
 
 from __future__ import annotations
 
@@ -548,7 +548,9 @@ def rule_s120_006_shfl_ffma_yield_lockin(ctx: AuditContext) -> list[AuditFinding
                         f"{len(shfl_idxs)} co-resident SHFL collective op(s). On SM120, greedy "
                         "NO-YIELD FFMA warps monopolize the SMSP issue slot and starve SHFL warps "
                         "(16w eta=1.00); clearing bit 45 (yield=0) recovers eta=1.86-1.92 "
-                        "(-45.9%..-47.8% wall time at +0.40% solo, Note #023)."
+                        "(-45.9%..-47.8% wall time in W>=8 split-warp context; note RD8 Front T C9 "
+                        "[Y=0, S01] enforces a 2.000c per-warp floor that regresses solo FFMA -50% "
+                        "at W<=4 and interleaved FFMA||UDP -15..-35%, Notes #023, #028)."
                     ),
                     estimated_impact="-45.9%..-47.8% wall time (eta 1.00 -> 1.86-1.92)",
                     recommended_pass="rewrite:sm120-shfl-ffma-y0",
@@ -601,6 +603,65 @@ def rule_s120_006_shfl_ffma_yield_lockin(ctx: AuditContext) -> list[AuditFinding
     return findings
 
 
+def rule_s120_007_stg_cs_ef_gddr7_spill(ctx: AuditContext) -> list[AuditFinding]:
+    """S120-007: SM120 `STG.E.{CS,EF}` GDDR7 Writeback Spill Cliff (`2.35x` `pJ/B`, `39.0%` MemUtil, #028)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("s120_007", {})
+    energy_mult = float(cfg.get("energy_multiplier", 2.35))
+    memutil_pct = float(cfg.get("gddr7_memutil_pct", 39.0))
+    min_stores = int(cfg.get("min_stores", 1))
+
+    cs_idxs: list[int] = []
+    ef_idxs: list[int] = []
+    for ins in k.insns:
+        if ins.guard == "@!PT" or ins.base_op.upper() != "STG":
+            continue
+        if ins.has_modifier("CS"):
+            cs_idxs.append(ins.idx)
+        elif ins.has_modifier("EF"):
+            ef_idxs.append(ins.idx)
+
+    bad_idxs = sorted(set(cs_idxs + ef_idxs))
+    if len(bad_idxs) < min_stores:
+        return []
+
+    in_loop = any(k.loop_of(i) is not None for i in bad_idxs)
+    severity = "high" if (in_loop or len(bad_idxs) >= 4) else "medium"
+    return [
+        AuditFinding(
+            rule_id="S120-007",
+            severity=severity,
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(bad_idxs[0], bad_idxs[-1] + 1),
+            insn_indices=bad_idxs,
+            title="SM120 STG.E.{CS,EF} GDDR7 Writeback Spill Cliff (2.35x Dynamic pJ/B)",
+            detail=(
+                f"{len(bad_idxs)} SM120 STG.E.{{CS,EF}} store(s) detected (EF={len(ef_idxs)}, "
+                f"CS={len(cs_idxs)}). On SM120 (RD8 Front S C10 / Note #028), STG.E.CS / "
+                f"STG.E.EF forces immediate GDDR7 writeback ({memutil_pct:.1f}% GDDR7 MemUtil) "
+                f"at {energy_mult:.2f}x dynamic pJ/B (70,557 vs 30,012 pJ for plain STG.E or "
+                "STG.E.WT at <= 0.9% MemUtil). Use plain STG.E or STG.E.WT for L2-hot/reused "
+                "outputs."
+            ),
+            estimated_impact=f"{energy_mult:.2f}x dynamic store energy ({memutil_pct:.1f}% GDDR7 MemUtil spill)",
+            recommended_pass=None,
+            metadata={
+                "kind": "stg_cs_ef_gddr7_spill",
+                "count": len(bad_idxs),
+                "ef_count": len(ef_idxs),
+                "cs_count": len(cs_idxs),
+                "in_loop": in_loop,
+                "energy_multiplier": energy_mult,
+                "gddr7_memutil_pct": memutil_pct,
+            },
+        )
+    ]
+
+
 SM120_RULES = (
     ("S120-001", rule_s120_001_port_b_overload),
     ("S120-002", rule_s120_002_missing_enl2),
@@ -608,4 +669,5 @@ SM120_RULES = (
     ("S120-004", rule_s120_004_hmma_yield_polarization),
     ("S120-005", rule_s120_005_icache_cliff),
     ("S120-006", rule_s120_006_shfl_ffma_yield_lockin),
+    ("S120-007", rule_s120_007_stg_cs_ef_gddr7_spill),
 )

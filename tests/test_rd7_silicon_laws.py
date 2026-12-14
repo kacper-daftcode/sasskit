@@ -570,7 +570,8 @@ def test_mov_pipe_flip_floors_toml_lookup_and_com_003() -> None:
     l120 = load_laws("sm_120")
     assert l103["common"]["mov_to_ffma_floor"] == 5
     assert l103["common"]["mov_to_iadd3_floor"] == 4
-    assert l120["common"]["mov_to_ffma_floor"] == 4
+    # RD8 (Front T binding W=32 SM120 floor): MOV -> FFMA rises 4c (W=1) -> 5c (W=32) on SM120!
+    assert l120["common"]["mov_to_ffma_floor"] == 5
     assert l120["common"]["mov_to_iadd3_floor"] == 5
 
     # Direct _lookup_floor check (offline dep_table=None)
@@ -588,7 +589,8 @@ def test_mov_pipe_flip_floors_toml_lookup_and_com_003() -> None:
     idx120 = _build_dep_lookup(None, l120["common"])
     assert _lookup_floor(idx103, k_pair.insns[0], k_pair.insns[1], "data") == 5
     assert _lookup_floor(idx103, k_pair.insns[0], k_pair.insns[2], "data") == 4
-    assert _lookup_floor(idx120, k_pair.insns[0], k_pair.insns[1], "data") == 4
+    # RD8: SM120 binding W=32 MOV -> FFMA floor is 5c (was 4c at W=1 in RD7)
+    assert _lookup_floor(idx120, k_pair.insns[0], k_pair.insns[1], "data") == 5
     assert _lookup_floor(idx120, k_pair.insns[0], k_pair.insns[2], "data") == 5
 
     engine = _offline_engine(rules={"COM-003"})
@@ -607,8 +609,12 @@ def test_mov_pipe_flip_floors_toml_lookup_and_com_003() -> None:
     assert rep_b300_bad.findings[0].metadata["kind"] == "mov_pipe_flip_raw_hazard"
     assert rep_b300_bad.findings[0].metadata["hazards"][0]["required_cycles"] == 5
 
-    # Same kernel on SM120: MOV -> FFMA at S04 is LEGAL (4c floor) -> 0 findings!
-    assert engine.audit_sass(b300_bad_s04, arch="sm_120").findings == []
+    # RD8 (Front T W=32 binding floor): Same MOV -> FFMA S04 on SM120 ALSO violates 5c -> CRITICAL!
+    rep_s120_ffma_bad = engine.audit_sass(b300_bad_s04, arch="sm_120")
+    assert len(rep_s120_ffma_bad.findings) == 1
+    assert rep_s120_ffma_bad.findings[0].severity == "critical"
+    assert rep_s120_ffma_bad.findings[0].metadata["kind"] == "mov_pipe_flip_raw_hazard"
+    assert rep_s120_ffma_bad.findings[0].metadata["hazards"][0]["required_cycles"] == 5
 
     # B300 clean: 5x MOV -> FFMA at S05 must NOT be false-flagged as over-stalled (floor=5c)!
     b300_legal_s05 = """
@@ -883,8 +889,9 @@ L_k:
     assert ws_path in cand_dirs and root_ws_path in cand_dirs
     assert cand_dirs.index(ws_path) < cand_dirs.index(root_ws_path)
 
-    # SK-P2-1: ldtm_16x256b_cliff updated to 2.78x & 31-rule docstring
+    # SK-P2-1: ldtm_16x256b_cliff updated to 2.78x & 35-rule RD1-RD8 engine docstring
+    # (RD8 added COM-014..COM-016 + S120-007 on top of RD7's 31 rules)
     l103 = load_laws("sm_103a")
     assert l103["s103_004"]["ldtm_16x256b_cliff"] == pytest.approx(2.78)
-    assert "31 Blackwell" in (AuditEngine.__doc__ or "")
-    assert "RD1-RD7" in (AuditEngine.__doc__ or "")
+    assert "35 Blackwell" in (AuditEngine.__doc__ or "")
+    assert "RD1-RD8" in (AuditEngine.__doc__ or "")

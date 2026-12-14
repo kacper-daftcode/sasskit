@@ -35,20 +35,26 @@ default_guard_floor = 13
 default_uguard_floor = 10
 default_pred_operand_floor = 4
 default_uniform_floor = 6
-# MOV pipe-placement flip (#024): FP32 pipe on SM120 (4c -> FFMA, 5c -> IADD3;
-# multi-warp safe alongside dep_latency_sm120.json where MOV->FADD/FMUL stay 5c)
-mov_to_ffma_floor = 4
+# MOV pipe-placement flip (#024) + RD8 binding W=32 SM120 floor (Front T):
+# At W=1 SM120 MOV->FFMA passes at 4c, but at max occupancy W=32 SM120 MOV -> ALU
+# (FFMA/FADD/FMUL/IADD3) requires >= 5c (binding safety floor alongside dep_latency_sm120.json).
+mov_to_ffma_floor = 5
 mov_to_iadd3_floor = 5
 
-# COM-004: Dead / Missing .reuse (#011) & Universal Zero-Write-Snoop RFC (#024)
+# COM-004: Dead / Missing .reuse (#011) & Universal Zero-Write-Snoop RFC (#024, RD8 #028)
 reuse_window_insns = 6
 reuse_min_opportunities = 3
 rfc_bypass_close_cycles = 6
 
-# COM-009..COM-013: RD7 Fence, Reduction, IMAD.WIDE & 128b Quad URF Laws (#024, #025)
+# COM-009..COM-016: RD7/RD8 Fence, Reduction, IMAD.WIDE, 128b Quad URF & Scoreboard Laws (#024, #025, #028)
 fence_proxy_alias_max_gap = 2
 imad_wide_min_conflicts = 1
 urf_quad_min_quads = 2
+depbar_min_stall = 4             # RD8 Front T C8: unconditional S>=4 for BOTH Y=0 and Y=1 (W=32)
+sb_max_consecutive_writes = 54   # RD8 Front T C4: 6 x 54 (0x36) HW scoreboard capacity
+r2ur_udp_floor = 8               # RD8 Front U C11: Tier-1 UDP >= 8c
+r2ur_vec_floor = 10              # RD8 Front U C11: Tier-2 Vector/UMOV >= 10c
+r2ur_stage0_floor = 12           # RD8 Front U C11: Tier-3 Stage-0 >= 12c AND Y=0 (Y=1 fails all)
 
 # COM-005: Scoreboard Pressure / Phantom RB / Barrier Starvation
 sb_phantom_lds_threshold = 1
@@ -99,10 +105,17 @@ insn_size_bytes = 16
 icache_cliff_insns = 8192
 
 [s120_006]
-# Split-warp SHFL || FFMA Greedy Lock-In (hi[45]=1 NO-YIELD -> yield=0 cure, #023)
+# Split-warp SHFL || FFMA Greedy Lock-In (hi[45]=1 NO-YIELD -> yield=0 cure, #023, RD8 Front T C9)
 min_ffma_y1 = 4
 min_shfl_ops = 1
 eta_before = 1.00
 eta_after_y0_s1 = 1.86
 eta_after_y0_s2 = 1.92
 wall_reduction_pct = 45.9
+
+[s120_007]
+# SM120 STG.E.{CS,EF} GDDR7 Writeback Spill Cliff (RD8 Front S C10 / Note #028)
+# Forces 39.0% GDDR7 MemUtil & 2.35x dynamic pJ/B (70,557 vs 30,012 pJ for plain STG.E / STG.E.WT)
+energy_multiplier = 2.35
+gddr7_memutil_pct = 39.0
+min_stores = 1

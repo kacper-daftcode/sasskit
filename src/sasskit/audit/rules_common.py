@@ -1,4 +1,4 @@
-"""Common silicon-law audit rules COM-001 through COM-013 (all Blackwell targets)."""
+"""Common silicon-law audit rules COM-001 through COM-016 (all Blackwell targets)."""
 
 from __future__ import annotations
 
@@ -42,10 +42,52 @@ _BAR_DEFER_BLOCKING_FENCE_OPS = frozenset({
 })
 
 _TIMER_SR_RE = re.compile(r"\bSR_(?:CLOCK|GLOBALTIMER)(?:LO|HI)?\b", re.IGNORECASE)
+_S2UR_NONUNIFORM_SR_RE = re.compile(
+    r"\b(?:SR_TID(?:\.[XYZ])?|SR_LANEID|SR_VIRTID)\b", re.IGNORECASE
+)
+_SB_TOKEN_RE = re.compile(r"^SB([0-5])$", re.IGNORECASE)
+_SMEM_DEST_RE = re.compile(
+    r"\[\s*([^\]+\-]+?)\s*(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))?\s*\]"
+)
+_DESC_PAIR_UR_RE = re.compile(
+    r"(?:g|i)?desc\[\s*UR(\d+)\s*\]|tmem\[\s*UR(\d+)\s*\]", re.IGNORECASE
+)
+_GPR_TOKEN_RE = re.compile(r"\bR(\d+)\b")
+_UGPR_TOKEN_RE = re.compile(r"\bUR(\d+)\b")
 _DIRECT_GPR_RE = re.compile(r"^[+-|!~]*R(\d+)\b")
 _DIRECT_UGPR_RE = re.compile(r"^[+-|!~]*UR(\d+)\b")
 _BRACKET_GPR_RE = re.compile(r"\[[^\]]*\bR(\d+)\b")
 _REUSE_TOKEN_RE = re.compile(r"\.reuse\b", re.IGNORECASE)
+
+# RD8 Front U C11: 3-tier R2UR consumer classification (universal SM120 == B300)
+# Tier-3 Stage-0 consumers require >= 12c AND Y=0 (Y=1 fails all stalls)
+_R2UR_STAGE0_CONSUMER_OPS = frozenset({
+    "LDCU", "ULDC", "LDC",
+    "LDS", "LDSM", "STS", "STSM",
+    "LDG", "LDGSTS", "STG", "LDL", "STL", "LD", "ST",
+    "ATOMG", "REDG", "ATOMS", "REDS",
+    "ARRIVES", "SYNCS",
+    "UTCHMMA", "UTCQMMA", "UTCOMMA",
+    "UTMALDG", "UTMASTG", "UTCCP", "UTCBAR",
+    "LDTM", "STTM",
+})
+# Tier-1 UDP consumers require >= 8c (UMOV & vector ops fall into Tier-2 >= 10c)
+_R2UR_UDP_CONSUMER_OPS = frozenset({
+    "UIADD3", "UIMAD", "ULOP3", "USHF", "ULEA", "UISETP", "UFSETP",
+    "UPLOP3", "UFLO", "UPOPC", "USEL", "UPRMT", "USGXT", "UFFMA",
+    "UFMUL", "UFADD", "UIMNMX", "UVIMNMX", "UFMNMX", "UVIADD",
+    "UIADD", "UBREV", "UF2FP", "UFSEL", "BRXU", "JMXU", "VOTEU",
+})
+
+# RD8 Front T C7: MIO FIFO ops that can stall a subsequent bare LDS address read post-FIFO
+_SLOW_MIO_FIFO_OPS = frozenset({
+    "STG", "STS", "STL", "ST", "STSM",
+    "LDG", "LDL", "LD", "LDGSTS",
+    "SHFL", "ATOM", "ATOMG", "ATOMS", "RED", "REDG", "REDS",
+})
+_MIO_FIFO_OPS = _SLOW_MIO_FIFO_OPS | frozenset({
+    "LDS", "LDSM", "MUFU", "I2F", "F2I", "F2F", "FLO", "POPC",
+})
 
 # Unary 1-source scalar ops whose single source GPR is encoded in hardware slot 1 (src1)
 _UNARY_SLOT1_OPS = frozenset({"MOV", "MUFU", "I2F", "F2I", "F2F", "FLO", "POPC", "IABS"})
@@ -367,8 +409,8 @@ def _lookup_floor(
             return 1
         return dep_idx["pair_data"].get((p, c), defaults["uniform"])
 
-    # RD7 #024: Explicit MOV pipe-placement flip (B300: MOV->FFMA=5c, MOV->IADD3=4c;
-    # SM120: MOV->FFMA=4c, MOV->IADD3=5c) overrides missing dep_latency cells.
+    # RD7 #024 + RD8 Front T binding W=32 floor: Explicit MOV pipe-placement floor
+    # (B300: MOV->FFMA=5c, MOV->IADD3=4c; SM120: MOV->FFMA=5c @ W=32, MOV->IADD3=5c)
     if p == "MOV" and c in dep_idx.get("mov_pipe_flip", {}):
         return int(dep_idx["mov_pipe_flip"][c])
 
@@ -420,9 +462,9 @@ def rule_com_003_overstalled_alu(ctx: AuditContext) -> list[AuditFinding]:
 
     findings: list[AuditFinding] = []
 
-    # (a) RD7 #024: MOV pipe-placement flip RAW under-stall hazard
+    # (a) RD7 #024 + RD8 W=32: MOV pipe-placement RAW under-stall hazard
     #     B300:  MOV -> FFMA/FFMA2 requires >= 5c (INT32 pipe), MOV -> IADD3 >= 4c
-    #     SM120: MOV -> IADD3 requires >= 5c (FP32 pipe), MOV -> FFMA/FFMA2 >= 4c
+    #     SM120: MOV -> IADD3 requires >= 5c, MOV -> FFMA/FFMA2 >= 5c (binding W=32 floor)
     if mov_flip:
         mov_hazards: list[dict[str, Any]] = []
         mov_indices: list[int] = []
@@ -784,16 +826,24 @@ def analyze_rfc_zero_write_snoop(
     bypass_close_cycles: int = 6,
     overrides: dict[int, tuple[ControlWord | None, tuple[str, ...]]] | None = None,
     only_block_ids: set[int] | None = None,
+    include_pred_d8: bool = False,
 ) -> list[dict[str, Any]]:
     """Per-basic-block 6-entry ``(slot in {0,1,2} x bank in {0,1})`` zero-write-snoop RFC verifier.
 
-    Models Note #024 certified Blackwell RFC silicon behavior across ALL execution pipes:
+    Models Note #024 + RD8 Front U C1-C4 certified Blackwell RFC silicon behavior across ALL pipes:
     - ``.reuse`` with ``Y=1`` (``hi[45]=1``) caches ``(slot, r%2) -> (r, insn_idx, dirty_by=None)``.
     - ANY instruction writing ``r`` marks matching RFC entries ``dirty_by`` (ZERO write-snooping,
       including self-overwrite ``FFMA R16, R16.reuse, ...``).
     - A subsequent read of ``r' != r`` with ``r'%2 == r%2`` on the same ``slot`` evicts ``(slot, bank)``;
       a non-reuse read of ``r`` on ``slot`` clears the valid bit after reading.
-    - ANY ``Y=0`` (``hi[45]=0``) instruction unconditionally flushes ALL 6 RFC entries (even at ``W=1``).
+    - ANY ``Y=0`` (``hi[45]=0``) instruction unconditionally flushes ALL 6 RFC entries (even at ``W=1``
+      and even on predicated-off ``@!P`` / ``@!PT`` instructions).
+    - Predicated RFC state machine (RD8 Front U C1-C4, ``SM120 == B300``):
+      ``0/32`` active lanes (``@!P``) do NOT allocate ``.reuse`` and evict their own ``(slot, bank)``
+      even when carrying ``.reuse`` (``rt_d8_off_reuse = 0/32``); ``>= 1/32`` active lanes allocate
+      all 32 lanes and still poison active lanes even at ``W=32`` via GTO stickiness across ``:Y:S01``.
+      When ``include_pred_d8=True``, emits ``d8_predicated_reuse_eviction`` warnings for conditionally
+      predicated ``@P``/``@!P`` instructions carrying ``.reuse``.
     - Reading a ``dirty`` entry at ``elapsed >= bypass_close_cycles`` (``S >= 6``) or after a
       variable-latency write/barrier, or self-overwriting ``.reuse``, emits a critical soundness hazard.
     """
@@ -910,6 +960,28 @@ def analyze_rfc_zero_write_snoop(
                     if not is_cond_guard:
                         rfc.pop(key, None)
 
+        # RD8 Front U C2 (rt_d8_off_reuse): conditionally predicated @P/@!P carrying .reuse
+        # clears (slot, bank) without allocating whenever 0/32 lanes are active.
+        if include_pred_d8 and allow_populate and is_cond_guard:
+            for slot, reg, is_reuse in src_slots:
+                if not is_reuse:
+                    continue
+                record({
+                    "kind": "d8_predicated_reuse_eviction",
+                    "cached_at": i,
+                    "dirty_by": i,
+                    "dirty_op": ins.opcode_full,
+                    "consumer_idx": i,
+                    "consumer_op": ins.opcode_full,
+                    "guard": ins.guard,
+                    "reg": f"R{reg}",
+                    "reg_num": reg,
+                    "slot": slot,
+                    "bank": reg % 2,
+                    "cycles_since_dirty": 0,
+                    "self_overwrite": False,
+                })
+
         # Populate RFC entries for .reuse operands when Y=1 (hi[45]=1)
         if allow_populate and has_y1:
             for slot, reg, is_reuse in src_slots:
@@ -1009,8 +1081,12 @@ def rule_com_004_reuse(ctx: AuditContext) -> list[AuditFinding]:
 
     findings: list[AuditFinding] = []
 
-    # (0) P0 Soundness (RD7 #024): Universal Zero-Write-Snoop 6-entry RFC Hazard
-    rfc_hazards = analyze_rfc_zero_write_snoop(k, bypass_close_cycles=bypass_close_cy)
+    # (0) P0 Soundness (RD7 #024) + RD8 Front U C2 predicated d8 .reuse eviction warning
+    all_rfc = analyze_rfc_zero_write_snoop(
+        k, bypass_close_cycles=bypass_close_cy, include_pred_d8=True
+    )
+    rfc_hazards = [h for h in all_rfc if h["kind"] != "d8_predicated_reuse_eviction"]
+    pred_d8_warnings = [h for h in all_rfc if h["kind"] == "d8_predicated_reuse_eviction"]
     if rfc_hazards:
         hz_idxs = sorted({
             idx
@@ -1048,6 +1124,37 @@ def rule_com_004_reuse(ctx: AuditContext) -> list[AuditFinding]:
                     "self_overwrite_count": self_ovw_cnt,
                     "bypass_close_cycles": bypass_close_cy,
                     "hazards": rfc_hazards[:32],
+                },
+            )
+        )
+
+    if pred_d8_warnings:
+        d8_idxs = sorted({int(w["cached_at"]) for w in pred_d8_warnings})
+        sample_d8 = pred_d8_warnings[0]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-004",
+                severity="medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(d8_idxs[0], d8_idxs[-1] + 1),
+                insn_indices=d8_idxs,
+                title="Predicated .reuse d8 RFC Eviction Warning (@P/@!P)",
+                detail=(
+                    f"{len(pred_d8_warnings)} conditionally predicated .reuse operand(s) across "
+                    f"{len(d8_idxs)} instruction(s) (e.g. {sample_d8.get('guard')} "
+                    f"{sample_d8['dirty_op']} {sample_d8['reg']} slot {sample_d8['slot']} "
+                    f"bank {sample_d8['bank']} at insn {sample_d8['cached_at']}). On Blackwell "
+                    "(SM120 == B300, RD8 Front U C2 rt_d8_off_reuse), 0/32 active lanes do NOT "
+                    "allocate .reuse and clear (slot, bank) in the RFC, breaking downstream .reuse "
+                    "chains, while >=1/32 lanes allocate all 32 lanes and still poison at W=32."
+                ),
+                estimated_impact="Broken .reuse cache chain when 0/32 lanes active",
+                recommended_pass="rewrite:reuse-inject",
+                metadata={
+                    "kind": "d8_predicated_reuse_eviction",
+                    "warning_count": len(pred_d8_warnings),
+                    "warnings": pred_d8_warnings[:32],
                 },
             )
         )
@@ -1557,6 +1664,52 @@ def rule_com_006_silent_traps(ctx: AuditContext) -> list[AuditFinding]:
                     "trap": "opaque_raw_insn",
                     "count": len(raw_idxs),
                     "sample_opcodes": sample_opcodes,
+                },
+            )
+        )
+
+    # 6. RD8 Front U C12: S2UR reading non-uniform special registers silently returns 0
+    s2ur_bad_sites: list[dict[str, Any]] = []
+    s2ur_bad_idxs: list[int] = []
+    for ins in k.insns:
+        if ins.base_op.upper() != "S2UR" or ins.guard == "@!PT":
+            continue
+        for op in ins.operands[1:]:
+            m_sr = _S2UR_NONUNIFORM_SR_RE.search(op)
+            if m_sr:
+                s2ur_bad_idxs.append(ins.idx)
+                s2ur_bad_sites.append({
+                    "idx": ins.idx,
+                    "opcode": ins.opcode_full,
+                    "dst": ins.operands[0] if ins.operands else "",
+                    "sr": m_sr.group(0).upper(),
+                })
+                break
+    if s2ur_bad_idxs:
+        srs = sorted({str(s["sr"]) for s in s2ur_bad_sites})
+        findings.append(
+            AuditFinding(
+                rule_id="COM-006",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(s2ur_bad_idxs[0], s2ur_bad_idxs[-1] + 1),
+                insn_indices=s2ur_bad_idxs,
+                title="S2UR Non-Uniform Special Register Silent-Zero Trap",
+                detail=(
+                    f"{len(s2ur_bad_idxs)} S2UR instruction(s) read thread-varying special "
+                    f"register(s) ({', '.join(srs)}). On BOTH SM120 and B300 (RD8 Front U C12), "
+                    "S2UR on SR_TID.{X,Y,Z}, SR_LANEID, or SR_VIRTID silently returns 0; use S2R "
+                    "for thread-varying SRs (S2UR is valid only for CTA/warp-uniform SRs such as "
+                    "SR_CTAID.*, SR_WARPID, SR_SMID, SR_CLOCKLO, SR_NTID.*)."
+                ),
+                estimated_impact="Correctness / silent zero value read",
+                recommended_pass=None,
+                metadata={
+                    "trap": "s2ur_nonuniform_sr_zero",
+                    "count": len(s2ur_bad_idxs),
+                    "special_regs": srs,
+                    "sites": s2ur_bad_sites[:32],
                 },
             )
         )
@@ -2438,6 +2591,807 @@ def rule_com_013_urf_128b_quad_conflict(ctx: AuditContext) -> list[AuditFinding]
     return findings
 
 
+# ---------------------------------------------------------------------------
+# RD8 (Note #028): Universal R2UR 8/10/12c(Y=0), Scoreboard Arm/DEPBAR.LE S>=4,
+# LDGSTS.E.BYPASS WAW, and Post-FIFO LDS_ADDR WAR Rules (COM-014..COM-016)
+# ---------------------------------------------------------------------------
+
+
+def _parse_depbar_le(ins: SassInsn) -> tuple[int, int] | None:
+    """Parse ``DEPBAR.LE SBx, imm`` -> ``(sb_index, imm)``."""
+    if ins.base_op.upper() != "DEPBAR" or len(ins.operands) < 2:
+        return None
+    m_sb = _SB_TOKEN_RE.match(ins.operands[0].strip())
+    if not m_sb:
+        return None
+    try:
+        imm = int(ins.operands[1].strip(), 0)
+    except ValueError:
+        return None
+    return (int(m_sb.group(1)), imm)
+
+
+def _consumer_read_ugprs(cons: SassInsn) -> set[int]:
+    """Return all UR indices read by ``cons``, expanding 64-bit ``desc[URk]``/``tmem[URk]`` pairs."""
+    urs = set(cons.src_ugprs())
+    for op in cons.operands:
+        for m in _DESC_PAIR_UR_RE.finditer(op):
+            u_str = m.group(1) or m.group(2)
+            if u_str is not None:
+                u = int(u_str)
+                if u < 255:
+                    urs.add(u)
+                if u + 1 < 255:
+                    urs.add(u + 1)
+        if ".64" in op:
+            for m in _UGPR_TOKEN_RE.finditer(op):
+                u = int(m.group(1))
+                if u < 255:
+                    urs.add(u)
+                if u + 1 < 255:
+                    urs.add(u + 1)
+    return urs
+
+
+def analyze_r2ur_hazards(
+    k: KernelIR,
+    *,
+    udp_floor: int = 8,
+    vec_floor: int = 10,
+    stage0_floor: int = 12,
+) -> tuple[list[dict[str, Any]], list[int]]:
+    """Detect Blackwell fixed-latency ``R2UR`` hazards across all 3 consumer tiers (SM120 == B300).
+
+    - Tier-1 UDP (``UIADD3``/``UIMAD``/``ULOP3``/``UISETP``/...): ``>= 8c``
+    - Tier-2 Vector / ``UMOV`` (``FFMA``/``IADD3``/``UMOV``/...): ``>= 10c``
+    - Tier-3 Stage-0 (``LDCU``/``LDS``/``LDG desc[UR]``/``ARRIVES``/``UTCHMMA``/...): ``>= 12c`` AND ``Y=0``
+      (``Y=1`` fails ALL stalls on Stage-0 consumers; RD8 Front U C11).
+
+    Hardware scoreboards ``W0/B0`` DO NOT interlock ``R2UR`` on Blackwell.
+    """
+    hazards: list[dict[str, Any]] = []
+    idxs: list[int] = []
+    blk_ranges = (
+        [(blk.start, blk.end) for blk in k.blocks]
+        if k.blocks
+        else [(0, len(k.insns))]
+    )
+
+    for b_start, b_end in blk_ranges:
+        for i in range(b_start, b_end):
+            ins = k.insns[i]
+            if ins.base_op.upper() != "R2UR" or ins.ctrl is None or ins.guard == "@!PT":
+                continue
+            dst_u = set(ins.dst_ugprs())
+            if not dst_u:
+                continue
+
+            acc_cycles = 0
+            saw_y0 = not ins.ctrl.yield_flag
+            for j in range(i + 1, b_end):
+                prev = k.insns[j - 1]
+                acc_cycles += prev.ctrl.stall if prev.ctrl is not None else 1
+                if prev.ctrl is not None and not prev.ctrl.yield_flag:
+                    saw_y0 = True
+                cons = k.insns[j]
+                if cons.guard == "@!PT":
+                    if acc_cycles >= stage0_floor and saw_y0:
+                        break
+                    continue
+
+                if dst_u & _consumer_read_ugprs(cons):
+                    cons_op = cons.base_op.upper()
+                    if cons_op in _R2UR_STAGE0_CONSUMER_OPS:
+                        tier = "stage0"
+                        req = stage0_floor
+                        req_y0 = True
+                    elif cons_op in _R2UR_UDP_CONSUMER_OPS:
+                        tier = "udp"
+                        req = udp_floor
+                        req_y0 = False
+                    else:
+                        tier = "vector"
+                        req = vec_floor
+                        req_y0 = False
+
+                    violated_cycles = acc_cycles < req
+                    violated_y0 = req_y0 and not saw_y0
+                    if violated_cycles or violated_y0:
+                        relied_sb = ins.ctrl.write_bar is not None
+                        hazards.append({
+                            "r2ur_idx": i,
+                            "consumer_idx": j,
+                            "consumer_op": cons.opcode_full,
+                            "consumer_kind": tier,
+                            "have_cycles": acc_cycles,
+                            "required_cycles": req,
+                            "require_y0": req_y0,
+                            "had_y0": saw_y0,
+                            "relied_on_scoreboard": relied_sb,
+                            "write_bar": ins.ctrl.write_bar,
+                        })
+                        idxs.extend([i, j])
+                    if tier == "stage0":
+                        break
+
+                # Stop if destination UR is unconditionally overwritten before read
+                cons_gp = cons.guard_pred()
+                is_uncond = cons_gp is None or cons_gp[0] in ("PT", "UPT")
+                if is_uncond and dst_u <= set(cons.dst_ugprs()):
+                    break
+                if acc_cycles >= stage0_floor and saw_y0:
+                    break
+
+    return hazards, sorted(set(idxs))
+
+
+def rule_com_014_scoreboard_arm_and_depbar(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-014: Universal `[Wx:Y:S01]->[Bx]`, `DEPBAR.LE S>=4`, `S2UR` `write_bar`, `>54` SBx, `R2UR` Stage-0 (#028)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("common", {})
+    depbar_min_stall = int(cfg.get("depbar_min_stall", 4))
+    sb_max_writes = int(cfg.get("sb_max_consecutive_writes", 54))
+    r2ur_udp_floor = int(cfg.get("r2ur_udp_floor", 8))
+    r2ur_vec_floor = int(cfg.get("r2ur_vec_floor", 10))
+    r2ur_stage0_floor = int(cfg.get("r2ur_stage0_floor", 12))
+
+    findings: list[AuditFinding] = []
+    blk_by_id = {blk.id: blk for blk in k.blocks}
+    blk_ranges = (
+        [(blk.start, blk.end, blk.succ) for blk in k.blocks]
+        if k.blocks
+        else [(0, len(k.insns), ())]
+    )
+
+    # (a) Universal Blackwell [Wx:Y:S01] -> [Bx] hazard (0% pass across S2UR/LDCU/S2R/LDS/LDG,
+    #     exempting LDGDEPBAR[Wx:Y:S01] -> DEPBAR.LE SBx)
+    arm_hazards: list[dict[str, Any]] = []
+    arm_idxs: list[int] = []
+    seen_arm_edges: set[tuple[int, int, str, int]] = set()
+    for b_start, b_end, b_succ in blk_ranges:
+        for i in range(b_start, b_end):
+            ins = k.insns[i]
+            if ins.guard == "@!PT" or ins.ctrl is None:
+                continue
+            if not (ins.ctrl.yield_flag and ins.ctrl.stall == 1):
+                continue
+            armed: list[tuple[str, int]] = []
+            if ins.ctrl.write_bar is not None:
+                armed.append(("W", ins.ctrl.write_bar))
+            if ins.ctrl.read_bar is not None:
+                armed.append(("R", ins.ctrl.read_bar))
+            if not armed:
+                continue
+
+            next_indices: list[int] = []
+            if i + 1 < b_end:
+                next_indices.append(i + 1)
+            else:
+                for sbid in b_succ:
+                    sblk = blk_by_id.get(sbid)
+                    if sblk is not None and sblk.start < sblk.end:
+                        next_indices.append(sblk.start)
+
+            prod_op = ins.base_op.upper()
+            for j in next_indices:
+                nxt = k.insns[j]
+                if nxt.ctrl is None or nxt.ctrl.wait_mask == 0:
+                    continue
+                # Exempt LDGDEPBAR[Wx:Y:S01] -> DEPBAR.LE SBx (async group tracking, RD8 Front T C8)
+                dep_parsed = _parse_depbar_le(nxt) if prod_op == "LDGDEPBAR" else None
+                for bar_kind, bar_num in armed:
+                    if dep_parsed is not None and dep_parsed[0] == bar_num:
+                        continue
+                    if nxt.ctrl.wait_mask & (1 << bar_num):
+                        edge_key = (i, j, bar_kind, bar_num)
+                        if edge_key not in seen_arm_edges:
+                            seen_arm_edges.add(edge_key)
+                            arm_hazards.append({
+                                "producer_idx": i,
+                                "consumer_idx": j,
+                                "producer_op": ins.opcode_full,
+                                "consumer_op": nxt.opcode_full,
+                                "bar_kind": bar_kind,
+                                "scoreboard": bar_num,
+                            })
+                            arm_idxs.extend([i, j])
+
+    if arm_hazards:
+        idxs = sorted(set(arm_idxs))
+        sample = arm_hazards[0]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-014",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="Universal Blackwell [Wx:Y:S01] -> [Bx] Scoreboard Arm Hazard",
+                detail=(
+                    f"{len(arm_hazards)} adjacent [Wx/Rx:Y:S01] -> [Bx] scoreboard hazard(s) "
+                    f"(e.g. insn {sample['producer_idx']} {sample['producer_op']} "
+                    f"[{sample['bar_kind']}{sample['scoreboard']}:Y:S01] -> insn "
+                    f"{sample['consumer_idx']} {sample['consumer_op']} [B{sample['scoreboard']}]). "
+                    "On BOTH SM120 and B300 at W=1 and W=32 (RD8 Front U C12 / Front T C8), "
+                    "[Wx:Y:S01] immediately followed by [Bx] fails 0.0% (100% silent corruption) "
+                    "across all variable-latency producers (S2UR/LDCU/S2R/LDS/LDG); use S01:- "
+                    "(Y=0) or >= S02:Y (exempting LDGDEPBAR -> DEPBAR.LE)."
+                ),
+                estimated_impact="Correctness / 100% silent scoreboard-arm corruption",
+                recommended_pass="tune",
+                metadata={
+                    "kind": "wx_y_s01_to_bx_hazard",
+                    "hazard_count": len(arm_hazards),
+                    "hazards": arm_hazards[:32],
+                },
+            )
+        )
+
+    # (b) Unconditional DEPBAR.LE S >= 4 (BOTH Y=0 AND Y=1; S03:Y corrupts 12.5-55% at W=32!)
+    bad_depbar_sites: list[dict[str, Any]] = []
+    bad_depbar_idxs: list[int] = []
+    for ins in k.insns:
+        if ins.guard == "@!PT" or ins.ctrl is None:
+            continue
+        if ins.base_op.upper() != "DEPBAR":
+            continue
+        if ins.ctrl.stall < depbar_min_stall:
+            parsed = _parse_depbar_le(ins)
+            bad_depbar_idxs.append(ins.idx)
+            bad_depbar_sites.append({
+                "idx": ins.idx,
+                "opcode": ins.opcode_full,
+                "stall": ins.ctrl.stall,
+                "yield_flag": ins.ctrl.yield_flag,
+                "required_stall": depbar_min_stall,
+                "scoreboard": parsed[0] if parsed is not None else None,
+                "threshold": parsed[1] if parsed is not None else None,
+            })
+
+    if bad_depbar_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="COM-014",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(bad_depbar_idxs[0], bad_depbar_idxs[-1] + 1),
+                insn_indices=bad_depbar_idxs,
+                title=f"DEPBAR.LE Stall Below Unconditional Floor (S < {depbar_min_stall})",
+                detail=(
+                    f"{len(bad_depbar_idxs)} DEPBAR instruction(s) use stall < {depbar_min_stall}. "
+                    "At max occupancy W=32 on BOTH SM120 and B300 (RD8 Front T C8), DEPBAR.LE at "
+                    "S03 with Y=1 silently corrupts 12.5%-48.8% (SM120) / 38.1%-55.0% (B300) of "
+                    "threads, and S01..S03 with Y=0 corrupts 100% even at W=1. Enforce stall >= 4 "
+                    "unconditionally for BOTH Y=0 and Y=1."
+                ),
+                estimated_impact="Correctness / 12.5%-55% silent corruption at W=32",
+                recommended_pass="tune",
+                metadata={
+                    "kind": "depbar_le_stall_below_4",
+                    "count": len(bad_depbar_idxs),
+                    "required_stall": depbar_min_stall,
+                    "sites": bad_depbar_sites[:32],
+                },
+            )
+        )
+
+    # (c) S2UR missing write_bar (variable-latency uniform SR read requires Wx -> Bx)
+    s2ur_no_wb_idxs: list[int] = [
+        ins.idx
+        for ins in k.insns
+        if ins.guard != "@!PT"
+        and ins.base_op.upper() == "S2UR"
+        and ins.ctrl is not None
+        and ins.ctrl.write_bar is None
+    ]
+    if s2ur_no_wb_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="COM-014",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(s2ur_no_wb_idxs[0], s2ur_no_wb_idxs[-1] + 1),
+                insn_indices=s2ur_no_wb_idxs,
+                title="Unbarriered S2UR Missing Write Scoreboard (write_bar is None)",
+                detail=(
+                    f"{len(s2ur_no_wb_idxs)} S2UR instruction(s) omit a write barrier (W-). "
+                    "On Blackwell (RD8 Front U C12), S2UR is a variable-latency read that requires "
+                    "an explicit write_bar (Wx) with S01:- or >= S02:Y before a downstream [Bx] wait."
+                ),
+                estimated_impact="Correctness / stale UR read on variable-latency S2UR",
+                recommended_pass="tune",
+                metadata={
+                    "kind": "s2ur_missing_write_bar",
+                    "count": len(s2ur_no_wb_idxs),
+                    "indices": s2ur_no_wb_idxs[:32],
+                },
+            )
+        )
+
+    # (d) > 54 (0x36) consecutive writes to a single SBx without wait (RD8 Front T C4)
+    overflow_sites: list[dict[str, Any]] = []
+    overflow_idxs: list[int] = []
+    for b_start, b_end, _b_succ in blk_ranges:
+        pending = [0] * 6
+        first_idx: list[int | None] = [None] * 6
+        max_seen = [0] * 6
+        overflow_at: list[int | None] = [None] * 6
+
+        for i in range(b_start, b_end):
+            ins = k.insns[i]
+            if ins.ctrl is None:
+                continue
+            # Waits drain BEFORE this instruction issues and increments write_bar
+            if ins.ctrl.wait_mask:
+                wm = ins.ctrl.wait_mask
+                for sb in range(6):
+                    if wm & (1 << sb):
+                        pending[sb] = 0
+                        first_idx[sb] = None
+            dep_parsed = _parse_depbar_le(ins)
+            if dep_parsed is not None and ins.guard != "@!PT":
+                dsb, dk = dep_parsed
+                if dk == 0:
+                    pending[dsb] = 0
+                    first_idx[dsb] = None
+                elif dk > 0:
+                    pending[dsb] = min(pending[dsb], dk)
+
+            if ins.guard == "@!PT":
+                continue
+            wb = ins.ctrl.write_bar
+            if wb is not None and 0 <= wb < 6:
+                if first_idx[wb] is None:
+                    first_idx[wb] = i
+                pending[wb] += 1
+                if pending[wb] > max_seen[wb]:
+                    max_seen[wb] = pending[wb]
+                if pending[wb] > sb_max_writes and overflow_at[wb] is None:
+                    overflow_at[wb] = i
+
+        for sb in range(6):
+            if max_seen[sb] > sb_max_writes:
+                ov_i = overflow_at[sb] if overflow_at[sb] is not None else b_start
+                overflow_sites.append({
+                    "scoreboard": sb,
+                    "max_consecutive_writes": max_seen[sb],
+                    "limit": sb_max_writes,
+                    "first_overflow_idx": ov_i,
+                    "block_range": [b_start, b_end],
+                })
+                overflow_idxs.append(ov_i)
+
+    if overflow_sites:
+        idxs = sorted(set(overflow_idxs))
+        worst = max(overflow_sites, key=lambda s: int(s["max_consecutive_writes"]))
+        findings.append(
+            AuditFinding(
+                rule_id="COM-014",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title=f"Scoreboard Saturation (> {sb_max_writes} / 0x36 Consecutive Writes to Single SBx)",
+                detail=(
+                    f"{len(overflow_sites)} scoreboard saturation event(s) exceed Blackwell's "
+                    f"6 x {sb_max_writes} (0x36) outstanding-op capacity (worst: SB{worst['scoreboard']} "
+                    f"accumulated {worst['max_consecutive_writes']} consecutive writes without wait). "
+                    "Exceeding 54 writes on a single SBx hits the hardware saturation cliff on BOTH "
+                    "SM120 and B300; stripe writes across W0..W5 or insert a barrier wait (RD8 Front T C4)."
+                ),
+                estimated_impact="Hardware scoreboard saturation stall cliff",
+                recommended_pass="tune",
+                metadata={
+                    "kind": "scoreboard_capacity_overflow",
+                    "limit": sb_max_writes,
+                    "site_count": len(overflow_sites),
+                    "sites": overflow_sites[:32],
+                },
+            )
+        )
+
+    # (e) Universal R2UR 8c(UDP) / 10c(Vec) / 12c(Y=0 Stage-0) fixed-latency hazard (SM120 & B300)
+    r2ur_hazards, r2ur_idxs = analyze_r2ur_hazards(
+        k,
+        udp_floor=r2ur_udp_floor,
+        vec_floor=r2ur_vec_floor,
+        stage0_floor=r2ur_stage0_floor,
+    )
+    if r2ur_hazards:
+        sb_cnt = sum(1 for h in r2ur_hazards if h["relied_on_scoreboard"])
+        stage0_cnt = sum(1 for h in r2ur_hazards if h["consumer_kind"] == "stage0")
+        findings.append(
+            AuditFinding(
+                rule_id="COM-014",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(r2ur_idxs[0], r2ur_idxs[-1] + 1),
+                insn_indices=r2ur_idxs,
+                title="R2UR Fixed-Latency Hazard (<8c UDP / <10c Vec / <12c Y=0 Stage-0)",
+                detail=(
+                    f"{len(r2ur_hazards)} R2UR -> consumer edge(s) violate Blackwell's universal "
+                    f"fixed-latency R2UR floors ({r2ur_udp_floor}c UDP / {r2ur_vec_floor}c Vector / "
+                    f"{r2ur_stage0_floor}c with Y=0 for Tier-3 Stage-0 consumers LDCU/LDS/LDG desc[UR]/"
+                    f"ARRIVES/UTCHMMA; stage0_hazards={stage0_cnt}, relied_on_scoreboard={sb_cnt}). "
+                    "Hardware scoreboards W0/B0 DO NOT interlock R2UR on SM120 or B300, and Y=1 fails "
+                    "all stalls on Stage-0 consumers (Note #020, RD8 Front U C11)."
+                ),
+                estimated_impact="Correctness / silent stale UR corruption",
+                recommended_pass="tune",
+                metadata={
+                    "kind": "r2ur_stall_hazard",
+                    "hazard_count": len(r2ur_hazards),
+                    "stage0_hazard_count": stage0_cnt,
+                    "hazards": r2ur_hazards[:32],
+                },
+            )
+        )
+
+    return findings
+
+
+def _parse_smem_dest_token(operand: str) -> tuple[str, int, tuple[str, ...]] | None:
+    """Parse ``[base ± offset]`` -> ``(canonical_base, signed_offset, base_regs)``."""
+    m = _SMEM_DEST_RE.search(operand)
+    if not m:
+        return None
+    base = re.sub(r"\s+", "", m.group(1)).upper()
+    sign = m.group(2)
+    off_s = m.group(3)
+    off = 0
+    if off_s:
+        off = int(off_s, 0)
+        if sign == "-":
+            off = -off
+    regs: set[str] = set()
+    for mr in _GPR_TOKEN_RE.finditer(base):
+        rn = int(mr.group(1))
+        if rn < 255:
+            regs.add(f"R{rn}")
+    for mu in _UGPR_TOKEN_RE.finditer(base):
+        un = int(mu.group(1))
+        if un < 255:
+            regs.add(f"UR{un}")
+    return (base, off, tuple(sorted(regs)))
+
+
+def rule_com_015_ldgsts_bypass_waw(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-015: Single-Buffered `LDGSTS.E.BYPASS` SMEM WAW Across `LDGDEPBAR` + `DEPBAR.LE k>=1` (#028)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    has_bypass = any(
+        ins.base_op.upper() == "LDGSTS" and ins.has_modifier("BYPASS") and ins.guard != "@!PT"
+        for ins in k.insns
+    )
+    if not has_bypass:
+        return []
+
+    def simulate_span(
+        idxs: list[int], *, is_loop: bool
+    ) -> list[dict[str, Any]]:
+        # Check whether this span has any DEPBAR.LE SBx, k (k >= 1)
+        depbar_ge1_sbs: dict[int, list[int]] = {}
+        for i in idxs:
+            ins = k.insns[i]
+            if ins.guard == "@!PT":
+                continue
+            dp = _parse_depbar_le(ins)
+            if dp is not None and dp[1] >= 1:
+                depbar_ge1_sbs.setdefault(dp[0], []).append(i)
+        if not depbar_ge1_sbs:
+            return []
+
+        reg_ver: dict[str, int] = {}
+        # cur_group holds {(base, ver_tuple, off): (first_idx, raw_operand)}
+        cur_group: dict[tuple[str, tuple[int, ...], int], tuple[int, str]] = {}
+        inflight: list[list[dict[tuple[str, tuple[int, ...], int], tuple[int, str]]]] = [
+            [] for _ in range(6)
+        ]
+        found: list[dict[str, Any]] = []
+        seen_keys: set[tuple[int, int, str, int, int]] = set()
+
+        passes = 2 if is_loop else 1
+        for pass_num in range(passes):
+            for i in idxs:
+                ins = k.insns[i]
+                if ins.guard == "@!PT":
+                    continue
+                op = ins.base_op.upper()
+
+                # Normal wait_mask drains SBx to 0 before instruction execution
+                if ins.ctrl is not None and ins.ctrl.wait_mask:
+                    wm = ins.ctrl.wait_mask
+                    for sb in range(6):
+                        if wm & (1 << sb):
+                            inflight[sb].clear()
+
+                if op == "LDGSTS" and ins.has_modifier("BYPASS") and ins.operands:
+                    parsed = _parse_smem_dest_token(ins.operands[0])
+                    if parsed is not None:
+                        base, off, base_regs = parsed
+                        ver_tup = tuple(reg_ver.get(r, 0) for r in base_regs)
+                        tok_key = (base, ver_tup, off)
+                        # Check collision against ANY still-in-flight group on an SBx using DEPBAR.LE k>=1
+                        for sb, dep_idxs in depbar_ge1_sbs.items():
+                            for grp in inflight[sb]:
+                                if tok_key in grp:
+                                    prev_idx, raw_op = grp[tok_key]
+                                    sig = (prev_idx, i, base, off, sb)
+                                    if sig not in seen_keys:
+                                        seen_keys.add(sig)
+                                        found.append({
+                                            "first_ldgsts_idx": prev_idx,
+                                            "second_ldgsts_idx": i,
+                                            "depbar_indices": list(dep_idxs[:4]),
+                                            "scoreboard": sb,
+                                            "smem_base": base,
+                                            "smem_offset": off,
+                                            "smem_operand": raw_op,
+                                            "cross_iteration": pass_num > 0,
+                                        })
+                        cur_group.setdefault(tok_key, (i, ins.operands[0].strip()))
+                elif op == "LDGDEPBAR":
+                    sb = (
+                        ins.ctrl.write_bar
+                        if (ins.ctrl is not None and ins.ctrl.write_bar is not None)
+                        else 0
+                    )
+                    if 0 <= sb < 6 and cur_group:
+                        inflight[sb].append(dict(cur_group))
+                        cur_group.clear()
+                elif op == "DEPBAR":
+                    dp = _parse_depbar_le(ins)
+                    if dp is not None:
+                        dsb, dk = dp
+                        if dk == 0:
+                            inflight[dsb].clear()
+                        elif dk > 0 and len(inflight[dsb]) > dk:
+                            inflight[dsb] = inflight[dsb][-dk:]
+
+                # Track updates to GPR/UR address registers (ping-pong XOR / ring stride)
+                for r in ins.dst_gprs():
+                    rk = f"R{r}"
+                    reg_ver[rk] = reg_ver.get(rk, 0) + 1
+                for u in ins.dst_ugprs():
+                    uk = f"UR{u}"
+                    reg_ver[uk] = reg_ver.get(uk, 0) + 1
+
+        return found
+
+    hazards: list[dict[str, Any]] = []
+    seen_global: set[tuple[int, int, str, int, int]] = set()
+
+    def _add_hazards(items: list[dict[str, Any]]) -> None:
+        for h in items:
+            sig = (
+                int(h["first_ldgsts_idx"]),
+                int(h["second_ldgsts_idx"]),
+                str(h["smem_base"]),
+                int(h["smem_offset"]),
+                int(h["scoreboard"]),
+            )
+            if sig not in seen_global:
+                seen_global.add(sig)
+                hazards.append(h)
+
+    loop_covered: set[int] = set()
+    for lp in k.loops:
+        loop_covered.update(lp.body_insns)
+        _add_hazards(simulate_span(list(lp.body_insns), is_loop=True))
+
+    # Also check straight-line blocks outside loops (or whole kernel blocks if no loops)
+    blk_ranges = (
+        [(blk.start, blk.end) for blk in k.blocks]
+        if k.blocks
+        else [(0, len(k.insns))]
+    )
+    for b_start, b_end in blk_ranges:
+        non_loop = [i for i in range(b_start, b_end) if i not in loop_covered]
+        if non_loop:
+            _add_hazards(simulate_span(non_loop, is_loop=False))
+
+    if not hazards:
+        return []
+
+    offending: set[int] = set()
+    for h in hazards:
+        offending.add(int(h["first_ldgsts_idx"]))
+        offending.add(int(h["second_ldgsts_idx"]))
+        offending.update(int(x) for x in h["depbar_indices"])
+    idxs = sorted(offending)
+    sample = hazards[0]
+    return [
+        AuditFinding(
+            rule_id="COM-015",
+            severity="critical",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(idxs[0], idxs[-1] + 1),
+            insn_indices=idxs,
+            title="Single-Buffered LDGSTS.E.BYPASS SMEM WAW Across DEPBAR.LE k>=1",
+            detail=(
+                f"{len(hazards)} single-buffered LDGSTS.E.BYPASS SMEM WAW hazard(s) detected "
+                f"(e.g. {sample['smem_operand']} reused across LDGDEPBAR + DEPBAR.LE "
+                f"SB{sample['scoreboard']}, k>=1). On BOTH SM120 and B300 (RD8 Front S C8 / "
+                "Note #028), overlapping LDGSTS.E.BYPASS (cp.async.cg) into the same SMEM "
+                "address with wait_group >= 1 silently corrupts 100% (4,096/4,096) of SMEM words; "
+                "use strictly disjoint double/ring-buffered SMEM slots, DEPBAR.LE SBx, 0, or "
+                "LDGSTS.E (.ca without .BYPASS)."
+            ),
+            estimated_impact="Correctness / 100% (4,096/4,096) silent SMEM corruption",
+            recommended_pass=None,
+            metadata={
+                "kind": "ldgsts_bypass_smem_waw",
+                "hazard_count": len(hazards),
+                "hazards": hazards[:32],
+            },
+        )
+    ]
+
+
+def _extract_lds_addr_gprs(ins: SassInsn) -> set[int]:
+    """Return GPR indices used inside the SMEM address bracket ``[...]`` of ``LDS``."""
+    out: set[int] = set()
+    for op in ins.operands[1:]:
+        s = op.strip()
+        if s.lower().startswith(("c[", "tmem[", "desc[", "gdesc[", "idesc[")):
+            continue
+        lb = s.find("[")
+        rb = s.rfind("]")
+        if lb == -1 or rb == -1 or rb <= lb:
+            continue
+        inner = s[lb + 1 : rb]
+        for m in _GPR_TOKEN_RE.finditer(inner):
+            r = int(m.group(1))
+            if r < 255:
+                out.add(r)
+    return out
+
+
+def rule_com_016_lds_addr_post_fifo_war(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-016: Bare `LDS` (`read_bar is None`) Post-FIFO Address GPR WAR Hazard on SM120 & B300 (#028)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    if not any(ins.base_op.upper() == "LDS" for ins in k.insns):
+        return []
+
+    # Precompute MIO FIFO presence per loop (for loop-carried MIO backlog)
+    loop_mio_idxs: dict[int, set[int]] = {}
+    loop_slow_mio_idxs: dict[int, set[int]] = {}
+    for lp in k.loops:
+        m_all: set[int] = set()
+        m_slow: set[int] = set()
+        for i in lp.body_insns:
+            ins_i = k.insns[i]
+            if ins_i.guard == "@!PT":
+                continue
+            op_i = ins_i.base_op.upper()
+            if op_i in _MIO_FIFO_OPS:
+                m_all.add(i)
+            if op_i in _SLOW_MIO_FIFO_OPS:
+                m_slow.add(i)
+        loop_mio_idxs[id(lp)] = m_all
+        loop_slow_mio_idxs[id(lp)] = m_slow
+
+    blk_ranges = (
+        [(blk.start, blk.end) for blk in k.blocks]
+        if k.blocks
+        else [(0, len(k.insns))]
+    )
+
+    hazards: list[dict[str, Any]] = []
+    offending: set[int] = set()
+    any_critical = False
+
+    for b_start, b_end in blk_ranges:
+        seen_mio: list[tuple[int, str]] = []
+        for i in range(b_start, b_end):
+            ins = k.insns[i]
+            if ins.guard == "@!PT":
+                continue
+            op = ins.base_op.upper()
+
+            if op == "LDS" and ins.ctrl is not None and ins.ctrl.read_bar is None:
+                lp = k.loop_of(i)
+                other_loop_mio = bool(loop_mio_idxs.get(id(lp), set()) - {i}) if lp is not None else False
+                has_preceding_mio = bool(seen_mio) or other_loop_mio
+                if has_preceding_mio:
+                    addr_gprs = _extract_lds_addr_gprs(ins)
+                    if addr_gprs:
+                        wb = ins.ctrl.write_bar
+                        elapsed_cy = 0
+                        for j in range(i + 1, b_end):
+                            prev = k.insns[j - 1]
+                            elapsed_cy += prev.ctrl.hw_stall() if prev.ctrl is not None else 1
+                            nj = k.insns[j]
+                            if nj.guard == "@!PT":
+                                continue
+                            # Waiting on LDS's own write_bar drains LDS before nj executes -> safe
+                            if (
+                                wb is not None
+                                and nj.ctrl is not None
+                                and (nj.ctrl.wait_mask & (1 << wb))
+                            ):
+                                break
+                            if nj.base_op.upper() in ("EXIT", "RET"):
+                                break
+                            clobbered = sorted(addr_gprs & set(nj.dst_gprs()))
+                            if clobbered:
+                                has_slow = any(
+                                    mop in _SLOW_MIO_FIFO_OPS for _, mop in seen_mio
+                                ) or (
+                                    lp is not None and bool(loop_slow_mio_idxs.get(id(lp), set()))
+                                )
+                                site_sev = "critical" if (has_slow or elapsed_cy <= 12) else "high"
+                                if site_sev == "critical":
+                                    any_critical = True
+                                hazards.append({
+                                    "lds_idx": i,
+                                    "overwriter_idx": j,
+                                    "lds_op": ins.opcode_full,
+                                    "overwriter_op": nj.opcode_full,
+                                    "clobbered_regs": [f"R{r}" for r in clobbered],
+                                    "elapsed_cycles": elapsed_cy,
+                                    "write_bar": wb,
+                                    "preceding_mio_count": len(seen_mio),
+                                    "has_slow_mio": has_slow,
+                                    "severity": site_sev,
+                                })
+                                offending.add(i)
+                                offending.add(j)
+                                break
+
+            if op in _MIO_FIFO_OPS:
+                seen_mio.append((i, op))
+
+    if not hazards:
+        return []
+
+    idxs = sorted(offending)
+    sample = hazards[0]
+    return [
+        AuditFinding(
+            rule_id="COM-016",
+            severity="critical" if any_critical else "high",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(idxs[0], idxs[-1] + 1),
+            insn_indices=idxs,
+            title="Bare LDS Post-FIFO Address GPR WAR Hazard (Missing read_bar Rx)",
+            detail=(
+                f"{len(hazards)} bare LDS instruction(s) (read_bar=None) have address GPR "
+                f"overwritten before waiting on their write_bar inside block(s) with preceding "
+                f"MIO ops (e.g. insn {sample['lds_idx']} {sample['lds_op']} address "
+                f"{','.join(sample['clobbered_regs'])} overwritten at insn "
+                f"{sample['overwriter_idx']} {sample['overwriter_op']} after "
+                f"{sample['elapsed_cycles']}c). On BOTH SM120 and B300 equally (RD8 Front T C7), "
+                "LDS reads its address GPR strictly post-FIFO and corrupts 320/320 (100%) through "
+                "S12 behind slow MIO ops; attach read_bar Rx on LDS and wait [Bx] before "
+                "overwriting the address GPR (or wait on LDS write_bar)."
+            ),
+            estimated_impact="Correctness / 100% (320/320) post-FIFO LDS address corruption",
+            recommended_pass="tune",
+            metadata={
+                "kind": "lds_addr_post_fifo_war",
+                "hazard_count": len(hazards),
+                "hazards": hazards[:32],
+            },
+        )
+    ]
+
+
 COMMON_RULES = (
     ("COM-001", rule_com_001_regcount_gap),
     ("COM-002", rule_com_002_spill_cliff),
@@ -2452,4 +3406,7 @@ COMMON_RULES = (
     ("COM-011", rule_com_011_cctl_ivall_and_atomg_redg),
     ("COM-012", rule_com_012_imad_wide_bank_conflict),
     ("COM-013", rule_com_013_urf_128b_quad_conflict),
+    ("COM-014", rule_com_014_scoreboard_arm_and_depbar),
+    ("COM-015", rule_com_015_ldgsts_bypass_waw),
+    ("COM-016", rule_com_016_lds_addr_post_fifo_war),
 )

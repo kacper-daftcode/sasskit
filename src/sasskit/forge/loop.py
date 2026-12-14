@@ -194,6 +194,10 @@ def format_audit_feedback(
                             f"rfc_zero_write_snoop={md.get('hazard_count')} hazard(s) "
                             f"(dirty_hit={md.get('dirty_hit_count')}, self_overwrite={md.get('self_overwrite_count')})"
                         )
+                    elif md.get("kind") == "d8_predicated_reuse_eviction":
+                        metric_bits.append(
+                            f"d8_predicated_reuse={md.get('warning_count')} site(s) (@P/@!P clears RFC at 0/32)"
+                        )
                     elif md.get("kind") == "dead_reuse":
                         metric_bits.append(
                             f"dead_reuse_Y0={md.get('dead_count')} site(s) (Y=0 kills .reuse 100%)"
@@ -222,6 +226,24 @@ def format_audit_feedback(
                 elif f.rule_id == "COM-013":
                     metric_bits.append(
                         f"urf_multi_quad={md.get('site_count')} site(s) (max={md.get('max_quads')} quads)"
+                    )
+                elif f.rule_id == "COM-014":
+                    metric_bits.append(
+                        f"scoreboard_depbar_kind={md.get('kind')} "
+                        f"(count={md.get('hazard_count', md.get('count', md.get('site_count')))})"
+                    )
+                elif f.rule_id == "COM-015":
+                    metric_bits.append(
+                        f"ldgsts_bypass_waw={md.get('hazard_count')} hazard(s) (100% SMEM corruption)"
+                    )
+                elif f.rule_id == "COM-016":
+                    metric_bits.append(
+                        f"lds_addr_post_fifo_war={md.get('hazard_count')} hazard(s) (missing read_bar Rx)"
+                    )
+                elif f.rule_id == "S120-007":
+                    metric_bits.append(
+                        f"stg_cs_ef={md.get('count')} store(s) ({md.get('energy_multiplier')}x pJ/B, "
+                        f"{md.get('gddr7_memutil_pct')}% GDDR7 MemUtil)"
                     )
                 elif f.rule_id == "S103-012":
                     metric_bits.append(

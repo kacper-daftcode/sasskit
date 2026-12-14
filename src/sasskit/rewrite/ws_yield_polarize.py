@@ -1,10 +1,24 @@
-"""Warp-specialized SM120 ``HMMA`` yield polarization (Note #005).
+"""Warp-specialized SM120 ``HMMA`` yield polarization (Notes #005, #028).
 
 On GB202 (SM120), co-resident warp-specialized CTAs running ``HMMA`` loops alongside
-ALU paths experience ~26% quadrant skew when ``HMMA`` carries ``Y=0``. Polarizing
+ALU/UDP paths experience ~26% quadrant skew when ``HMMA`` carries ``Y=0``. Polarizing
 ``Y=1`` on ``HMMA`` instructions (only when ``stall < 12`` to preserve OPEX legality)
 and ``Y=0`` on co-resident ALU instructions (stripping ``.reuse`` whenever ``Y`` is
-cleared so ``without_yield == 0``) eliminates the skew down to ~0.02%.
+cleared so ``without_yield == 0``) eliminates the skew down to ~0.02% and aligns with
+SM120's ``Y10`` split-warp polarity (``+38.8%`` on SM120 ``HMMA || UDP``).
+
+RD8 Front T C9 Hardware Floor Guards (Note #028):
+- ``[Y=0, S01]`` enforces a universal **``2.000``-cycle per-warp re-issue floor**
+  (``[Y=0, S01] == [S02]`` per warp across ALL ops):
+  - Regresses **solo ``FFMA``/``FADD`` by ``-50.0%``** at ``W <= 4`` — do NOT clear ``Y=0`` on
+    ``S01`` ``1 cyc/op`` FP32 streams (``FFMA``/``FADD``/``FMUL``/``HFMA2``/``HADD2``/``HMUL2``)
+    outside true split-warp co-resident blocks/loops!
+  - Regresses **interleaved ``FFMA || UDP`` by ``-15%`` to ``-35%``** even at ``W = 8, 16`` —
+    skip clearing ``Y=0`` on ``S01`` ``FFMA``/``FADD`` inside interleaved ``FFMA || UDP`` loops!
+  - Regresses **SM120 ``T5-C`` blanket ``Y00`` by ``-6.9%``** (while ``Y01`` wins ``+20.4%``) —
+    never clear co-resident ALU to ``Y=0`` if ``HMMA`` remains locked at ``Y=0`` (e.g. ``stall >= 12``)!
+- Strictly scoped to SM120/SM121a: B300 has **reversed** ``HMMA || UDP`` polarity
+  (``Y01`` wins ``+9.8%`` while ``Y10`` regresses ``-5.9%``).
 """
 
 from __future__ import annotations
@@ -44,6 +58,39 @@ _ALU_OPS = frozenset({
     "FSEL",
 })
 
+# 1 cyc/op FP32/FP16 vector streams hit hardest (-50% solo at W<=4, -15..-35% with UDP) by [Y=0, S01]
+_ONE_CYC_FP_STREAM_OPS = frozenset({
+    "FFMA",
+    "FMUL",
+    "FADD",
+    "HFMA2",
+    "HADD2",
+    "HMUL2",
+})
+
+_UDP_OPS = frozenset({
+    "UIADD3",
+    "UIMAD",
+    "ULOP3",
+    "USHF",
+    "ULEA",
+    "UISETP",
+    "UFSETP",
+    "UPLOP3",
+    "UMOV",
+    "USEL",
+    "UPRMT",
+    "USGXT",
+    "UFFMA",
+    "UFMUL",
+    "UFADD",
+    "UIMNMX",
+    "UVIMNMX",
+    "UFMNMX",
+    "UVIADD",
+    "UIADD",
+})
+
 _STRIP_REUSE_RE = re.compile(r"\.reuse\b")
 
 
@@ -58,10 +105,12 @@ class WsYieldPolarizePass:
         *,
         min_hmma_ops: int = 1,
         min_co_alu_ops: int = 2,
+        allow_s01_ffma_y0: bool = False,
         bridge: CubitBridge | None = None,
     ) -> None:
         self.min_hmma_ops = min_hmma_ops
         self.min_co_alu_ops = min_co_alu_ops
+        self.allow_s01_ffma_y0 = bool(allow_s01_ffma_y0)
         self.bridge = bridge
 
     def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
@@ -93,16 +142,33 @@ class WsYieldPolarizePass:
             ):
                 co_alu_insns.append(ins)
 
+        is_split_warp = len(co_alu_insns) >= self.min_co_alu_ops
         # Fallback: if kernel has single block or mixed ALU+HMMA, count all ALU ops
-        if len(co_alu_insns) < self.min_co_alu_ops:
+        if not is_split_warp:
             all_alu = [ins for ins in kernel.insns if ins.base_op.upper() in _ALU_OPS]
             if len(all_alu) < self.min_co_alu_ops:
                 return []
             co_alu_insns = all_alu
 
+        # Identify loops containing interleaved FFMA/FADD || UDP (RD8 Front T C9 -15..-35% trap)
+        interleaved_udp_loops: set[int] = set()
+        for lp in kernel.loops:
+            udp_cnt = sum(1 for i in lp.body_insns if kernel.insns[i].base_op.upper() in _UDP_OPS)
+            if udp_cnt >= 2 and any(
+                kernel.insns[i].base_op.upper() in _ONE_CYC_FP_STREAM_OPS
+                and kernel.insns[i].ctrl is not None
+                and kernel.insns[i].ctrl.stall <= 1
+                for i in lp.body_insns
+            ):
+                interleaved_udp_loops.add(id(lp))
+
         sites: list[Site] = []
 
         # 1. Polarize HMMA -> Y=1 (strictly requiring stall < 12 to avoid OPEX!)
+        hmma_will_be_y1 = any(
+            ins.ctrl is not None and (ins.ctrl.yield_flag or ins.ctrl.stall < 12)
+            for ins in hmma_insns
+        )
         for ins in hmma_insns:
             if ins.ctrl is not None and not ins.ctrl.yield_flag and ins.ctrl.stall < 12:
                 sites.append(
@@ -115,8 +181,21 @@ class WsYieldPolarizePass:
                 )
 
         # 2. Polarize co-resident ALU -> Y=0 (stripping .reuse if present)
-        for ins in co_alu_insns:
-            if ins.ctrl is not None and ins.ctrl.yield_flag:
+        # RD8 Front T C9 guard: never produce blanket SM120 Y00 (-6.9% on T5-C) when HMMA stays Y=0!
+        if hmma_will_be_y1:
+            for ins in co_alu_insns:
+                if ins.ctrl is None or not ins.ctrl.yield_flag:
+                    continue
+                op_up = ins.base_op.upper()
+                if (
+                    not self.allow_s01_ffma_y0
+                    and op_up in _ONE_CYC_FP_STREAM_OPS
+                    and ins.ctrl.stall <= 1
+                ):
+                    lp = kernel.loop_of(ins.idx)
+                    # Guard against [Y=0, S01] 2.000c floor (-50% solo W<=4; -15..-35% FFMA||UDP)
+                    if not is_split_warp or (lp is not None and id(lp) in interleaved_udp_loops):
+                        continue
                 sites.append(
                     Site(
                         insn_idx=ins.idx,

@@ -17,8 +17,11 @@ Modes:
       UMOV UR{k},   URZ ;          // bits[31:0]  = 0x00000000 (low 32-bit word)
       UMOV UR{k+1}, 0x12f00000 ;   // bits[63:32] = policy hi word (bits[63:52] = 0x12f/0x14f/0x16f/0x10f)
 
-  with silicon-safe uniform stall distance >= 13 and ``Y=0`` on ``S13`` (0 OPEX), then
-  retargets ``desc[URn]`` -> ``desc[URk]``.
+  with uniform stall distance >= 13 and ``Y=0`` on ``S13`` (0 OPEX) for compatibility with
+  installed ``cubit`` ``dep_latency_sm120.json`` (where ``UMOV -> LDG`` still defaults to ``13``
+  until R0 lands ``ts-cr20``; RD8 Front U C11 certified the true silicon floor for
+  ``UMOV -> LDG desc[UR]`` is ``S02:Y`` / ``S01:-``, a ``-11..12c`` prologue cut once
+  ``ts-cr20`` updates the dep table), then retargets ``desc[URn]`` -> ``desc[URk]``.
 """
 
 from __future__ import annotations
@@ -470,8 +473,11 @@ class L2PolicyPass:
         #   UR{free_ur}   (even, bits[31:0])  = URZ (0x00000000)
         #   UR{free_ur+1} (odd,  bits[63:32]) = 0x12f00000 / 0x14f00000 / 0x16f00000 / 0x10f00000
         if is_frozen:
-            # S01 + S13 (Y=0 on S13 -> 0 OPEX) ensures >= 13-cycle uniform latency floor
-            # for both UR{free_ur} and UR{free_ur+1} before any LDG/LDGSTS consumer!
+            # S01 + S13 (Y=0 on S13 -> 0 OPEX) kept compatible with installed cubit
+            # dep_latency_sm120.json where UMOV -> LDG still defaults to 13 until R0 lands
+            # ts-cr20. RD8 Front U C11 certified the true Blackwell silicon floor for
+            # UMOV UR{k+1}, imm -> LDG desc[UR{k}] is S02:Y (2c, Y=1) / S01:- (1c, Y=0)
+            # (-11..12c prologue cut once cubit ts-cr20 lands; note S01:Y fails!).
             c0 = ControlWord(wait_mask=0, read_bar=None, write_bar=None, yield_flag=True, stall=1)
             c1 = ControlWord(wait_mask=0, read_bar=None, write_bar=None, yield_flag=False, stall=13)
             prologue_insns = [
