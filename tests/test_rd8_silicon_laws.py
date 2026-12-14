@@ -782,3 +782,194 @@ L_alu:
     # idx 5 and 7 are S01 FFMA inside interleaved FFMA||UDP loop -> skipped!
     assert 5 not in cleared_udp and 7 not in cleared_udp
     assert 9 in cleared_udp
+
+
+# ---------------------------------------------------------------------------
+# 8. RD8 Front U C13: Native IEEE-754 FHFMA FP16/BF16 Peephole Fusion Pass
+# ---------------------------------------------------------------------------
+
+
+def test_fhfma_peephole_bf16_fp16_guards_and_orchestrator() -> None:
+    from sasskit.backend.cubit_bridge import CubitBridge
+    from sasskit.rewrite import FhfmaPeepholePass, RewritePipeline, get_pass
+    from sasskit.tune.orchestrator import TuneConfig, TuneOrchestrator
+
+    bridge = CubitBridge()
+    if not bridge.has_v2_api:
+        pytest.skip("Requires live cubit v2 API")
+
+    assert isinstance(get_pass("fhfma-peephole", bridge=bridge), FhfmaPeepholePass)
+    pipe = RewritePipeline(bridge=bridge)
+
+    # 1. BF16 H0 (SHF.L.U32) + H1 (LOP3.LUT 0xffff0000) -> FHFMA.BF16 (with wait-mask preservation)
+    bf16_sass = """.entry fhfma_bf16_k
+    .reg R0-R15
+    .regcount 32
+    [B------:R-:W0:Y:S02] LDC.64 R4, c[0x0][0x380] ;
+    [B0-----:R-:W-:Y:S06] SHF.L.U32 R8, R4, 0x10, RZ ;
+    [B------:R-:W-:Y:S06] LOP3.LUT R9, R5, 0xffff0000, RZ, 0xc0, !PT ;
+    [B------:R-:W-:Y:S04] FFMA R6, R8, R9, R6 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res_bf = pipe.run(bf16_sass, ["fhfma-peephole"], arch="sm_120", verify=True)
+    assert res_bf.pass_results[0].applied is True
+    assert res_bf.pass_results[0].rolled_back is False
+    assert "[B0-----:R-:W-:Y:S04] FHFMA.BF16 R6, R4, R5.H1, R6 ;" in res_bf.final_sass
+    assert "SHF.L.U32" not in res_bf.final_sass and "LOP3.LUT" not in res_bf.final_sass
+
+    # 2. FP16 H1/H0 (HADD2.F32) -> FHFMA on SM120
+    fp16_sass = """.entry fhfma_fp16_k
+    .reg R0-R15
+    .regcount 32
+    [B------:R-:W-:Y:S06] HADD2.F32 R8, -RZ, R4.H1_H1 ;
+    [B------:R-:W-:Y:S06] HADD2.F32 R9, -RZ, R5.H0_H0 ;
+    [B------:R-:W-:Y:S04] FFMA R6, R8, R9, R6 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res_fp = pipe.run(fp16_sass, ["fhfma-peephole"], arch="sm_120", verify=True)
+    assert res_fp.pass_results[0].applied is True
+    assert res_fp.pass_results[0].rolled_back is False
+    assert "FHFMA R6, R4.H1, R5, R6 ;" in res_fp.final_sass
+    assert "HADD2.F32" not in res_fp.final_sass
+
+    # 3. Negative guard: live unpacked temp R8 after FFMA -> refused!
+    live_temp = bf16_sass.replace(
+        "[B------:R-:W-:-:S05] EXIT ;",
+        "[B------:R-:W-:Y:S06] FADD R10, R6, R8 ;\n    [B------:R-:W-:-:S05] EXIT ;",
+    )
+    res_live = pipe.run(live_temp, ["fhfma-peephole"], arch="sm_120", verify=True)
+    assert res_live.pass_results[0].applied is False
+
+    # 4. Negative guard: accumulator Rc == unpacked temp -> refused!
+    acc_temp = bf16_sass.replace("FFMA R6, R8, R9, R6 ;", "FFMA R6, R8, R9, R8 ;")
+    res_acc = pipe.run(acc_temp, ["fhfma-peephole"], arch="sm_120", verify=True)
+    assert res_acc.pass_results[0].applied is False
+
+    # 5. Negative guard: PC-sensitive CALL/RET kernel -> refused fail-closed!
+    call_k = bf16_sass.replace(
+        "[B------:R-:W-:-:S05] EXIT ;",
+        "[B------:R-:W-:Y:S05] CALL.REL.NOINC L_sub ;\n    [B------:R-:W-:-:S05] EXIT ;\nL_sub:\n    [B------:R-:W-:-:S05] RET.REL.NODEC R14 0x0 ;",
+    )
+    res_call = pipe.run(call_k, ["fhfma-peephole"], arch="sm_120", verify=False)
+    assert res_call.pass_results[0].applied is False
+
+    # 6. TuneOrchestrator emits rw_fhfma_peephole automatically on eligible kernels
+    seed_cubin, _ = bridge.asm_standalone(fp16_sass, arch="sm_120")
+    orch = TuneOrchestrator(bridge=bridge)
+    tres = orch.tune(
+        seed_cubin,
+        config=TuneConfig(
+            arch="sm_120",
+            stage2_enabled=False,
+            run_silicon=False,
+            skip_stage1_portfolio=True,
+            max_workers=2,
+            max_regression_pct=25.0,
+        ),
+    )
+    assert any(c.candidate_id == "rw_fhfma_peephole" for c in tres.candidates), [c.candidate_id for c in tres.candidates]
+
+
+# ---------------------------------------------------------------------------
+# 9. Gate 1 Fail-Closed RD8 P0 Silicon Soundness Enforcement (Funnel + Pipeline)
+# ---------------------------------------------------------------------------
+
+
+def test_gate1_funnel_and_pipeline_reject_rd8_p0_soundness_regressions() -> None:
+    from sasskit.backend.cubit_bridge import CubitBridge
+    from sasskit.certify.funnel import CertificationFunnel
+    from sasskit.rewrite.pipeline import RewritePipeline, RewriteResult, Site
+
+    bridge = CubitBridge()
+    if not bridge.has_v2_api:
+        pytest.skip("Requires live cubit v2 API")
+
+    clean_seed = """.entry rd8_gate1_k
+    .reg R0-R15
+    .regcount 32
+    [B------:R-:W2:Y:S02] S2R R4, SR_CTAID.X ;
+    [B--2---:R-:W-:Y:S06] IADD3 R6, PT, PT, R4, 0x1, RZ ;
+    [B------:R-:W-:Y:S02] LDGSTS.E.BYPASS.128 [R8], desc[UR4][R10.64], PT ;
+    [B------:R-:W0:Y:S01] LDGDEPBAR ;
+    [B------:R-:W-:Y:S02] LDGSTS.E.BYPASS.128 [R8+0x400], desc[UR4][R12.64], PT ;
+    [B------:R-:W0:Y:S01] LDGDEPBAR ;
+    [B------:R-:W-:-:S04] DEPBAR.LE SB0, 0x1 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    seed_cubin, _ = bridge.asm_standalone(clean_seed, arch="sm_120")
+    funnel = CertificationFunnel(bridge, seed_cubin, clean_seed, "rd8_gate1_k", "sm_120")
+
+    # 1. Introducing [W2:Y:S01] -> [B2] MUST be rejected at Gate 1 (by cubit barrier-arm or RD8 P0)
+    bad_wx = clean_seed.replace("[B------:R-:W2:Y:S02] S2R R4", "[B------:R-:W2:Y:S01] S2R R4")
+    cert_wx, _ = funnel.evaluate_cpu_gates(bad_wx, candidate_id="bad_wx_s01", standalone=True)
+    assert cert_wx.accepted is False
+    g1_wx = next(g for g in cert_wx.gates if g.gate == "gate1_legality")
+    assert g1_wx.ok is False
+
+    # 2. Introducing DEPBAR.LE S03 (< 4) MUST be rejected specifically by RD8 P0 Gate 1 guard!
+    bad_dep = clean_seed.replace(
+        "[B------:R-:W-:-:S04] DEPBAR.LE SB0, 0x1 ;",
+        "[B------:R-:W-:Y:S03] DEPBAR.LE SB0, 0x1 ;",
+    )
+    cert_dep, _ = funnel.evaluate_cpu_gates(bad_dep, candidate_id="bad_dep_s03", standalone=True)
+    assert cert_dep.accepted is False
+    g1_dep = next(g for g in cert_dep.gates if g.gate == "gate1_legality")
+    assert g1_dep.ok is False and "RD8 P0 silicon soundness" in g1_dep.detail and "COM-014" in g1_dep.detail
+
+    # 3. Introducing single-buffered LDGSTS.E.BYPASS SMEM-WAW ([R8+0x400] -> [R8]) MUST be rejected by COM-015!
+    bad_waw = clean_seed.replace("[R8+0x400]", "[R8]")
+    cert_waw, _ = funnel.evaluate_cpu_gates(bad_waw, candidate_id="bad_ldgsts_waw", standalone=True)
+    assert cert_waw.accepted is False
+    g1_waw = next(g for g in cert_waw.gates if g.gate == "gate1_legality")
+    assert g1_waw.ok is False and "RD8 P0 silicon soundness" in g1_waw.detail and "COM-015" in g1_waw.detail
+
+    # 4. Introducing S2UR on non-uniform SR_TID.X MUST be rejected by COM-006!
+    bad_s2ur = clean_seed.replace(
+        "[B------:R-:W-:-:S05] EXIT ;",
+        "[B------:R-:W3:Y:S02] S2UR UR6, SR_TID.X ;\n    [B---3--:R-:W-:-:S05] EXIT ;",
+    )
+    cert_s2ur, _ = funnel.evaluate_cpu_gates(bad_s2ur, candidate_id="bad_s2ur_tid", standalone=True)
+    assert cert_s2ur.accepted is False
+    g1_s2ur = next(g for g in cert_s2ur.gates if g.gate == "gate1_legality")
+    assert g1_s2ur.ok is False and "RD8 P0 silicon soundness" in g1_s2ur.detail and "COM-006" in g1_s2ur.detail
+
+    # 5. Clean DEPBAR.LE S04:Y fix (S >= 4 is legal for both Y=0 and Y=1) passes Gate 1 cleanly
+    good_fix = clean_seed.replace(
+        "[B------:R-:W-:-:S04] DEPBAR.LE SB0, 0x1 ;",
+        "[B------:R-:W-:Y:S04] DEPBAR.LE SB0, 0x1 ;",
+    )
+    cert_ok, _ = funnel.evaluate_cpu_gates(good_fix, candidate_id="good_dep_s04_y1", standalone=True)
+    g1_ok = next(g for g in cert_ok.gates if g.gate == "gate1_legality")
+    assert g1_ok.ok is True, g1_ok.detail
+
+    # 6. RewritePipeline atomically rolls back a faulty pass introducing DEPBAR.LE S03 (< 4)
+    class _FaultyRd8DepbarPass:
+        name = "faulty-rd8-depbar-s03"
+        supported_archs = frozenset({"sm_120"})
+
+        def analyze(self, kernel, plan=None):
+            return [Site(insn_idx=6, end_idx=7, detail="lower DEPBAR.LE S04 -> S03")]
+
+        def apply(self, kernel, sites):
+            return RewriteResult(
+                pass_name=self.name,
+                applied=True,
+                sites_found=1,
+                sites_applied=1,
+                sass_text=kernel.raw_text.replace(
+                    "[B------:R-:W-:-:S04] DEPBAR.LE SB0, 0x1 ;",
+                    "[B------:R-:W-:Y:S03] DEPBAR.LE SB0, 0x1 ;",
+                ),
+                detail="Injected RD8 DEPBAR.LE S03 hazard",
+            )
+
+    pipe = RewritePipeline(bridge=bridge)
+    pres = pipe.run(clean_seed, [_FaultyRd8DepbarPass()], arch="sm_120", verify=True)
+    assert pres.final_sass == clean_seed
+    assert pres.pass_results[0].applied is False
+    assert pres.pass_results[0].rolled_back is True
+    assert "RD8 P0 silicon soundness" in pres.pass_results[0].rollback_reason
+

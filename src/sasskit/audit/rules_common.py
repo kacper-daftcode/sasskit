@@ -3392,6 +3392,47 @@ def rule_com_016_lds_addr_post_fifo_war(ctx: AuditContext) -> list[AuditFinding]
     ]
 
 
+def count_rd8_p0_soundness_violations(kernel: KernelIR, arch: str) -> dict[str, int]:
+    """Count critical RD8 Wave 4 P0 silicon soundness violations on ``kernel``.
+
+    Used fail-closed by Gate 1 (`CertificationFunnel._check_gate1` & `RewritePipeline`)
+    to block any schedule or rewrite that introduces a new RD8 P0 hardware corruption bug:
+      - ``COM-014`` critical: ``[Wx:Y:S01] -> [Bx]`` (0% pass), ``DEPBAR.LE S<4`` (12.5-55% fail),
+        ``S2UR`` missing ``write_bar``, ``R2UR`` Tier-3 Stage-0 ``12c(Y=0)``.
+      - ``COM-015`` critical: single-buffered ``LDGSTS.E.BYPASS`` SMEM WAW across ``DEPBAR.LE k>=1`` (100% corruption).
+      - ``COM-006`` critical: ``S2UR`` non-uniform SR (``SR_TID.*``/``SR_LANEID``/``SR_VIRTID``) silent-zero trap.
+    """
+    ctx = AuditContext(kernel=kernel, arch=arch, laws={})
+    counts: dict[str, int] = {}
+    for f in rule_com_014_scoreboard_arm_and_depbar(ctx):
+        if f.severity == "critical":
+            kind = str(f.metadata.get("kind", "com014"))
+            n = int(f.metadata.get("count", f.metadata.get("hazard_count", len(f.insn_indices) or 1)))
+            counts[f"COM-014:{kind}"] = counts.get(f"COM-014:{kind}", 0) + max(1, n)
+    for f in rule_com_015_ldgsts_bypass_waw(ctx):
+        if f.severity == "critical":
+            n = int(f.metadata.get("count", f.metadata.get("hazard_count", len(f.insn_indices) or 1)))
+            counts["COM-015:ldgsts_bypass_waw"] = counts.get("COM-015:ldgsts_bypass_waw", 0) + max(1, n)
+    for f in rule_com_006_silent_traps(ctx):
+        if f.severity == "critical" and f.metadata.get("trap") == "s2ur_nonuniform_sr_zero":
+            n = int(f.metadata.get("count", len(f.insn_indices) or 1))
+            counts["COM-006:s2ur_nonuniform_sr_zero"] = counts.get("COM-006:s2ur_nonuniform_sr_zero", 0) + max(1, n)
+    return counts
+
+
+def diff_rd8_p0_soundness(
+    seed_counts: dict[str, int],
+    cand_counts: dict[str, int],
+) -> list[str]:
+    """Return human-readable regression strings whenever ``cand_counts`` exceeds ``seed_counts``."""
+    regressions: list[str] = []
+    for k, cand_n in sorted(cand_counts.items()):
+        seed_n = seed_counts.get(k, 0)
+        if cand_n > seed_n:
+            regressions.append(f"{k} ({seed_n}->{cand_n})")
+    return regressions
+
+
 COMMON_RULES = (
     ("COM-001", rule_com_001_regcount_gap),
     ("COM-002", rule_com_002_spill_cliff),

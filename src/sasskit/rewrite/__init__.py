@@ -3,6 +3,7 @@
 from sasskit.rewrite.b300_credux import B300CreduxPass
 from sasskit.rewrite.b300_ffma2_ur import B300Ffma2UrPass
 from sasskit.rewrite.coexec_polite import CoexecPolitePass
+from sasskit.rewrite.fhfma_peephole import FhfmaPeepholePass
 from sasskit.rewrite.l2_policy import L2PolicyPass
 from sasskit.rewrite.pipeline import (
     PASS_REGISTRY,
@@ -24,6 +25,7 @@ __all__ = [
     "B300CreduxPass",
     "B300Ffma2UrPass",
     "CoexecPolitePass",
+    "FhfmaPeepholePass",
     "L2PolicyPass",
     "PASS_REGISTRY",
     "PipelineResult",

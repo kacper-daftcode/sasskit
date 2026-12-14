@@ -911,9 +911,36 @@ class RewritePipeline:
                 )
                 continue
 
+            # Gate 1 RD8 Wave 4 P0 silicon soundness check (fail-closed atomic rollback)
+            from sasskit.audit.rules_common import (
+                count_rd8_p0_soundness_violations,
+                diff_rd8_p0_soundness,
+            )
+
+            cand_k_rd8 = self._parse_kernel(cand_sass, resolved_arch, target_kname)
+            pre_rd8 = count_rd8_p0_soundness_violations(cur_kernel, resolved_arch)
+            cand_rd8 = count_rd8_p0_soundness_violations(cand_k_rd8, resolved_arch)
+            rd8_regs = diff_rd8_p0_soundness(pre_rd8, cand_rd8)
+            if rd8_regs:
+                pass_results.append(
+                    RewriteResult(
+                        pass_name=res.pass_name or p.name,
+                        applied=False,
+                        sites_found=res.sites_found,
+                        sites_applied=0,
+                        sass_text=pre_sass,
+                        rolled_back=True,
+                        rollback_reason=(
+                            f"Gate 1 (RD8 P0 silicon soundness) failed: {', '.join(rd8_regs)}"
+                        ),
+                        detail=res.detail,
+                    )
+                )
+                continue
+
             # Accepted! Commit pass output atomically
             current_sass = cand_sass
-            cached_kernel = None
+            cached_kernel = cand_k_rd8
             current_cubin = cand_cubin
             current_legality = cand_legality
             pass_results.append(res)
@@ -971,6 +998,7 @@ def _ensure_builtin_passes_registered() -> None:
     from sasskit.rewrite.b300_credux import B300CreduxPass
     from sasskit.rewrite.b300_ffma2_ur import B300Ffma2UrPass
     from sasskit.rewrite.coexec_polite import CoexecPolitePass
+    from sasskit.rewrite.fhfma_peephole import FhfmaPeepholePass
     from sasskit.rewrite.l2_policy import L2PolicyPass
     from sasskit.rewrite.reg_rescue import RegRescuePass
     from sasskit.rewrite.reuse_inject import ReuseInjectPass
@@ -993,6 +1021,7 @@ def _ensure_builtin_passes_registered() -> None:
     register_pass("b300-credux", lambda _arg, b: B300CreduxPass(bridge=b))
     register_pass("reg-rescue", lambda _arg, b: RegRescuePass(bridge=b))
     register_pass("coexec-polite", lambda _arg, b: CoexecPolitePass(bridge=b))
+    register_pass("fhfma-peephole", lambda _arg, b: FhfmaPeepholePass(bridge=b))
 
 
 def get_pass(spec: str, *, bridge: CubitBridge | None = None) -> RewritePass:

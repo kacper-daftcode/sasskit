@@ -303,6 +303,19 @@ class TuneOrchestrator:
                     ("rw_l2_evict_first_wide", seed_sass, ["l2-policy:evict-first-wide"], False),
                     ("rw_shfl_ffma_y0", seed_sass, ["sm120-shfl-ffma-y0"], False),
                 ]
+                has_fhfma_cand = bool(
+                    seed_parsed_k is not None
+                    and any(
+                        ins.base_op.upper() == "FFMA" and ins.guard is None
+                        for ins in seed_parsed_k.insns[: seed_parsed_k.tail]
+                    )
+                    and any(
+                        ins.base_op.upper() in ("SHF", "LOP3", "HADD2")
+                        for ins in seed_parsed_k.insns[: seed_parsed_k.tail]
+                    )
+                )
+                if has_fhfma_cand:
+                    immediate_bundles.append(("rw_fhfma_peephole", seed_sass, ["fhfma-peephole"], False))
                 has_tc_ldgsts = bool(
                     seed_parsed_k is not None
                     and any(

@@ -460,6 +460,13 @@ class CertificationFunnel:
             _seed_parsed_once is not None
             and any(ins.base_op.upper() in _PC_SENSITIVE for ins in _seed_parsed_once.insns)
         )
+        from sasskit.audit.rules_common import count_rd8_p0_soundness_violations
+
+        self._seed_rd8_p0_counts: dict[str, int] = (
+            count_rd8_p0_soundness_violations(_seed_parsed_once, self.arch)
+            if _seed_parsed_once is not None
+            else {}
+        )
 
         # Precompute seed legality reports lazily keyed by (use_cubin_frozen, sync_classes)
         # and eagerly populate the default seed_legality attribute.
@@ -876,6 +883,30 @@ class CertificationFunnel:
                     detail=detail,
                     metrics=metrics,
                 )
+
+            # Step B.5: Fail-closed RD8 Wave 4 P0 silicon soundness check
+            # (blocks newly introduced [Wx:Y:S01]->[Bx], DEPBAR.LE S<4, unbarriered/non-uniform
+            # S2UR, R2UR Tier-3 Stage-0 12c(Y=0), and single-buffered LDGSTS.E.BYPASS SMEM WAW).
+            from sasskit.audit.rules_common import (
+                count_rd8_p0_soundness_violations,
+                diff_rd8_p0_soundness,
+            )
+
+            cand_k_rd8 = _pick_parsed_kernel(parse_frozen_sass(report_src, arch=self.arch), self.kernel_name)
+            if cand_k_rd8 is not None:
+                cand_rd8_counts = count_rd8_p0_soundness_violations(cand_k_rd8, self.arch)
+                rd8_regs = diff_rd8_p0_soundness(self._seed_rd8_p0_counts, cand_rd8_counts)
+                metrics["rd8_p0_soundness_ok"] = not rd8_regs
+                if rd8_regs:
+                    metrics["rd8_p0_regressions"] = rd8_regs
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    return GateResult(
+                        gate="gate1_legality",
+                        ok=False,
+                        elapsed_ms=elapsed_ms,
+                        detail=f"RD8 P0 silicon soundness REJECTED: {', '.join(rd8_regs)}",
+                        metrics=metrics,
+                    )
 
             # Step C: optional nvl-verify V1-V6 check
             if nvl_verify_bin is not None and cand_cubin is not None:
