@@ -831,9 +831,9 @@ def test_patch_binary_wheel_zip(tmp_path: Path) -> None:
 
 
 def _gpu0_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Build subprocess environment pinned strictly to idle GPU 0 (never touch busy GPU 5)."""
+    """Build subprocess environment honoring caller CUDA_VISIBLE_DEVICES (defaulting to logical 0)."""
     env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = "0"
+    env.setdefault("CUDA_VISIBLE_DEVICES", "0")
     for k in (
         "LD_PRELOAD",
         "SASSKIT_MODE",

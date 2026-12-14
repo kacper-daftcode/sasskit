@@ -246,7 +246,12 @@ class RegRescuePass:
             return None
         ra_target = "sm120" if arch in ("sm_120", "sm_121a") else None
         try:
-            out_text, reports = self.bridge.ra_full(sass_text, arch=arch, target=ra_target)
+            out_text, reports = self.bridge.ra_full(
+                sass_text,
+                arch=arch,
+                target=ra_target,
+                allow_uninit_entry=(ra_target is not None),
+            )
         except Exception:
             if ra_target is not None:
                 try:

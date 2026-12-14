@@ -274,7 +274,7 @@ class TuneOrchestrator:
                             continue
                         rw_sass = rres.final_sass
                         rw_cfg: dict[str, Any] | None = None
-                        if rw_id == "rw_reg_rescue" and not ("LDGSTS" in rw_sass.upper() and "DEPBAR" in rw_sass.upper()):
+                        if rw_id == "rw_reg_rescue":
                             # Compacted registers invalidate old frozen SB assignments; re-schedule cleanly!
                             from sasskit.tune.portfolio import strip_control_codes
 

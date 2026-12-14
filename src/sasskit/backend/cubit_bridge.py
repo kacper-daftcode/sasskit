@@ -411,11 +411,20 @@ class CubitBridge:
         arch: str | None = None,
         target: str | None = None,
         no_share: bool = False,
+        allow_uninit_entry: bool = False,
     ) -> tuple[str, list[dict[str, Any]]]:
         self._auto_select_for_arch(arch)
         fn = self._require("ra_full")
-        if target is not None or no_share:
-            out_text, reports = fn(sass_text, target=target, no_share=no_share)
+        if target is not None or no_share or allow_uninit_entry:
+            try:
+                out_text, reports = fn(
+                    sass_text,
+                    target=target,
+                    no_share=no_share,
+                    allow_uninit_entry=allow_uninit_entry,
+                )
+            except TypeError:
+                out_text, reports = fn(sass_text, target=target, no_share=no_share)
         else:
             out_text, reports = fn(sass_text)
         return str(out_text), list(reports)

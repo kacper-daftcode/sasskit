@@ -36,6 +36,7 @@ from sasskit.backend.patcher import PatchError, patch_binary
 from sasskit.certify.bench_local import (
     BenchExecutor,
     CudaDriverBenchExecutor,
+    PersistentSubprocessBenchExecutor,
     SubprocessBenchExecutor,
 )
 from sasskit.certify.bench_zoneb import ZoneBBenchExecutor
@@ -381,10 +382,20 @@ def _cmd_tune(args: argparse.Namespace) -> int:
         executor = None
         run_silicon = False
     elif exec_mode == "local":
+        dev = int(getattr(args, "device", 0) or 0)
         if args.bench_cmd:
-            executor = SubprocessBenchExecutor(args.bench_cmd)
+            if getattr(args, "bench_daemon", False):
+                executor = PersistentSubprocessBenchExecutor(args.bench_cmd, device=dev)
+            else:
+                executor = SubprocessBenchExecutor(args.bench_cmd, device=dev)
+        elif (
+            in_path.suffix.lower() == ".cubin"
+            and in_path.with_suffix(".json").is_file()
+            and in_path.with_suffix(".ttir").is_file()
+        ):
+            executor = CudaDriverBenchExecutor.from_triton_cubin(in_path, device=dev)
         else:
-            executor = CudaDriverBenchExecutor(device=0)
+            executor = CudaDriverBenchExecutor(device=dev)
         run_silicon = True
     elif exec_mode == "zone-b":
         sock = args.trayd_sock or os.environ.get("NVL_TRAYD_SOCK")
@@ -438,7 +449,14 @@ def _cmd_tune(args: argparse.Namespace) -> int:
     )
 
     orch = TuneOrchestrator(bridge=bridge, executor=executor)
-    result = orch.tune(seed_cubin, seed_sass, config=cfg)
+    try:
+        result = orch.tune(seed_cubin, seed_sass, config=cfg)
+    finally:
+        if executor is not None and hasattr(executor, "close"):
+            try:
+                executor.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
 
     if out_is_sass and out_path is not None and result.best_sass is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1079,6 +1097,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="CMD",
         help="External benchmark command template supporting {cubin}, {kernel}, {device}, {power_mode}",
+    )
+    p_tune.add_argument(
+        "--bench-daemon",
+        action="store_true",
+        default=False,
+        help="Keep --bench-cmd alive as a persistent line-delimited JSON-RPC daemon across AB/BA pairs (~10x faster Gate 3)",
+    )
+    p_tune.add_argument(
+        "--device",
+        type=int,
+        default=0,
+        metavar="ID",
+        help="Logical CUDA device ordinal for local executor (default: 0, honors CUDA_VISIBLE_DEVICES)",
     )
     p_tune.add_argument(
         "--executor",

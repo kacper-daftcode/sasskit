@@ -861,3 +861,74 @@ def test_live_sm120_silicon_4gate_and_tune_orchestrator(tmp_path: Path) -> None:
     saved_cert = json.loads(out_cert_path.read_text(encoding="utf-8"))
     assert saved_cert["accepted"] is True
     assert saved_cert["best_cert"]["abba"]["wins"] >= 13
+
+
+def test_persistent_subprocess_bench_daemon_and_triton_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sasskit.certify.bench_local import (
+        PersistentSubprocessBenchExecutor,
+        load_triton_kernel_spec,
+    )
+
+    # 1. Persistent JSON-RPC bench daemon spawns ONCE across multiple run_abba() calls
+    pid_log = tmp_path / "pids.log"
+    order_log = tmp_path / "order.log"
+    daemon_script = tmp_path / "daemon.py"
+    daemon_script.write_text(
+        "import json, os, sys\n"
+        f"with open({str(pid_log)!r}, 'a') as f: f.write(str(os.getpid()) + '\\n')\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('op') == 'quit':\n"
+        "        print(json.dumps({'ok': True}), flush=True)\n"
+        "        break\n"
+        "    tag = 'A' if req['cubin'].endswith('seed.cubin') else 'B'\n"
+        f"    with open({str(order_log)!r}, 'a') as f: f.write(tag + '\\n')\n"
+        "    us = 100.0 if tag == 'A' else 92.0\n"
+        "    print(json.dumps({'elapsed_us': us, 'output_sha256': 'c' * 64}), flush=True)\n",
+        encoding="utf-8",
+    )
+    with PersistentSubprocessBenchExecutor([sys.executable, str(daemon_script)], device=None) as ex:
+        r1 = ex.run_abba(b"seed", b"cand1", "k", reps=6, min_wins=5, min_gain_pct=1.0)
+        r2 = ex.run_abba(b"seed", b"cand2", "k", reps=6, min_wins=5, min_gain_pct=1.0)
+    assert r1.accepted and r2.accepted
+    assert r1.wins == 6 and r2.wins == 6
+    assert len(pid_log.read_text().splitlines()) == 1, "Daemon must spawn exactly once!"
+    tags = order_log.read_text().splitlines()
+    # First run: A, B, B, B + A, B, B, A, A, B, B, A, A, B, B, A
+    assert tags[:4] == ["A", "B", "B", "B"]
+    assert tags[4:16] == ["A", "B", "B", "A", "A", "B", "B", "A", "A", "B", "B", "A"]
+
+    # 2. Triton companion .json + .ttir signature loader
+    cubin_p = tmp_path / "dummy_triton_k.cubin"
+    cubin_p.write_bytes(b"\x7fELF")
+    (tmp_path / "dummy_triton_k.json").write_text(
+        json.dumps({"name": "dummy_triton_k", "num_warps": 8, "shared": 64, "global_scratch_size": 0, "profile_scratch_size": 0}),
+        encoding="utf-8",
+    )
+    (tmp_path / "dummy_triton_k.ttir").write_text(
+        "module {\n"
+        "  tt.func public @dummy_triton_k(%in_ptr0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, "
+        "%in_out_ptr0: !tt.ptr<bf16>, %out_ptr0: !tt.ptr<bf16>, %xnumel: i32, %ks0: i64) attributes {noinline = false} {\n"
+        "    %0 = tt.make_range {end = 512 : i32, start = 0 : i32} : tensor<512xi32>\n"
+        "    tt.return\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    spec = load_triton_kernel_spec(cubin_p, xnumel=4096, buffer_bytes=8192)
+    assert spec.kernel_name == "dummy_triton_k"
+    assert spec.block == (256, 1, 1)
+    assert spec.grid == (8, 1, 1)
+    assert spec.shared_mem_bytes == 64
+    assert [p.role for p in spec.params] == ["input", "inout", "output", "scalar", "scalar"]
+    assert [a.kind for a in spec.arg_specs[:5]] == ["input", "inout", "output", "i32", "i64"]
+    assert len(spec.arg_specs) == 7  # 5 ttir params + 2 trailing u64 scratch ptrs
+
+    # 3. Foreign compute process guard refuses ANY physical GPU with foreign PIDs
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr("sasskit.certify.bench_local._query_gpu_compute_pids", lambda phys: [99999])
+    ex_guard = CudaDriverBenchExecutor(device=0)
+    with pytest.raises(RuntimeError, match="foreign compute processes"):
+        ex_guard.run_abba(b"", b"", "k")

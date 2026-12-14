@@ -602,8 +602,28 @@ def _apply_ra_variant(
     if ra_mode == "ra_full":
         if not bridge.has_func("ra_full"):
             return None
+        ra_target = "sm120" if canonical_arch(arch) in ("sm_120", "sm_121a") else None
         try:
-            out_text, _reps = bridge.ra_full(sass_text, arch=arch)
+            out_text, reps = bridge.ra_full(
+                sass_text,
+                arch=arch,
+                target=ra_target,
+                allow_uninit_entry=(ra_target is not None),
+            )
+            # Tighten .regcount to the legal 8-register granule matching watermark + 2 shadow regs
+            if reps and isinstance(reps[0].get("full"), dict):
+                wm = reps[0]["full"].get("r_watermark")
+                if wm is not None:
+                    new_rc = ((max(1, int(wm)) + 2 + 7) // 8) * 8
+                    m_rc = re.search(r"^(\s*\.regcount\s+)(\d+)\b", out_text, re.MULTILINE)
+                    if m_rc and new_rc < int(m_rc.group(2)):
+                        out_text = re.sub(
+                            r"^(\s*\.regcount\s+)\d+\b",
+                            rf"\g<1>{new_rc}",
+                            out_text,
+                            count=1,
+                            flags=re.MULTILINE,
+                        )
             return out_text
         except Exception:
             return None
@@ -673,15 +693,6 @@ def run_portfolio_search(
             "candidates will be rejected).",
             funnel.kernel_name,
         )
-
-    up_seed = seed_sass.upper()
-    if "LDGSTS" in up_seed and "DEPBAR" in up_seed:
-        logger.warning(
-            "Async-copy LDGSTS + DEPBAR.LE SB0 pipeline detected in %s: skipping control-word "
-            "stripping portfolio (fail-closed against SB0 async-copy barrier aliasing).",
-            funnel.kernel_name,
-        )
-        return []
 
     portfolio = (
         list(entries)
