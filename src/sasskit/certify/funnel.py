@@ -96,6 +96,21 @@ def _verify_opaque_raw_barrier_invariance(
 
     barrier_diffs: list[int] = []
     order_diffs: list[int] = []
+    raw_stall_drops: list[int] = []
+    raw_indices = [
+        i
+        for i, ins in enumerate(seed_k.insns)
+        if ins.base_op.lower().startswith("__raw__") or "__raw__0x" in ins.raw_line.lower()
+    ]
+    pre_raw_guarded: set[int] = set()
+    for ri in raw_indices:
+        r_blk = seed_k.block_of(ri)
+        lo = max(0, ri - 16)
+        if r_blk is not None:
+            lo = max(lo, r_blk.start)
+        for pi in range(lo, ri):
+            pre_raw_guarded.add(pi)
+
     for idx, (s_ins, c_ins) in enumerate(zip(seed_k.insns, cand_k.insns)):
         if _insn_signature_for_raw_guard(s_ins, seed_k.labels) != _insn_signature_for_raw_guard(
             c_ins, cand_k.labels
@@ -103,11 +118,20 @@ def _verify_opaque_raw_barrier_invariance(
             order_diffs.append(idx)
         if _barrier_tuple(s_ins) != _barrier_tuple(c_ins):
             barrier_diffs.append(idx)
+        if (
+            idx in pre_raw_guarded
+            and s_ins.ctrl is not None
+            and c_ins.ctrl is not None
+            and (c_ins.ctrl.stall < s_ins.ctrl.stall or c_ins.ctrl.hw_stall() < s_ins.ctrl.hw_stall())
+        ):
+            raw_stall_drops.append(idx)
 
     if barrier_diffs:
         return False, "barrier_changed", barrier_diffs
     if order_diffs:
         return False, "insn_reordered_or_modified", order_diffs
+    if raw_stall_drops:
+        return False, "stall_lowered_before_opaque_raw", raw_stall_drops
     return True, "ok", []
 
 
@@ -528,10 +552,12 @@ class CertificationFunnel:
         relocate_metadata: bool = True,
         standalone: bool = False,
         driver_abi: int = 13,
+        template_override: bytes | None = None,
     ) -> tuple[GateResult, bytes | None, dict[str, Any] | None]:
         """Gate 0: Assemble candidate via ``cubit`` fail-closed guards (0 OPEX, 0 bugs)."""
         t0 = time.perf_counter()
-        use_standalone = standalone or not self.seed_cubin
+        tmpl_bytes = template_override if template_override is not None else self.seed_cubin
+        use_standalone = standalone or not tmpl_bytes
         try:
             if use_standalone:
                 cubin_bytes, meta = self.bridge.asm_standalone(
@@ -543,7 +569,7 @@ class CertificationFunnel:
             else:
                 cubin_bytes, meta = self.bridge.asm_template(
                     cand_sass,
-                    self.seed_cubin,
+                    tmpl_bytes,
                     config=config,
                     kernel=self.kernel_name,
                     allow_regcount_change=allow_regcount_change,
@@ -719,6 +745,43 @@ class CertificationFunnel:
                 diff_ok, lc_reason = _validate_length_changed_legality(
                     seed_rep, cand_rep, strict_reuse_zero=False
                 )
+
+            # When seed itself already uses hardware counter-based scoreboard sharing
+            # (recycle_stale > 0, e.g. >5 concurrent LDSMs on SM120 with SB0 reserved for
+            # LDGDEPBAR), recoloring scoreboards across instructions moves the recycle-stale
+            # key indices without introducing any RAW/WAR/WAW/dep/store/reuse hazard. Accept
+            # fail-closed ONLY when every new finding is exclusively `recycle-stale`, zero
+            # closer findings exist, and all scoreboard/flow counts are <= seed.
+            if (
+                not diff_ok
+                and not not_comp
+                and not closer_findings
+                and new_findings
+                and all(
+                    f.get("list") == "scoreboard"
+                    and str(f.get("key", "")).startswith("recycle-stale ")
+                    for f in new_findings
+                )
+            ):
+                s_sb = seed_rep.get("scoreboard", {})
+                c_sb = cand_rep.get("scoreboard", {})
+                s_fl = seed_rep.get("flow", {})
+                c_fl = cand_rep.get("flow", {})
+                if (
+                    int(s_sb.get("recycle_stale", 0)) > 0
+                    and int(c_sb.get("recycle_stale", 0)) <= int(s_sb.get("recycle_stale", 0))
+                    and int(c_fl.get("recycle_stale", 0)) <= int(s_fl.get("recycle_stale", 0))
+                    and int(c_sb.get("raw", 0)) <= int(s_sb.get("raw", 0))
+                    and int(c_sb.get("war", 0)) <= int(s_sb.get("war", 0))
+                    and int(c_sb.get("waw", 0)) <= int(s_sb.get("waw", 0))
+                    and int(c_sb.get("wrap_raw", 0)) <= int(s_sb.get("wrap_raw", 0))
+                    and int(c_sb.get("wrap_war", 0)) <= int(s_sb.get("wrap_war", 0))
+                    and int(c_fl.get("raw", 0)) <= int(s_fl.get("raw", 0))
+                    and int(c_fl.get("war", 0)) <= int(s_fl.get("war", 0))
+                    and int(c_fl.get("ends", 0)) <= int(s_fl.get("ends", 0))
+                ):
+                    diff_ok = True
+                    metrics["recycle_stale_recolored_ok"] = True
 
             sb = cand_rep.get("scoreboard", {})
             fl = cand_rep.get("flow", {})
@@ -1055,6 +1118,7 @@ class CertificationFunnel:
         nvl_verify_bin: str | Path | None = None,
         max_regression_pct: float = 5.0,
         deduplicate: bool = True,
+        template_override: bytes | None = None,
     ) -> tuple[CandidateCert, bytes | None]:
         """Run CPU Gates 0 -> 1 -> 2 fail-closed; never touches the GPU."""
         cid = candidate_id or self._next_candidate_id()
@@ -1070,6 +1134,7 @@ class CertificationFunnel:
             relocate_metadata=relocate_metadata,
             standalone=standalone,
             driver_abi=driver_abi,
+            template_override=template_override,
         )
         gates.append(g0)
         if not g0.ok or cubin_bytes is None:

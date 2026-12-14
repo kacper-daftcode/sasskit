@@ -452,11 +452,17 @@ def test_funnel_gate1_opaque_raw_fail_closed_and_portfolio_guard(
     assert cert_reuse.gates[1].metrics["opaque_raw_barrier_change"] is False
     assert cert_reuse.gates[1].metrics["verdict"] == "clean"
 
-    # 4. Stall-only tweak (same barriers) -> PASSES Gate 1!
+    # 4. Stall-only raise tweak (same barriers) -> PASSES Gate 1!
     stall_sass = seed_frozen.replace("[B------:R-:W3:Y:S02] S2R", "[B------:R-:W3:Y:S03] S2R")
     g1_stall = funnel.gate1_legality(stall_sass, None)
     assert g1_stall.ok is True, g1_stall.detail
     assert g1_stall.metrics["opaque_raw_barrier_change"] is False
+
+    # 4b. Stall LOWERING before an opaque __raw__ word -> FAILS CLOSED (proven on RCKangaroo KernelB L52->L53 misaligned address)!
+    lower_before_raw = seed_frozen.replace("[B------:R-:W3:Y:S02] S2R", "[B------:R-:W3:Y:S01] S2R")
+    g1_lower = funnel.gate1_legality(lower_before_raw, None)
+    assert g1_lower.ok is False, "lowering stall before opaque __raw__ must fail closed"
+    assert g1_lower.metrics["opaque_raw_violation_reason"] == "stall_lowered_before_opaque_raw"
 
     # 5. Portfolio search on kernel containing __raw__: every entry runs through funnel,
     #    barrier-reallocating configs are rejected fail-closed & logged cleanly!

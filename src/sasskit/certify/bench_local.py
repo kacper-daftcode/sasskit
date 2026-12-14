@@ -1629,7 +1629,7 @@ class CudaDriverBenchExecutor:
                 f"GPU safety guard: refusing to run on physical device {phys} "
                 f"with foreign compute processes {foreign_pids}. Pin to an idle GPU via CUDA_VISIBLE_DEVICES."
             )
-        if phys == 5:
+        if phys == 5 and self._ctx is None:
             util = _query_gpu_utilization_pct(phys)
             if util is None or util >= self.busy_util_threshold_pct:
                 raise RuntimeError(

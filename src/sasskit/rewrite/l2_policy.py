@@ -49,8 +49,9 @@ from sasskit.rewrite.pipeline import (
 
 _DESC_UR_RE = re.compile(r"desc\[\s*UR(\d+)\s*\]", re.IGNORECASE)
 _ENL2_TARGET_WIDTHS = frozenset({"64", "128", "U64", "256"})
+_WIDE_LOAD_WIDTHS = frozenset({"64", "128", "U64", "256"})
 _EVICT_FIRST_DESC = DESC_POLICY_EVICT_FIRST
-_VALID_MODES = frozenset({"fix-enl2", *DESC_POLICY_BY_MODE.keys()})
+_VALID_MODES = frozenset({"fix-enl2", "evict-first-wide", *DESC_POLICY_BY_MODE.keys()})
 
 
 def _known_policy_urs(kernel: KernelIR, desc_val: int, mode: str) -> set[int]:
@@ -123,10 +124,16 @@ class L2PolicyPass:
         if norm_mode == "fix-enl2":
             self.supported_archs = frozenset({"sm_120", "sm_121a"})
             self.desc_val = _EVICT_FIRST_DESC if evict_first_desc is None else int(evict_first_desc)
+            self.wide_only = False
+        elif norm_mode == "evict-first-wide":
+            self.supported_archs = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
+            self.desc_val = DESC_POLICY_EVICT_FIRST if evict_first_desc is None else int(evict_first_desc)
+            self.wide_only = True
         else:
             self.supported_archs = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
             default_desc = DESC_POLICY_BY_MODE[norm_mode]
             self.desc_val = default_desc if evict_first_desc is None else int(evict_first_desc)
+            self.wide_only = False
         # Preserve backwards-compatible attribute name
         self.evict_first_desc = self.desc_val
         self.bridge = bridge
@@ -186,7 +193,7 @@ class L2PolicyPass:
             bop = ins.base_op.upper()
             if bop not in ("LDG", "LDGSTS"):
                 continue
-            if self.mode == "evict-first":
+            if self.mode in ("evict-first", "evict-first-wide"):
                 # Never overwrite explicit cache policies (.EF, .EL evict-last, .CS, .LU),
                 # and never apply evict-first to TC-tiled LDGSTS (destroys inter-CTA L2 tile reuse!).
                 if (
@@ -196,6 +203,8 @@ class L2PolicyPass:
                     or ins.has_modifier("LU")
                     or (has_tc and bop == "LDGSTS")
                 ):
+                    continue
+                if self.wide_only and not any(ins.has_modifier(w) for w in _WIDE_LOAD_WIDTHS):
                     continue
             desc_ur: int | None = None
             for op in ins.operands:

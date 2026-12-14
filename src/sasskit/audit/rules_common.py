@@ -54,9 +54,11 @@ _MEM_STORE_SLOT_OPS = frozenset({"STG", "STS", "STL", "STSM", "ST"})
 _ASYNC_PROXY_CONSUMER_OPS = frozenset({"UTMASTG", "UTCHMMA", "UTCQMMA", "UTCOMMA"})
 _UNIFORM_ALU_QUAD_OPS = frozenset({
     "UIADD3", "UIMAD", "ULOP3", "USHF", "ULEA", "UISETP", "UFSETP",
-    "USEL", "UPRMT", "UFFMA", "UFMUL", "UFADD", "UIMNMX", "UFMNMX",
-    "UVIADD", "UIADD", "UMOV", "USGXT", "UFLO", "UPOPC",
+    "USEL", "UPRMT", "UFFMA", "UFMUL", "UFADD", "UIMNMX", "UVIMNMX",
+    "UFMNMX", "UVIADD", "UIADD", "UMOV", "USGXT", "UFLO", "UPOPC",
+    "UBREV", "UF2FP", "UFSEL", "UPLOP3",
 })
+_UNIFORM_64B_SRC_PAIR_OPS = frozenset({"UMOV", "USEL", "UIADD3", "UISETP", "UIMNMX"})
 _NO_DST_SLOT_OPS = frozenset({
     "STG", "STS", "STL", "ST", "STSM", "STTM",
     "UTMASTG", "UTMALDG", "UTMACCTL", "UTMACMDFLUSH",
@@ -781,6 +783,7 @@ def analyze_rfc_zero_write_snoop(
     *,
     bypass_close_cycles: int = 6,
     overrides: dict[int, tuple[ControlWord | None, tuple[str, ...]]] | None = None,
+    only_block_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Per-basic-block 6-entry ``(slot in {0,1,2} x bank in {0,1})`` zero-write-snoop RFC verifier.
 
@@ -797,7 +800,17 @@ def analyze_rfc_zero_write_snoop(
     if not kernel.insns:
         return []
 
-    eff_insns = [_apply_insn_override(ins, overrides) for ins in kernel.insns]
+    eff_cache: dict[int, SassInsn] = {}
+
+    def get_eff(idx: int) -> SassInsn:
+        if not overrides or idx not in overrides:
+            return kernel.insns[idx]
+        cached = eff_cache.get(idx)
+        if cached is None:
+            cached = _apply_insn_override(kernel.insns[idx], overrides)
+            eff_cache[idx] = cached
+        return cached
+
     hazards: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, int, int, int, int, int]] = set()
 
@@ -814,11 +827,17 @@ def analyze_rfc_zero_write_snoop(
             seen_keys.add(key)
             hazards.append(item)
 
-    blk_ranges: list[tuple[int, int, tuple[int, ...]]] = (
-        [(blk.start, blk.end, blk.succ) for blk in kernel.blocks]
-        if kernel.blocks
-        else [(0, len(eff_insns), ())]
-    )
+    if kernel.blocks:
+        if only_block_ids is not None:
+            blk_ranges = [
+                (blk.start, blk.end, blk.succ)
+                for blk in kernel.blocks
+                if blk.id in only_block_ids
+            ]
+        else:
+            blk_ranges = [(blk.start, blk.end, blk.succ) for blk in kernel.blocks]
+    else:
+        blk_ranges = [(0, len(kernel.insns), ())]
     blk_by_id = {blk.id: blk for blk in kernel.blocks}
 
     def step_insn(
@@ -954,7 +973,7 @@ def analyze_rfc_zero_write_snoop(
         dirty_start_cy: dict[int, int] = {}
         cur_cy = 0
         for i in range(b_start, b_end):
-            cur_cy = step_insn(eff_insns[i], rfc, cur_cy, dirty_start_cy, allow_populate=True)
+            cur_cy = step_insn(get_eff(i), rfc, cur_cy, dirty_start_cy, allow_populate=True)
 
         # If a dirty RFC entry survived block exit (no Y=0 flush on terminator),
         # check immediate successor block(s) for dirty hits before eviction / Y=0 flush.
@@ -971,7 +990,7 @@ def analyze_rfc_zero_write_snoop(
                     if not any(v.dirty_by is not None for v in s_rfc.values()):
                         break
                     s_cy = step_insn(
-                        eff_insns[si], s_rfc, s_cy, s_dirty_cy, allow_populate=False
+                        get_eff(si), s_rfc, s_cy, s_dirty_cy, allow_populate=False
                     )
 
     return hazards
@@ -2313,16 +2332,42 @@ def rule_com_013_urf_128b_quad_conflict(ctx: AuditContext) -> list[AuditFinding]
             if op_up not in _UNIFORM_ALU_QUAD_OPS or ins.guard == "@!PT":
                 continue
 
-            src_urs = [u for u in ins.src_ugprs() if 0 <= u < 63]
-            if len(src_urs) < 2:
+            src_urs = [u for u in ins.src_ugprs() if 0 <= u < 64]
+            if not src_urs:
                 continue
 
-            # Expand 64-bit uniform source pairs (e.g. UIMAD.WIDE src2 or .64)
-            expanded_urs = list(src_urs)
-            if (op_up == "UIMAD" and ins.has_modifier("WIDE")) or ins.has_modifier("64"):
-                last_u = src_urs[-1]
-                if last_u + 1 < 63 and (last_u + 1) not in expanded_urs:
-                    expanded_urs.append(last_u + 1)
+            # Expand 64-bit uniform source pairs (matching cubit cr19 N-URF1):
+            # - `.64`/`.U64`/`.S64` on UMOV/USEL/UIADD3/UISETP/UIMNMX expands all source URs
+            # - `UIMAD.WIDE` expands ONLY the trailing non-predicate 64-bit addend UR pair
+            has_64 = ins.has_modifier("64") or ins.has_modifier("U64") or ins.has_modifier("S64")
+            wide_addend_ur: int | None = None
+            if op_up == "UIMAD" and ins.has_modifier("WIDE"):
+                didx = ins._dst_ugpr_slot()
+                for op_idx in range(len(ins.operands) - 1, -1, -1):
+                    if didx is not None and op_idx == didx:
+                        continue
+                    tok = ins.operands[op_idx].strip()
+                    if re.fullmatch(r"!?(?:UP|P)(?:T|\d+)", tok, re.IGNORECASE):
+                        continue
+                    m_add = re.search(r"\bUR(\d+)\b", tok)
+                    if m_add:
+                        u_add = int(m_add.group(1))
+                        if 0 <= u_add < 64:
+                            wide_addend_ur = u_add
+                    break
+
+            expanded_urs: list[int] = []
+            for u in src_urs:
+                if u not in expanded_urs:
+                    expanded_urs.append(u)
+                expand_pair = (has_64 and op_up in _UNIFORM_64B_SRC_PAIR_OPS) or (
+                    wide_addend_ur is not None and u == wide_addend_ur
+                )
+                if expand_pair and u + 1 < 64 and (u + 1) not in expanded_urs:
+                    expanded_urs.append(u + 1)
+
+            if len(expanded_urs) < 2:
+                continue
 
             quads = sorted({u >> 2 for u in expanded_urs})
             q_cnt = len(quads)

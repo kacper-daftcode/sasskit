@@ -1133,4 +1133,109 @@ def test_l2_policy_skips_el_and_tc_ldgsts_and_portfolio_reserves_async_depbar_sb
             assert ":W0:" not in line and ":R0:" not in line, f"SB0 aliased: {line}"
 
 
+def test_evict_first_wide_and_cr19_udp_and_reverse_licm_and_mma_portfolio() -> None:
+    """Verify P0/P1/P2 upgrades: evict-first-wide, cr19 21/21 UDP UR63, reverse-LICM RegRescue, and MMA spacing."""
+    from sasskit.audit.engine import AuditContext
+    from sasskit.audit.rules_common import rule_com_013_urf_128b_quad_conflict
+    from sasskit.rewrite.l2_policy import L2PolicyPass
+    from sasskit.rewrite.reg_rescue import _find_reverse_licm_candidates, _apply_reverse_licm_sinking
+    from sasskit.tune.orchestrator import TuneConfig
+    from sasskit.tune.portfolio import build_portfolio
+
+    # 1. l2-policy:evict-first-wide targets LDG.E.128 while preserving 32-bit scalar LDG.E lookup tables in L2
+    sass_mixed = """
+.entry mixed_ldg_k
+    .reg R0-R15
+    .regcount 32
+    [B------:R-:W0:Y:S04] LDCU.64 UR4, c[0x0][0x358] ;
+    [B------:R-:W-:Y:S02] MOV R6, 0x10 ;
+L_0:
+    [B0-----:R-:W1:Y:S04] LDG.E R8, desc[UR4][R2.64] ;
+    [B------:R-:W2:Y:S04] LDG.E.128 R12, desc[UR4][R4.64] ;
+    [B------:R-:W-:Y:S04] IADD3 R6, PT, PT, R6, -0x1, RZ ;
+    [B------:R-:W-:-:S13] ISETP.GT.AND P0, PT, R6, RZ, PT ;
+    [B-12---:R-:W-:Y:S05] @P0 BRA L_0 ;
+    [B------:R-:W-:Y:S05] EXIT ;
+.endentry
+"""
+    k_mix = parse_frozen_sass(sass_mixed, arch="sm_120")[0]
+    p_wide = L2PolicyPass(mode="evict-first-wide")
+    sites_w = p_wide.analyze(k_mix)
+    assert len(sites_w) == 1, f"Expected only LDG.E.128 targeted, got {sites_w}"
+    res_w = p_wide.apply(k_mix, sites_w)
+    assert res_w.applied
+    assert "LDG.E R8, desc[UR4]" in res_w.sass_text
+    assert "LDG.E.128 R12, desc[UR6]" in res_w.sass_text
+
+    # 2. cr19 21/21 UDP opcodes + real UR63 + slot-1/2 URd on ULOP3/UIMNMX + .64/UIMAD.WIDE expansion
+    sass_udp = """
+.entry udp_cr19_k
+    .reg R0-R7
+    .regcount 32
+    [B------:R-:W-:Y:S04] ULOP3.LUT UP0, UR4, UR8, UR63, URZ, 0xc0, !UPT ;
+    [B------:R-:W-:Y:S04] UIMNMX.U64 UP0, UP1, UR10, UR12, UR16, !UPT, !UPT ;
+    [B------:R-:W-:Y:S04] UIMAD.WIDE.U32 UR20, UR4, 0x4, UR62 ;
+    [B------:R-:W-:Y:S04] UIMAD.WIDE.U32 UR22, UR4, UR7, URZ ;
+    [B------:R-:W-:Y:S05] EXIT ;
+.endentry
+"""
+    k_udp = parse_frozen_sass(sass_udp, arch="sm_120")[0]
+    assert k_udp.insns[0].dst_ugprs() == (4,)
+    assert set(k_udp.insns[0].src_ugprs()) == {8, 63}
+    assert k_udp.insns[1].dst_ugprs() == (10, 11)
+    assert set(k_udp.insns[1].src_ugprs()) == {12, 16}
+    ctx = AuditContext(kernel=k_udp, arch="sm_120", laws={"common": {"urf_quad_min_quads": 2}})
+    findings = rule_com_013_urf_128b_quad_conflict(ctx)
+    # 4th insn (UIMAD.WIDE with URZ addend) must NOT expand multiplicand UR7 -> UR8 (only 1 quad Q1)
+    assert len(findings) == 1 and findings[0].metadata["site_count"] == 3, findings
+
+    # 3. Reverse-LICM pure-ALU candidate detection, CFG-dominance + wide-alias safety, and sinking
+    body_lines = [
+        "    [B------:R-:W-:Y:S02] S2R R2, SR_TID.X ;",
+        "    [B------:R-:W-:Y:S02] IADD3 R10, PT, PT, R2, 0x100, RZ ;",
+        "    [B------:R-:W-:Y:S02] IADD3 R13, PT, PT, R2, 0x200, RZ ;",
+    ]
+    for i in range(18):
+        body_lines.append(f"    [B------:R-:W-:Y:S02] MOV R3, 0x{i:x} ;")
+    body_lines.extend([
+        "    [B------:R-:W-:Y:S02] IMAD.WIDE.U32 R14, R3, 0x4, R12 ;",
+        "    [B------:R-:W-:Y:S02] IADD3 R11, PT, PT, R10, R3, RZ ;",
+        "    [B------:R-:W-:Y:S02] IADD3 R16, PT, PT, R13, R3, RZ ;",
+        "    [B------:R-:W-:Y:S05] EXIT ;",
+    ])
+    sass_rlicm = ".entry rlicm_k\n    .reg R0-R19\n    .regcount 40\n" + "\n".join(body_lines) + "\n.endentry\n"
+    k_rl = parse_frozen_sass(sass_rlicm, arch="sm_120")[0]
+    rl_cands = _find_reverse_licm_candidates(k_rl)
+    # R13 is touched by IMAD.WIDE R12:R13 so it MUST be refused; only R10 is safe to sink
+    assert [c["reg"] for c in rl_cands] == [10], rl_cands
+    sunk = _apply_reverse_licm_sinking(k_rl, rl_cands)
+    sunk_ins = [l.strip() for l in sunk.splitlines() if "[B" in l]
+    assert len(sunk_ins) == len(k_rl.insns)
+    assert "IADD3 R10, PT, PT, R2, 0x100, RZ" in sunk_ins[-4]
+
+    # CFG soundness: source R2 re-defined in loop after skipping def_idx must refuse sinking
+    bad_cfg = [
+        "L_HEAD:",
+        "    [B------:R-:W-:Y:S02] S2R R2, SR_TID.X ;",
+        "    [B------:R-:W-:Y:S02] @P0 BRA L_SKIP ;",
+        "    [B------:R-:W-:Y:S02] IADD3 R10, PT, PT, R2, 0x100, RZ ;",
+        "L_SKIP:",
+        "    [B------:R-:W-:Y:S02] @P1 BRA L_HEAD ;",
+    ] + [f"    [B------:R-:W-:Y:S02] MOV R3, 0x{i:x} ;" for i in range(18)] + [
+        "    [B------:R-:W-:Y:S02] IADD3 R11, PT, PT, R10, R3, RZ ;",
+        "    [B------:R-:W-:Y:S05] EXIT ;",
+    ]
+    k_bad = parse_frozen_sass(".entry bad_cfg\n    .reg R0-R15\n    .regcount 40\n" + "\n".join(bad_cfg) + "\n.endentry\n", arch="sm_120")[0]
+    assert _find_reverse_licm_candidates(k_bad) == []
+
+    # 4. SM120 MMA interlock portfolio entries & TuneConfig skip_stage1_portfolio defaults
+    p120 = build_portfolio("sm_120")
+    mma_entries = [e for e in p120 if "mma_only" in e.tags]
+    assert any(e.config.get("mma_spacing") == 1 and e.config.get("mma_acc_latency") == 1 for e in mma_entries)
+    assert any(e.config.get("mma_spacing") == 11 for e in mma_entries)
+    tc = TuneConfig()
+    assert tc.skip_stage1_portfolio is False and tc.stage1_large_insn_limit == 5000
+
+
+
 

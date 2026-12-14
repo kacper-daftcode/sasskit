@@ -438,6 +438,8 @@ def _cmd_tune(args: argparse.Namespace) -> int:
         max_workers=max(1, int(args.workers)),
         stage1_top_k=max(1, int(args.top_k)),
         stage2_enabled=bool(args.stage2),
+        skip_stage1_portfolio=bool(getattr(args, "rewrite_only", False)),
+        stage1_large_insn_limit=int(getattr(args, "stage1_large_limit", 5000)),
         standalone=standalone,
         run_silicon=run_silicon,
         max_silicon_evals=max(1, int(args.top_k)),
@@ -1138,6 +1140,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Enable Stage 2 M4.7 windowed instruction replay search",
+    )
+    p_tune.add_argument(
+        "--rewrite-only",
+        "--skip-stage1-portfolio",
+        dest="rewrite_only",
+        action="store_true",
+        default=False,
+        help="Skip Stage 1 23-config SchedConfig portfolio and run only fast Stage 1b deterministic rewrites",
+    )
+    p_tune.add_argument(
+        "--stage1-large-limit",
+        type=int,
+        default=5000,
+        metavar="N",
+        help="Auto-skip Stage 1 portfolio when kernel exceeds N instructions (default: 5000; 0 disables auto-skip)",
     )
     p_tune.add_argument("-o", "--output", default=None, metavar="OUT", help="Write winning .cubin (or .sass) to OUT")
     p_tune.add_argument("--cert", default=None, metavar="CERT_JSON", help="Write full certification JSON to CERT_JSON")

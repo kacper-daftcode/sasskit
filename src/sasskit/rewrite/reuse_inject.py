@@ -284,6 +284,14 @@ class ReuseInjectPass:
             )
         }
 
+        # Map each instruction index -> affected RFC block IDs ({blk.id} | set(blk.pred))
+        # so trial RFC verification runs O(block_size) instead of O(kernel_size)!
+        insn_affected_blks: dict[int, set[int]] = {}
+        for b in kernel.blocks:
+            aff = {b.id, *b.pred}
+            for bi in range(b.start, b.end):
+                insn_affected_blks[bi] = aff
+
         def introduces_rfc_hazard(
             cand_idx: int,
             cand_ctrl: ControlWord | None,
@@ -295,6 +303,7 @@ class ReuseInjectPass:
                 kernel,
                 bypass_close_cycles=self.bypass_close_cycles,
                 overrides=trial,
+                only_block_ids=insn_affected_blks.get(cand_idx),
             )
             return any(_rfc_hazard_key(h) not in active_base_keys for h in hz_list)
 

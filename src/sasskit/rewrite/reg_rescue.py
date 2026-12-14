@@ -43,6 +43,9 @@ from sasskit.rewrite.pipeline import (
 )
 
 _IMM_OR_RZ_RE = re.compile(r"^(?:RZ|0x[0-9a-fA-F]+|-?\d+)$", re.IGNORECASE)
+_REAL_PRED_RE = re.compile(r"\bU?P[0-6]\b", re.IGNORECASE)
+_REUSE_MOD_RE = re.compile(r"\.reuse\b", re.IGNORECASE)
+_PURE_REMAT_OPS = frozenset({"MOV", "IADD3", "LOP3", "SHF", "LEA"})
 _GRANULE = 8
 _SHADOW_REGS = 2  # SM120 BUG-040: declared EIATTR_REGCOUNT N exposes R0..R(N-3)
 
@@ -232,6 +235,253 @@ def _apply_remat_sinking(
     )
 
 
+_GPR_TOKEN_RE = re.compile(r"\bR(\d+)\b")
+_INDIRECT_OR_CALL_OPS = frozenset({"BRX", "BRXU", "JMX", "JMXU", "CALL", "RET"})
+_WIDE2_MODS = frozenset({"64", "U64", "S64", "F64", "WIDE"})
+_WIDE2_OPS = frozenset({"DFMA", "DMUL", "DADD", "DSETP", "FFMA2", "FMUL2", "FADD2", "CS2R"})
+_WIDE4_OPS = frozenset({"HMMA", "QMMA", "IMMA", "DMMA", "OMMA", "LDSM", "STSM"})
+
+
+def _compute_block_dominators(kernel: KernelIR) -> dict[int, set[int]]:
+    """Compute exact block dominator sets over ``kernel.blocks``."""
+    if not kernel.blocks:
+        return {}
+    all_ids = {b.id for b in kernel.blocks}
+    entry_id = kernel.blocks[0].id
+    dom: dict[int, set[int]] = {
+        b.id: ({entry_id} if b.id == entry_id else set(all_ids)) for b in kernel.blocks
+    }
+    changed = True
+    while changed:
+        changed = False
+        for b in kernel.blocks:
+            if b.id == entry_id:
+                continue
+            preds = [p for p in b.pred if p in dom]
+            if not preds:
+                new_dom = {b.id}
+            else:
+                inter = set(dom[preds[0]])
+                for p in preds[1:]:
+                    inter &= dom[p]
+                new_dom = inter | {b.id}
+            if new_dom != dom[b.id]:
+                dom[b.id] = new_dom
+                changed = True
+    return dom
+
+
+def _reachable_without(kernel: KernelIR, start_succs: tuple[int, ...], blocked_id: int) -> set[int]:
+    """Blocks reachable from ``start_succs`` in ``CFG \\ {blocked_id}``."""
+    by_id = {b.id: b for b in kernel.blocks}
+    seen: set[int] = set()
+    stack = [s for s in start_succs if s != blocked_id and s in by_id]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for nxt in by_id[cur].succ:
+            if nxt != blocked_id and nxt not in seen and nxt in by_id:
+                stack.append(nxt)
+    return seen
+
+
+def _find_reverse_licm_candidates(kernel: KernelIR) -> list[dict[str, Any]]:
+    """Find pure single-def ALU ops (``MOV``/``IADD3``/``LOP3``/``SHF``/``LEA``) with long live ranges.
+
+    Targets over-hoisted ptxas LICM offset/mask calculations (e.g. ``IADD3 Rd, PT, PT, Rbase, imm, RZ``
+    or ``LOP3.LUT Rd, Rbase, imm, RZ, 0xfc, !PT``) whose source GPRs/URs are single-def immutable
+    along every path from definition to use (verified via CFG dominance & non-reachability)
+    and whose uses all reside in a single basic block >= 16 instructions after the definition.
+    Sinking these definitions directly before their first use preserves semantics with zero extra
+    instructions while breaking register-pressure cliffs (e.g. 242 -> 128 regs, 2x occupancy).
+    """
+    # Fail closed on kernels with unresolvable CFG edges or ABI-pinned calls/returns
+    if any(ins.base_op.upper() in _INDIRECT_OR_CALL_OPS for ins in kernel.insns):
+        return []
+
+    defs_r: dict[int, list[int]] = {}
+    uses_r: dict[int, list[int]] = {}
+    defs_u: dict[int, list[int]] = {}
+    wide_touched_r: set[int] = set()
+    for ins in kernel.insns:
+        bop = ins.base_op.upper()
+        mods_up = {m.upper() for m in ins.modifiers}
+        for d in ins.dst_gprs():
+            defs_r.setdefault(d, []).append(ins.idx)
+        for u in ins.src_gprs():
+            uses_r.setdefault(u, []).append(ins.idx)
+        for du in ins.dst_ugprs():
+            defs_u.setdefault(du, []).append(ins.idx)
+        # Conservative multi-register alias footprint (prevents sinking across wide pair/quad uses/defs)
+        w_extra = 0
+        if bop in ("LDTM", "STTM"):
+            w_extra = 64
+        elif "128" in mods_up or bop in _WIDE4_OPS:
+            w_extra = 4
+        elif (mods_up & _WIDE2_MODS) or bop in _WIDE2_OPS:
+            w_extra = 2
+        if w_extra >= 2:
+            for op_tok in ins.operands:
+                for m in _GPR_TOKEN_RE.finditer(op_tok):
+                    r0 = int(m.group(1))
+                    if r0 < 255:
+                        for off in range(1, w_extra):
+                            if r0 + off < 255:
+                                wide_touched_r.add(r0 + off)
+
+    dom = _compute_block_dominators(kernel)
+    reach_cache: dict[int, set[int]] = {}
+
+    raw_cands: list[tuple[SassInsn, int, int]] = []
+    for ins in kernel.insns:
+        if ins.base_op.upper() not in _PURE_REMAT_OPS or ins.guard is not None:
+            continue
+        if ins.ctrl is not None and (
+            ins.ctrl.wait_mask != 0
+            or ins.ctrl.read_bar is not None
+            or ins.ctrl.write_bar is not None
+        ):
+            continue
+        # Must not read or write any real predicate P0..P6 / UP0..UP6 (only PT / !PT / UPT)
+        if any(_REAL_PRED_RE.search(op) for op in ins.operands):
+            continue
+        dsts = ins.dst_gprs()
+        if len(dsts) != 1 or ins.dst_ugprs():
+            continue
+        rx = dsts[0]
+        if rx in wide_touched_r or defs_r.get(rx) != [ins.idx]:
+            continue
+        uses = uses_r.get(rx, [])
+        if not uses:
+            continue
+        first_use = min(uses)
+        if first_use <= ins.idx + 16:
+            continue
+        b_def = kernel.block_of(ins.idx)
+        b0 = kernel.block_of(first_use)
+        if b_def is None or b0 is None:
+            continue
+        # Definition block must dominate use block and all uses must lie in b0
+        if b_def.id not in dom.get(b0.id, ()) or any(kernel.block_of(u) != b0 for u in uses):
+            continue
+        # Every source GPR/UR must be single-def dominating def_idx and never re-executable
+        # along any CFG path leaving b_def without passing through b_def again.
+        src_gprs = ins.src_gprs()
+        src_ugprs = ins.src_ugprs()
+        if any(
+            sr == rx or sr in wide_touched_r or len(defs_r.get(sr, ())) != 1 or defs_r[sr][0] >= ins.idx
+            for sr in src_gprs
+        ):
+            continue
+        if any(
+            len(defs_u.get(su, ())) != 1 or defs_u[su][0] >= ins.idx
+            for su in src_ugprs
+        ):
+            continue
+        if b_def.id not in reach_cache:
+            reach_cache[b_def.id] = _reachable_without(kernel, b_def.succ, b_def.id)
+        reach_no_def = reach_cache[b_def.id]
+        src_safe = True
+        for s_def_idx in [defs_r[sr][0] for sr in src_gprs] + [defs_u[su][0] for su in src_ugprs]:
+            b_src = kernel.block_of(s_def_idx)
+            if b_src is None or b_src.id not in dom.get(b_def.id, ()):
+                src_safe = False
+                break
+            if b_src.id != b_def.id and b_src.id in reach_no_def:
+                src_safe = False
+                break
+        if not src_safe:
+            continue
+        raw_cands.append((ins, rx, first_use))
+
+    # Exclude any candidate whose source register is itself another sink candidate (topological safety)
+    sink_dsts = {rx for _, rx, _ in raw_cands}
+    cands: list[dict[str, Any]] = []
+    for ins, rx, first_use in raw_cands:
+        if set(ins.src_gprs()) & sink_dsts:
+            continue
+        cands.append({
+            "reg": rx,
+            "def_idx": ins.idx,
+            "first_use": first_use,
+            "span": first_use - ins.idx,
+        })
+
+    cands.sort(key=lambda c: (-int(c["span"]), int(c["def_idx"])))
+    return cands
+
+
+def _apply_reverse_licm_sinking(
+    kernel: KernelIR,
+    candidates: list[dict[str, Any]],
+) -> str:
+    """Sink pure single-def ALU candidates directly before their first use (preserving labels & stalls)."""
+    lines = kernel.raw_text.splitlines()
+    insn_lines = locate_insn_lines(kernel.raw_text)
+    is_frozen = any(ins.is_frozen for ins in kernel.insns)
+
+    replacements: dict[int, list[str]] = {}
+    insertions_after_label: dict[int, list[str]] = {}
+    stall_adds: dict[int, int] = {}
+    deleted_idxs = {int(c["def_idx"]) for c in candidates}
+
+    for cand in candidates:
+        def_idx = int(cand["def_idx"])
+        first_use = int(cand["first_use"])
+        def_ins = kernel.insns[def_idx]
+
+        # Preserve any inline label sitting on def_idx
+        def_indent, def_lbl, _ = split_inline_label(lines[insn_lines[def_idx]])
+        replacements[def_idx] = [f"{def_indent}{def_lbl}:"] if def_lbl else []
+
+        if is_frozen and def_ins.ctrl is not None and def_idx > 0:
+            def_blk = kernel.block_of(def_idx)
+            prev_i = def_idx - 1
+            while prev_i >= 0 and prev_i in deleted_idxs:
+                prev_i -= 1
+            if prev_i >= 0 and (def_blk is None or prev_i >= def_blk.start):
+                stall_adds[prev_i] = stall_adds.get(prev_i, 0) + def_ins.ctrl.stall
+
+        use_indent, _, _ = split_inline_label(lines[insn_lines[first_use]])
+        if not use_indent:
+            use_indent = "    "
+        clean_ops = tuple(_REUSE_MOD_RE.sub("", op).strip() for op in def_ins.operands)
+        if is_frozen:
+            c_alu = ControlWord(wait_mask=0, read_bar=None, write_bar=None, yield_flag=True, stall=6)
+            sunk_line = format_insn_line(c_alu, None, def_ins.opcode_full, clean_ops, indent=use_indent)
+        else:
+            sunk_line = format_insn_line(None, None, def_ins.opcode_full, clean_ops, indent=use_indent)
+        insertions_after_label.setdefault(first_use, []).append(sunk_line)
+
+    for prev_i, add_s in stall_adds.items():
+        if prev_i in replacements:
+            continue
+        p_ins = kernel.insns[prev_i]
+        if p_ins.ctrl is None:
+            continue
+        new_stall = min(15, p_ins.ctrl.stall + add_s)
+        new_yield = p_ins.ctrl.yield_flag and new_stall < 12
+        p_indent, p_lbl, _ = split_inline_label(lines[insn_lines[prev_i]])
+        replacements[prev_i] = [
+            format_insn_line(
+                replace(p_ins.ctrl, stall=new_stall, yield_flag=new_yield),
+                p_ins.guard,
+                p_ins.opcode_full,
+                p_ins.operands,
+                indent=p_indent,
+                inline_label=p_lbl,
+            )
+        ]
+
+    return rewrite_insn_lines(
+        kernel.raw_text,
+        replacements,
+        insertions_after_label=insertions_after_label,
+    )
+
+
 class RegRescuePass:
     """Zero-trampoline register granule rescue via ``cubit.ra_full`` + clean IR rematerialization."""
 
@@ -281,32 +531,75 @@ class RegRescuePass:
             return []
 
         # Step A probe: try direct cubit.ra_full
+        step_a_granule: int | None = None
+        step_a_wm: int | None = None
         ra_res = self._run_ra(kernel.raw_text, kernel.name, kernel.arch)
         if ra_res is not None:
             _out_text, watermark, _ra_rc = ra_res
             new_granule = _needed_regcount_for_watermark(watermark, kernel.arch)
             if new_granule <= orig_granule - _GRANULE and new_granule < orig_rc:
-                return [
-                    Site(
-                        insn_idx=0,
-                        end_idx=len(kernel.insns),
-                        detail=(
-                            f"Step A (cubit.ra_full): watermark={watermark} drops regcount "
-                            f"{orig_rc} (granule {orig_granule}) -> {new_granule} "
-                            f"(saves {(orig_granule - new_granule) // _GRANULE} granule(s))."
-                        ),
-                        metadata={
-                            "step": "A",
-                            "orig_regcount": orig_rc,
-                            "orig_granule": orig_granule,
-                            "watermark": watermark,
-                            "target_granule": new_granule,
-                        },
-                    )
-                ]
+                step_a_granule = new_granule
+                step_a_wm = watermark
             effective_peak = watermark
         else:
             _li, _lo, effective_peak = compute_gpr_liveness(kernel)
+
+        # Step C probe: Reverse-LICM pure-ALU sinking + cubit.ra_full when sinking can drop
+        # regcount strictly lower than Step A (crossing Blackwell occupancy thresholds like
+        # <= 168 [3 CTA/SM] or <= 128 [4 CTA/SM] with zero extra instructions and 0 spills).
+        if orig_granule > 32 and self.bridge is not None and self.bridge.has_func("ra_full"):
+            rlicm_cands = _find_reverse_licm_candidates(kernel)
+            if len(rlicm_cands) >= 4:
+                sunk_sass = _apply_reverse_licm_sinking(kernel, rlicm_cands)
+                ra_c = self._run_ra(sunk_sass, kernel.name, kernel.arch)
+                if ra_c is not None:
+                    _c_text, c_wm, _c_rc = ra_c
+                    c_granule = _needed_regcount_for_watermark(c_wm, kernel.arch)
+                    baseline_g = step_a_granule if step_a_granule is not None else orig_granule
+                    if (
+                        c_granule <= baseline_g - _GRANULE
+                        and c_granule <= orig_granule - _GRANULE
+                        and c_granule < orig_rc
+                    ):
+                        return [
+                            Site(
+                                insn_idx=int(rlicm_cands[0]["def_idx"]),
+                                end_idx=int(rlicm_cands[0]["first_use"]) + 1,
+                                detail=(
+                                    f"Step C (reverse-LICM pure-ALU sink x{len(rlicm_cands)} + ra_full): "
+                                    f"watermark={c_wm} drops regcount {orig_rc} -> {c_granule} "
+                                    f"(beats Step A granule {baseline_g})."
+                                ),
+                                metadata={
+                                    "step": "C",
+                                    "orig_regcount": orig_rc,
+                                    "orig_granule": orig_granule,
+                                    "watermark": c_wm,
+                                    "target_granule": c_granule,
+                                    "candidates": rlicm_cands,
+                                },
+                            )
+                        ]
+
+        if step_a_granule is not None and step_a_wm is not None:
+            return [
+                Site(
+                    insn_idx=0,
+                    end_idx=len(kernel.insns),
+                    detail=(
+                        f"Step A (cubit.ra_full): watermark={step_a_wm} drops regcount "
+                        f"{orig_rc} (granule {orig_granule}) -> {step_a_granule} "
+                        f"(saves {(orig_granule - step_a_granule) // _GRANULE} granule(s))."
+                    ),
+                    metadata={
+                        "step": "A",
+                        "orig_regcount": orig_rc,
+                        "orig_granule": orig_granule,
+                        "watermark": step_a_wm,
+                        "target_granule": step_a_granule,
+                    },
+                )
+            ]
 
         # Step B probe: when peak + shadow is 1..3 regs above a lower granule boundary, try rematerialization
         eff_with_shadow = effective_peak + _SHADOW_REGS
@@ -355,6 +648,57 @@ class RegRescuePass:
         orig_spills = _count_spills(kernel.raw_text, kernel.arch)
         site = sites[0]
         step = str(site.metadata.get("step", "A"))
+
+        if step == "C":
+            rlicm_cands: list[dict[str, Any]] = list(site.metadata.get("candidates", []))
+            sunk_sass = _apply_reverse_licm_sinking(kernel, rlicm_cands)
+            if _count_spills(sunk_sass, kernel.arch) > orig_spills:
+                return RewriteResult(
+                    pass_name=self.name,
+                    applied=False,
+                    sites_found=len(rlicm_cands),
+                    sites_applied=0,
+                    sass_text=kernel.raw_text,
+                    detail="Refused: reverse-LICM sinking increased LDL/STL spills.",
+                )
+            ra_res = self._run_ra(sunk_sass, kernel.name, kernel.arch)
+            if ra_res is None:
+                return RewriteResult(
+                    pass_name=self.name,
+                    applied=False,
+                    sites_found=len(rlicm_cands),
+                    sites_applied=0,
+                    sass_text=kernel.raw_text,
+                    detail="cubit.ra_full declined allocation after reverse-LICM sinking.",
+                )
+            ra_sass, watermark, _ra_rc = ra_res
+            new_granule = _needed_regcount_for_watermark(watermark, kernel.arch)
+            if (
+                new_granule > orig_granule - _GRANULE
+                or new_granule >= orig_rc
+                or _count_spills(ra_sass, kernel.arch) > orig_spills
+            ):
+                return RewriteResult(
+                    pass_name=self.name,
+                    applied=False,
+                    sites_found=len(rlicm_cands),
+                    sites_applied=0,
+                    sass_text=kernel.raw_text,
+                    detail=f"Step C did not drop a full 8-reg granule cleanly (watermark={watermark}, needed={new_granule}).",
+                )
+            final_sass = update_regcount_directive(_update_reg_range_directive(ra_sass, watermark), new_granule)
+            return RewriteResult(
+                pass_name=self.name,
+                applied=True,
+                sites_found=len(rlicm_cands),
+                sites_applied=len(rlicm_cands),
+                sass_text=final_sass,
+                detail=(
+                    f"reg-rescue Step C: reverse-LICM sank {len(rlicm_cands)} pure ALU op(s) + cubit.ra_full "
+                    f"dropped regcount {orig_rc} -> {new_granule} "
+                    f"(watermark={watermark}, saved {(orig_granule - new_granule) // _GRANULE} granule(s), 0 spills)."
+                ),
+            )
 
         if step == "A":
             ra_res = self._run_ra(kernel.raw_text, kernel.name, kernel.arch)

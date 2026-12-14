@@ -40,6 +40,12 @@ _VALID_SCHED_CONFIG_KEYS = frozenset({
     "sb_apart",
     "sb_near",
     "sb_dealias",
+    "dram_wave_coalesce",
+    "ldg_samebase_rb",
+    "shfl_sts_rb_elide",
+    "lds_debatch",
+    "settle_shfl_mufu",
+    "sm120_shfl_ffma_y0",
     "sb_sm120",
     "sb_no_early_alias",
     "rb_skip_immutable",
@@ -60,6 +66,8 @@ _VALID_SCHED_CONFIG_KEYS = frozenset({
     "flag_rule",
     "dep_uniform_forms",
     "bsync_settle",
+    "mma_spacing",
+    "mma_acc_latency",
     "cell_rows",
     "verify_flow",
 })
@@ -371,6 +379,49 @@ def _sm120_portfolio() -> list[PortfolioEntry]:
             "ra_no_share",
             "cubit ra --mode full --no-share + SM120 preset v5 + sched2_lower",
             ("ra", "crypto"),
+        ),
+        # SM120 warp-MMA spacing / TC hardware-interlock entries (only run when kernel has HMMA/QMMA/IMMA/DMMA)
+        (
+            "sm120_mma_s11_flag_alu",
+            {**base_lower, "mma_spacing": 11, "flag_rule": "alu"},
+            "orig",
+            "FP16 HMMA.16816.F32 ptxas-13.0 S11 spacing (0 NOP pads) + flag_rule=alu",
+            ("mma_only", "mma", "yield"),
+        ),
+        (
+            "sm120_mma_s11_preset_v5",
+            {**preset_v5, "mma_spacing": 11},
+            "orig",
+            "FP16 HMMA.16816.F32 ptxas-13.0 S11 spacing (0 NOP pads) + preset v5",
+            ("mma_only", "mma", "preset"),
+        ),
+        (
+            "sm120_mma_interlock2_alu",
+            {**base_lower, "mma_spacing": 2, "mma_acc_latency": 2, "flag_rule": "alu"},
+            "orig",
+            "SM120 TC hardware-interlock (spacing=2, acc=2; to_data=28/to_waw=25 kept) + flag_rule=alu",
+            ("mma_only", "mma", "yield"),
+        ),
+        (
+            "sm120_mma_interlock_alu",
+            {**base_lower, "mma_spacing": 1, "mma_acc_latency": 1, "flag_rule": "alu"},
+            "orig",
+            "SM120 TC hardware-interlock (spacing=1, acc=1; to_data=28/to_waw=25 kept) + flag_rule=alu",
+            ("mma_only", "mma", "yield"),
+        ),
+        (
+            "sm120_mma_interlock_none",
+            {**base_lower, "mma_spacing": 1, "mma_acc_latency": 1, "flag_rule": "none"},
+            "orig",
+            "SM120 TC hardware-interlock (spacing=1, acc=1) + flag_rule=none",
+            ("mma_only", "mma", "yield"),
+        ),
+        (
+            "sm120_mma_interlock_v5",
+            {**preset_v5, "mma_spacing": 1, "mma_acc_latency": 1},
+            "orig",
+            "SM120 TC hardware-interlock (spacing=1, acc=1) + preset v5",
+            ("mma_only", "mma", "preset"),
         ),
     ]
 
@@ -699,6 +750,9 @@ def run_portfolio_search(
         if entries is not None
         else build_portfolio(canon, profile=profile, include_ra_variants=include_ra_variants)
     )
+    has_warp_mma = bool(re.search(r"\b(?:HMMA|QMMA|IMMA|DMMA)\b", seed_sass))
+    if entries is None and not has_warp_mma:
+        portfolio = [e for e in portfolio if "mma_only" not in e.tags]
     unfrozen_base = strip_control_codes(
         seed_sass,
         keep_indices=keep_indices,

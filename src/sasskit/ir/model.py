@@ -418,15 +418,38 @@ class SassInsn:
                         seen.append(reg)
         return tuple(seen)
 
+    def _dst_ugpr_slot(self) -> int | None:
+        """Operand index of the destination UR (matching cubit cr19 N-URF1 21/21 UDP rules)."""
+        if not self.operands or self.base_op in _NO_GPR_DST_OPS:
+            return None
+        b = self.base_op.upper()
+        if b in ("UISETP", "UFSETP", "UPLOP3"):
+            return None
+        if b == "ULOP3":
+            if _extract_leading_upred(self.operands[0]) is not None or self.operands[0].strip().lstrip("!").upper() == "UPT":
+                return 1 if len(self.operands) > 1 and _extract_leading_ugpr(self.operands[1]) is not None else None
+            return 0 if _extract_leading_ugpr(self.operands[0]) is not None else None
+        if b == "UIMNMX":
+            if _extract_leading_upred(self.operands[0]) is not None or self.operands[0].strip().lstrip("!").upper() == "UPT":
+                for idx, op in enumerate(self.operands):
+                    if _extract_leading_ugpr(op) is not None:
+                        return idx
+                return None
+            return 0 if _extract_leading_ugpr(self.operands[0]) is not None else None
+        return 0 if _extract_leading_ugpr(self.operands[0]) is not None else None
+
     def dst_ugprs(self) -> tuple[int, ...]:
         """Uniform GPR (``URn``) indices written by this instruction."""
-        if not self.operands or self.base_op in _NO_GPR_DST_OPS:
+        didx = self._dst_ugpr_slot()
+        if didx is None:
             return ()
-        u0 = _extract_leading_ugpr(self.operands[0])
+        u0 = _extract_leading_ugpr(self.operands[didx])
         if u0 is None:
             return ()
         if (
             self.has_modifier("64")
+            or self.has_modifier("U64")
+            or self.has_modifier("S64")
             or self.has_modifier("WIDE")
             or (self.base_op.upper() == "CS2UR" and not self.has_modifier("32"))
         ):
@@ -437,13 +460,10 @@ class SassInsn:
         """Uniform GPR (``URn``) indices read by this instruction."""
         if not self.operands:
             return ()
-        skip_zero = (
-            self.base_op not in _NO_GPR_DST_OPS
-            and _extract_leading_ugpr(self.operands[0]) is not None
-        )
+        didx = self._dst_ugpr_slot()
         seen: list[int] = []
         for idx, op in enumerate(self.operands):
-            if idx == 0 and skip_zero:
+            if didx is not None and idx == didx:
                 continue
             for m in _UGPR_RE.finditer(op):
                 unum = int(m.group(1))
