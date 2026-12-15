@@ -240,6 +240,16 @@ def format_audit_feedback(
                     metric_bits.append(
                         f"lds_addr_post_fifo_war={md.get('hazard_count')} hazard(s) (missing read_bar Rx)"
                     )
+                elif f.rule_id == "COM-017":
+                    metric_bits.append(
+                        f"pdl_preexit_redundant_fence={md.get('site_count')} site(s) "
+                        f"({md.get('fence_count')} fence op(s) before PREEXIT; +397/+502 ns/k)"
+                    )
+                elif f.rule_id == "COM-018":
+                    metric_bits.append(
+                        f"non_ftz_ex2_wrapper={md.get('wrapper_count')} site(s) "
+                        f"(4-insn FSETP(-126)+FMUL(0.5)+EX2+FMUL -> use ex2.approx.ftz.f32)"
+                    )
                 elif f.rule_id == "S120-007":
                     metric_bits.append(
                         f"stg_cs_ef={md.get('count')} store(s) ({md.get('energy_multiplier')}x pJ/B, "
@@ -249,6 +259,11 @@ def format_audit_feedback(
                     metric_bits.append(
                         f"hoisted_sync_above_sttm={md.get('site_count')} site(s) "
                         f"(trailing_sttm={md.get('trailing_sttm_count')})"
+                    )
+                elif f.rule_id == "S103-013":
+                    metric_bits.append(
+                        f"tcgen05_ur_up_latency={md.get('hazard_count')} hazard(s) "
+                        f"(5-tier 1/2/8/9/10c + Y=0 at S>=12)"
                     )
                 elif f.rule_id == "S120-001":
                     ratio = float(md.get("max_port_b_ratio", 0.0)) * 100.0

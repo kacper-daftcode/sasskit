@@ -1,4 +1,4 @@
-"""Common silicon-law audit rules COM-001 through COM-016 (all Blackwell targets)."""
+"""Common silicon-law audit rules COM-001 through COM-018 (all Blackwell targets)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any
 
-from sasskit.audit.engine import AuditContext, AuditFinding
+from sasskit.audit.engine import SM103A_FAMILY, AuditContext, AuditFinding
+from sasskit.backend.cubit_bridge import canonical_arch
 from sasskit.ir.model import ControlWord, KernelIR, SassInsn, compute_gpr_liveness
 
 # Default variable-latency / non-fixed-ALU ops skipped by COM-003 stall floor check
@@ -16,9 +17,9 @@ _DEFAULT_VAR_LAT_OPS = frozenset({
     "S2R", "S2UR", "MUFU", "SHFL", "ATOM", "ATOMG", "ATOMS",
     "RED", "REDG", "REDS", "REDUX", "CREDUX",
     "I2F", "F2I", "F2F", "FLO", "POPC", "B2R", "TEX", "TLD", "TXQ",
-    "GETLMEMBASE", "LDTM", "UTCATOMSWS", "SYNCS", "ACQBULK",
+    "GETLMEMBASE", "LDTM", "UTCATOMSWS", "SYNCS", "ACQBULK", "PREEXIT", "GRIDDEPCONTROL",
     "HMMA", "QMMA", "IMMA", "DMMA", "OMMA",
-    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCCP", "UTCBAR", "UTMALDG", "UTMASTG", "UBLKCP",
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCCP", "UTCBAR", "UTMALDG", "UTMASTG", "UBLKCP",
     "BAR", "BSYNC", "BSSY", "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU",
     "CALL", "EXIT", "RET", "TRAP", "NOP", "WARPSYNC", "MEMBAR", "FENCE", "ERRBAR",
     "CGAERRBAR", "DEPBAR", "CCTL", "ENDCOLLECTIVE", "NANOSLEEP",
@@ -33,12 +34,12 @@ _BAR_DEFER_BLOCKING_FENCE_OPS = frozenset({
     "LDS", "STS", "LDSM", "STSM", "LDG", "STG", "LDL", "STL", "LD", "ST", "LDGSTS",
     "ATOM", "ATOMG", "ATOMS", "RED", "REDG", "REDS",
     "LDTM", "STTM", "UTMALDG", "UTMASTG", "UTMACCTL", "UTMACMDFLUSH",
-    "UBLKCP", "UTCCP", "UTCBAR", "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCATOMSWS",
+    "UBLKCP", "UTCCP", "UTCBAR", "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCATOMSWS",
     "TEX", "TLD", "TLD4", "TXQ",
     # cbu_pipe control-flow, sync, sleep & warp collectives
     "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU", "CALL", "RET", "EXIT", "TRAP",
     "WARPSYNC", "BAR", "BSYNC", "BSSY", "SYNCS", "NANOSLEEP",
-    "SHFL", "REDUX", "CREDUX", "MATCH", "VOTE", "VOTEU", "ELECT", "ACQBULK",
+    "SHFL", "REDUX", "CREDUX", "MATCH", "VOTE", "VOTEU", "ELECT", "ACQBULK", "PREEXIT", "GRIDDEPCONTROL",
 })
 
 _TIMER_SR_RE = re.compile(r"\bSR_(?:CLOCK|GLOBALTIMER)(?:LO|HI)?\b", re.IGNORECASE)
@@ -67,7 +68,7 @@ _R2UR_STAGE0_CONSUMER_OPS = frozenset({
     "LDG", "LDGSTS", "STG", "LDL", "STL", "LD", "ST",
     "ATOMG", "REDG", "ATOMS", "REDS",
     "ARRIVES", "SYNCS",
-    "UTCHMMA", "UTCQMMA", "UTCOMMA",
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA",
     "UTMALDG", "UTMASTG", "UTCCP", "UTCBAR",
     "LDTM", "STTM",
 })
@@ -104,9 +105,9 @@ _UNIFORM_64B_SRC_PAIR_OPS = frozenset({"UMOV", "USEL", "UIADD3", "UISETP", "UIMN
 _NO_DST_SLOT_OPS = frozenset({
     "STG", "STS", "STL", "ST", "STSM", "STTM",
     "UTMASTG", "UTMALDG", "UTMACCTL", "UTMACMDFLUSH",
-    "UBLKCP", "UTCCP", "UTCBAR", "UTCHMMA", "UTCQMMA", "UTCOMMA",
+    "UBLKCP", "UTCCP", "UTCBAR", "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA",
     "LDGSTS", "BAR", "BSYNC", "BSSY", "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU",
-    "CALL", "EXIT", "RET", "TRAP", "NOP", "WARPSYNC", "MEMBAR", "FENCE",
+    "CALL", "EXIT", "PREEXIT", "GRIDDEPCONTROL", "RET", "TRAP", "NOP", "WARPSYNC", "MEMBAR", "FENCE",
     "ERRBAR", "CGAERRBAR", "DEPBAR", "CCTL", "SYNCS", "RED", "REDG", "REDS",
     "USETMAXREG", "SETMAXREG", "ENDCOLLECTIVE", "NANOSLEEP", "ACQBULK",
 })
@@ -1495,7 +1496,9 @@ def rule_com_006_silent_traps(ctx: AuditContext) -> list[AuditFinding]:
                 title="OPEX Yield Hazard (stall >= 12 with Y=1)",
                 detail=(
                     f"{len(opex_idxs)} instruction(s) combine stall>={opex_min} with Y=1. "
-                    "This triggers Blackwell OPEX / multi-warp predicate yield corruption."
+                    "This triggers Blackwell OPEX / multi-warp predicate yield corruption; "
+                    "on B300 sm_103a (RD9 RedTeam-V), [Y=1, S12..S13] silently collapses to <=1c "
+                    "(444/444 corruption even on UMOV) and [Y=1, S14..S15] collapses to <8c at W=32."
                 ),
                 estimated_impact="Correctness / silent corruption",
                 recommended_pass="rewrite:stallfix",
@@ -3392,15 +3395,405 @@ def rule_com_016_lds_addr_post_fifo_war(ctx: AuditContext) -> list[AuditFinding]
     ]
 
 
+_PREEXIT_STOP_OPS = frozenset({
+    "STG", "ATOMG", "REDG", "ATOM", "RED", "UTMASTG", "UTMACMDFLUSH",
+    "ST", "CALL", "PREEXIT", "GRIDDEPCONTROL", "ACQBULK",
+})
+_FSETP_ORDER_CMPS = frozenset({"GEU", "GE", "GTU", "GT", "LTU", "LT", "LEU", "LE"})
+_PRED_NUM_RE = re.compile(r"^!?P([0-6])\b")
+
+
+def _is_pdl_preexit(ins: SassInsn) -> bool:
+    op = ins.base_op.upper()
+    return op == "PREEXIT" or (op == "GRIDDEPCONTROL" and ins.has_modifier("PREEXIT"))
+
+
+def _is_redundant_preexit_fence(ins: SassInsn) -> bool:
+    op = ins.base_op.upper()
+    if op == "MEMBAR":
+        return (not ins.has_modifier("CTA")) and (not ins.has_modifier("SYS"))
+    if op in ("ERRBAR", "CGAERRBAR"):
+        return True
+    if op == "CCTL" and ins.has_modifier("IVALL"):
+        return True
+    return False
+
+
+def rule_com_017_pdl_preexit_redundant_fence(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-017: Redundant `MEMBAR`/`ERRBAR`/`CGAERRBAR`/`CCTL.IVALL` (`__threadfence()`) before PDL `PREEXIT` (RD9 Front Q5a)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    if not any(_is_pdl_preexit(ins) for ins in k.insns):
+        return []
+
+    cfg = ctx.laws.get("common", {})
+    max_window = int(cfg.get("pdl_preexit_fence_window", 8))
+
+    blk_by_id = {blk.id: blk for blk in k.blocks}
+    blk_ranges = (
+        [(blk.id, blk.start, blk.end) for blk in k.blocks]
+        if k.blocks
+        else [(0, 0, len(k.insns))]
+    )
+
+    sites: list[dict[str, Any]] = []
+    offending: set[int] = set()
+
+    for bid, b_start, b_end in blk_ranges:
+        for i in range(b_start, b_end):
+            ins = k.insns[i]
+            if ins.guard == "@!PT" or not _is_pdl_preexit(ins):
+                continue
+
+            # Walk backward up to max_window instructions (following a single linear fall-through
+            # predecessor if a label sits directly above PREEXIT), stopping at any global store/atomic.
+            fences: list[tuple[int, str]] = []
+            steps = 0
+            cur_bid = bid
+            cur_start = b_start
+            j = i - 1
+            visited_blks: set[int] = {bid}
+
+            while steps < max_window:
+                if j < cur_start:
+                    cur_blk = blk_by_id.get(cur_bid)
+                    if (
+                        cur_blk is not None
+                        and len(cur_blk.pred) == 1
+                        and cur_blk.pred[0] in blk_by_id
+                        and cur_blk.pred[0] not in visited_blks
+                    ):
+                        pblk = blk_by_id[cur_blk.pred[0]]
+                        if pblk.succ == (cur_blk.id,) and pblk.end == cur_blk.start:
+                            visited_blks.add(pblk.id)
+                            cur_bid = pblk.id
+                            cur_start = pblk.start
+                            j = pblk.end - 1
+                            continue
+                    break
+
+                prev = k.insns[j]
+                j -= 1
+                if prev.guard == "@!PT":
+                    continue
+                steps += 1
+                pop = prev.base_op.upper()
+                if pop in _PREEXIT_STOP_OPS:
+                    break
+                if _is_redundant_preexit_fence(prev):
+                    fences.append((prev.idx, prev.opcode_full))
+
+            if fences:
+                fences.reverse()
+                fence_idxs = [idx for idx, _ in fences]
+                fence_ops = [op for _, op in fences]
+                sites.append({
+                    "preexit_idx": i,
+                    "preexit_op": ins.opcode_full,
+                    "fence_indices": fence_idxs,
+                    "fence_ops": fence_ops,
+                })
+                offending.add(i)
+                offending.update(fence_idxs)
+
+    if not sites:
+        return []
+
+    idxs = sorted(offending)
+    total_fences = sum(len(s["fence_indices"]) for s in sites)
+    sample = sites[0]
+    return [
+        AuditFinding(
+            rule_id="COM-017",
+            severity="high",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(idxs[0], idxs[-1] + 1),
+            insn_indices=idxs,
+            title="Redundant Global Fence Before PDL PREEXIT (+397/+502 ns/kernel)",
+            detail=(
+                f"{len(sites)} PDL PREEXIT site(s) are immediately preceded by {total_fences} "
+                f"redundant global fence instruction(s) with no intervening STG/ATOMG/REDG "
+                f"(e.g. {', '.join(sample['fence_ops'])} before {sample['preexit_op']} at insn "
+                f"{sample['preexit_idx']}). Placing __threadfence() before "
+                "griddepcontrol.launch_dependents (PREEXIT; EXIT;) emits "
+                "MEMBAR.{SC,ALL}.GPU + ERRBAR + CGAERRBAR (+ CCTL.IVALL) and wastes "
+                "+397 ns/kernel on SM120 / +502 ns/kernel on B300 (-25.4 / -32.2 us over "
+                "64-kernel decode, RD9 Front Q5a). Remove the redundant fence: PTX ISA "
+                "guarantees dependent ACQBULK waits for primary CTA completion and global "
+                "write visibility."
+            ),
+            estimated_impact="-397 ns/kernel (SM120) / -502 ns/kernel (B300) PDL latency",
+            recommended_pass=None,
+            metadata={
+                "kind": "pdl_preexit_redundant_fence",
+                "site_count": len(sites),
+                "fence_count": total_fences,
+                "sites": sites[:32],
+            },
+        )
+    ]
+
+
+def _is_f32_lit(tok: str, target: float, hex_bits: int) -> bool:
+    s = tok.strip()
+    if not s:
+        return False
+    sl = s.lower()
+    if sl.startswith("0x"):
+        try:
+            return int(sl, 16) == hex_bits
+        except ValueError:
+            return False
+    if sl.endswith("f"):
+        sl = sl[:-1]
+    try:
+        return abs(float(sl) - target) < 1e-6
+    except ValueError:
+        return False
+
+
+def _extract_direct_gpr_num(tok: str) -> int | None:
+    s = tok.strip()
+    if s.startswith(("[", "desc[", "c[", "tmem[", "gdesc[", "idesc[")):
+        return None
+    m = _DIRECT_GPR_RE.match(s)
+    if not m:
+        return None
+    r = int(m.group(1))
+    return None if r >= 255 else r
+
+
+def _extract_pred_num(tok: str) -> int | None:
+    m = _PRED_NUM_RE.match(tok.strip())
+    return int(m.group(1)) if m else None
+
+
+def _match_fsetp_neg126(ins: SassInsn) -> tuple[int, set[tuple[str, bool]]] | None:
+    """Match ``FSETP.<cmp> Pd0, Pd1, Rx, -126, ...`` -> ``(rx, expected_guards_for_x_lt_neg126)``."""
+    if ins.base_op.upper() != "FSETP" or ins.guard == "@!PT" or len(ins.operands) < 4:
+        return None
+    cmp_mod = next((m.upper() for m in ins.modifiers if m.upper() in _FSETP_ORDER_CMPS), None)
+    if cmp_mod is None:
+        return None
+
+    op2 = ins.operands[2].strip()
+    op3 = ins.operands[3].strip()
+    x_on_left = False
+    x_reg: int | None = None
+    if _is_f32_lit(op3, -126.0, 0xC2FC0000):
+        x_reg = _extract_direct_gpr_num(op2)
+        x_on_left = True
+    elif _is_f32_lit(op2, -126.0, 0xC2FC0000):
+        x_reg = _extract_direct_gpr_num(op3)
+        x_on_left = False
+    if x_reg is None:
+        return None
+
+    if x_on_left:
+        neg_for_d0 = cmp_mod in ("GEU", "GE", "GTU", "GT")
+    else:
+        neg_for_d0 = cmp_mod in ("LEU", "LE", "LTU", "LT")
+
+    guards: set[tuple[str, bool]] = set()
+    p0 = _extract_pred_num(ins.operands[0])
+    if p0 is not None:
+        guards.add((f"P{p0}", neg_for_d0))
+    p1 = _extract_pred_num(ins.operands[1])
+    if p1 is not None:
+        guards.add((f"P{p1}", not neg_for_d0))
+
+    return (x_reg, guards) if guards else None
+
+
+def rule_com_018_non_ftz_ex2_wrapper(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-018: 4-Instruction Non-FTZ `ex2.approx.f32` Wrapper (`FSETP(-126)+FMUL(0.5)+MUFU.EX2+FMUL(y,y)`, RD9 Front P)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    if not any(ins.base_op.upper() == "MUFU" and ins.has_modifier("EX2") for ins in k.insns):
+        return []
+    if not any(ins.base_op.upper() == "FSETP" for ins in k.insns):
+        return []
+
+    cfg = ctx.laws.get("common", {})
+    max_window = int(cfg.get("non_ftz_ex2_wrapper_window", 48))
+
+    blk_ranges = (
+        [(blk.start, blk.end) for blk in k.blocks]
+        if k.blocks
+        else [(0, len(k.insns))]
+    )
+
+    wrappers: list[dict[str, Any]] = []
+    offending: set[int] = set()
+    matched_ex2_idxs: set[int] = set()
+
+    for b_start, b_end in blk_ranges:
+        for i in range(b_start, b_end):
+            m1 = _match_fsetp_neg126(k.insns[i])
+            if m1 is None:
+                continue
+            x_reg, expected_guards = m1
+            watched_pnums = {int(pname[1:]) for pname, _ in expected_guards}
+            end_scan = min(b_end, i + 1 + max_window)
+
+            # Step 2: predicated FMUL Rx_scaled, Rx, 0.5
+            step2_idx: int | None = None
+            matched_guard: tuple[str, bool] | None = None
+            matched_pnum: int | None = None
+            x_scaled: int | None = None
+
+            for j in range(i + 1, end_scan):
+                nj = k.insns[j]
+                if nj.guard == "@!PT":
+                    continue
+                gp_j = nj.guard_pred()
+                if (
+                    nj.base_op.upper() == "FMUL"
+                    and gp_j in expected_guards
+                    and x_reg in nj.src_gprs()
+                    and any(_is_f32_lit(op, 0.5, 0x3F000000) for op in nj.operands[1:])
+                    and len(nj.dst_gprs()) == 1
+                ):
+                    step2_idx = j
+                    matched_guard = gp_j
+                    matched_pnum = int(gp_j[0][1:])
+                    x_scaled = nj.dst_gprs()[0]
+                    break
+                is_uncond = gp_j is None or gp_j[0] in ("PT", "UPT")
+                if is_uncond and x_reg in nj.dst_gprs():
+                    break
+                redef_p = set(nj.dst_preds())
+                if redef_p:
+                    watched_pnums -= redef_p
+                    expected_guards = {g for g in expected_guards if int(g[0][1:]) in watched_pnums}
+                    if not watched_pnums:
+                        break
+
+            if step2_idx is None or matched_guard is None or matched_pnum is None or x_scaled is None:
+                continue
+
+            # Step 3: MUFU.EX2 Ry, Rx_scaled
+            step3_idx: int | None = None
+            y_reg: int | None = None
+            for m in range(step2_idx + 1, end_scan):
+                nm = k.insns[m]
+                if nm.guard == "@!PT":
+                    continue
+                if (
+                    nm.base_op.upper() == "MUFU"
+                    and nm.has_modifier("EX2")
+                    and x_scaled in nm.src_gprs()
+                    and len(nm.dst_gprs()) == 1
+                    and m not in matched_ex2_idxs
+                ):
+                    step3_idx = m
+                    y_reg = nm.dst_gprs()[0]
+                    break
+                gp_m = nm.guard_pred()
+                is_uncond = gp_m is None or gp_m[0] in ("PT", "UPT")
+                if is_uncond and x_scaled in nm.dst_gprs():
+                    break
+                if matched_pnum in nm.dst_preds():
+                    break
+
+            if step3_idx is None or y_reg is None:
+                continue
+
+            # Step 4: predicated FMUL _, Ry, Ry
+            step4_idx: int | None = None
+            for q in range(step3_idx + 1, end_scan):
+                nq = k.insns[q]
+                if nq.guard == "@!PT":
+                    continue
+                gp_q = nq.guard_pred()
+                if (
+                    nq.base_op.upper() == "FMUL"
+                    and gp_q == matched_guard
+                    and len(nq.operands) >= 3
+                ):
+                    g1 = _extract_direct_gpr_num(nq.operands[1])
+                    g2 = _extract_direct_gpr_num(nq.operands[2])
+                    if g1 == y_reg and g2 == y_reg:
+                        step4_idx = q
+                        break
+                is_uncond = gp_q is None or gp_q[0] in ("PT", "UPT")
+                if is_uncond and y_reg in nq.dst_gprs():
+                    break
+                if matched_pnum in nq.dst_preds():
+                    break
+
+            if step4_idx is not None:
+                matched_ex2_idxs.add(step3_idx)
+                pred_str = ("!" if matched_guard[1] else "") + matched_guard[0]
+                wrappers.append({
+                    "fsetp_idx": i,
+                    "halve_idx": step2_idx,
+                    "ex2_idx": step3_idx,
+                    "square_idx": step4_idx,
+                    "pred": pred_str,
+                    "x_reg": f"R{x_reg}",
+                    "y_reg": f"R{y_reg}",
+                })
+                offending.update((i, step2_idx, step3_idx, step4_idx))
+
+    if not wrappers:
+        return []
+
+    idxs = sorted(offending)
+    is_b300 = canonical_arch(ctx.arch) in SM103A_FAMILY
+    severity = "high" if is_b300 else "medium"
+    lp = k.loop_of(idxs[0])
+    win = (lp.start, lp.end) if lp is not None else (idxs[0], idxs[-1] + 1)
+    sample = wrappers[0]
+    return [
+        AuditFinding(
+            rule_id="COM-018",
+            severity=severity,
+            arch=ctx.arch,
+            kernel=k.name,
+            window=win,
+            insn_indices=idxs,
+            title="Non-FTZ 4-Instruction ex2.approx.f32 Wrapper (FSETP(-126)+FMUL(0.5)+MUFU.EX2+FMUL)",
+            detail=(
+                f"Detected {len(wrappers)} non-FTZ 4-instruction ex2.approx.f32 halving/squaring "
+                f"wrapper(s) (e.g. insns [{sample['fsetp_idx']}, {sample['halve_idx']}, "
+                f"{sample['ex2_idx']}, {sample['square_idx']}]: FSETP(-126) -> @{sample['pred']} "
+                f"FMUL(0.5) -> MUFU.EX2 -> @{sample['pred']} FMUL({sample['y_reg']},{sample['y_reg']})). "
+                "Even on true causal FlashAttention (seq=1024/2048), this 4-insn wrapper costs "
+                "-4.72%..-5.33% TFLOPS / +4.96%..+5.80% J on B300 (2x MUFU.EX2) and -1.38% TFLOPS / "
+                "+1.7%..+2.1% J on SM120, and opens the (-256.0, -126.0) non-FTZ LUT-bypass trap "
+                "(raw MUFU.EX2 early-out triggers at biased_exp >= 0x86 / |x| >= 128.0f, RD9 Front P). "
+                "Use `ex2.approx.ftz.f32` / `-ftz=true` / `--use_fast_math` (single raw MUFU.EX2), "
+                "unless bit-exact subnormal 2^-127 output is explicitly required."
+            ),
+            estimated_impact="+4.7..5.3% TFLOPS (B300) / +1.4% TFLOPS (SM120) via single-op MUFU.EX2",
+            recommended_pass="forge",
+            metadata={
+                "kind": "non_ftz_ex2_wrapper",
+                "wrapper_count": len(wrappers),
+                "wrappers": wrappers[:32],
+            },
+        )
+    ]
+
+
 def count_rd8_p0_soundness_violations(kernel: KernelIR, arch: str) -> dict[str, int]:
-    """Count critical RD8 Wave 4 P0 silicon soundness violations on ``kernel``.
+    """Count critical RD8/RD9 P0 silicon soundness violations on ``kernel``.
 
     Used fail-closed by Gate 1 (`CertificationFunnel._check_gate1` & `RewritePipeline`)
-    to block any schedule or rewrite that introduces a new RD8 P0 hardware corruption bug:
+    to block any schedule or rewrite that introduces a new P0 hardware corruption bug:
       - ``COM-014`` critical: ``[Wx:Y:S01] -> [Bx]`` (0% pass), ``DEPBAR.LE S<4`` (12.5-55% fail),
         ``S2UR`` missing ``write_bar``, ``R2UR`` Tier-3 Stage-0 ``12c(Y=0)``.
       - ``COM-015`` critical: single-buffered ``LDGSTS.E.BYPASS`` SMEM WAW across ``DEPBAR.LE k>=1`` (100% corruption).
-      - ``COM-006`` critical: ``S2UR`` non-uniform SR (``SR_TID.*``/``SR_LANEID``/``SR_VIRTID``) silent-zero trap.
+      - ``COM-006`` critical: ``S2UR`` non-uniform SR (``SR_TID.*``/``SR_LANEID``/``SR_VIRTID``) silent-zero trap,
+        AND ``opex_stall_yield`` (``[Y=1, S12..S15]`` silently collapses to ``<=1c`` / ``<8c`` on B300, RD9 RedTeam-V).
+      - ``S103-013`` critical (``sm_103a`` / ``sm_100a``): B300 ``tcgen05`` 5-tier UR/UP latency floor
+        (``1/2/8/9/10c`` across ``operands`` & ``@UPx`` guard + strict ``Y=0`` at ``S>=12``, RD9 RedTeam-V).
     """
     ctx = AuditContext(kernel=kernel, arch=arch, laws={})
     counts: dict[str, int] = {}
@@ -3414,9 +3807,20 @@ def count_rd8_p0_soundness_violations(kernel: KernelIR, arch: str) -> dict[str, 
             n = int(f.metadata.get("count", f.metadata.get("hazard_count", len(f.insn_indices) or 1)))
             counts["COM-015:ldgsts_bypass_waw"] = counts.get("COM-015:ldgsts_bypass_waw", 0) + max(1, n)
     for f in rule_com_006_silent_traps(ctx):
-        if f.severity == "critical" and f.metadata.get("trap") == "s2ur_nonuniform_sr_zero":
+        trap = f.metadata.get("trap")
+        if f.severity == "critical" and trap in ("s2ur_nonuniform_sr_zero", "opex_stall_yield"):
             n = int(f.metadata.get("count", len(f.insn_indices) or 1))
-            counts["COM-006:s2ur_nonuniform_sr_zero"] = counts.get("COM-006:s2ur_nonuniform_sr_zero", 0) + max(1, n)
+            key = f"COM-006:{trap}"
+            counts[key] = counts.get(key, 0) + max(1, n)
+    if canonical_arch(arch) in SM103A_FAMILY:
+        from sasskit.audit.rules_sm103a import rule_s103_013_tcgen05_ur_up_latency
+
+        for f in rule_s103_013_tcgen05_ur_up_latency(ctx):
+            if f.severity == "critical":
+                n = int(f.metadata.get("hazard_count", f.metadata.get("count", len(f.insn_indices) or 1)))
+                counts["S103-013:tcgen05_ur_up_latency"] = (
+                    counts.get("S103-013:tcgen05_ur_up_latency", 0) + max(1, n)
+                )
     return counts
 
 
@@ -3450,4 +3854,6 @@ COMMON_RULES = (
     ("COM-014", rule_com_014_scoreboard_arm_and_depbar),
     ("COM-015", rule_com_015_ldgsts_bypass_waw),
     ("COM-016", rule_com_016_lds_addr_post_fifo_war),
+    ("COM-017", rule_com_017_pdl_preexit_redundant_fence),
+    ("COM-018", rule_com_018_non_ftz_ex2_wrapper),
 )

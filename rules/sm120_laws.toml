@@ -46,7 +46,7 @@ reuse_window_insns = 6
 reuse_min_opportunities = 3
 rfc_bypass_close_cycles = 6
 
-# COM-009..COM-016: RD7/RD8 Fence, Reduction, IMAD.WIDE, 128b Quad URF & Scoreboard Laws (#024, #025, #028)
+# COM-009..COM-018: RD7/RD8/RD9 Fence, Reduction, IMAD.WIDE, 128b Quad URF, Scoreboard, PDL & EX2 Laws (#024, #025, #028, RD9)
 fence_proxy_alias_max_gap = 2
 imad_wide_min_conflicts = 1
 urf_quad_min_quads = 2
@@ -55,6 +55,8 @@ sb_max_consecutive_writes = 54   # RD8 Front T C4: 6 x 54 (0x36) HW scoreboard c
 r2ur_udp_floor = 8               # RD8 Front U C11: Tier-1 UDP >= 8c
 r2ur_vec_floor = 10              # RD8 Front U C11: Tier-2 Vector/UMOV >= 10c
 r2ur_stage0_floor = 12           # RD8 Front U C11: Tier-3 Stage-0 >= 12c AND Y=0 (Y=1 fails all)
+pdl_preexit_fence_window = 8     # RD9 Front Q5a: redundant __threadfence() before PREEXIT (+397 ns/k SM120)
+non_ftz_ex2_wrapper_window = 48  # RD9 Front P: 4-insn non-FTZ ex2.approx.f32 wrapper (-1.4% TF SM120)
 
 # COM-005: Scoreboard Pressure / Phantom RB / Barrier Starvation
 sb_phantom_lds_threshold = 1

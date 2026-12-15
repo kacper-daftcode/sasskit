@@ -1,4 +1,4 @@
-"""B300 (SM103a / SM100a) silicon-law audit rules S103-001 through S103-012."""
+"""B300 (SM103a / SM100a) silicon-law audit rules S103-001 through S103-013."""
 
 from __future__ import annotations
 
@@ -1448,6 +1448,289 @@ def rule_s103_012_sttm_hoisted_sync(ctx: AuditContext) -> list[AuditFinding]:
     ]
 
 
+_TCGEN05_UR_UP_CONSUMER_OPS = frozenset({
+    "UTCQMMA", "UTCHMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCBAR",
+})
+_TCGEN05_UDP_ALU_OPS = frozenset({
+    "UIADD3", "ULOP3", "ULEA", "UIMAD", "USHF", "USEL", "UPRMT",
+    "UIMNMX", "USGXT", "UFLO", "UPOPC", "UBREV", "UIADD", "UVIADD",
+    "UVIMNMX", "UFFMA", "UFMUL", "UFADD", "UFSEL", "UF2FP", "UFMNMX",
+})
+_TCGEN05_UP_PRODUCER_OPS = frozenset({
+    "UISETP", "UFSETP", "UPLOP3", "VOTEU", "UIADD3", "UIMAD", "ULOP3", "ULEA", "R2UP",
+})
+_TCGEN05_BARRIER_STOP_OPS = frozenset({
+    "BAR", "BSYNC", "WARPSYNC", "CALL", "RET", "EXIT", "TRAP",
+})
+_GDESC_UR_RE = re.compile(r"gdesc\[\s*UR(\d+)\s*\]", re.IGNORECASE)
+_TMEM_UR_RE = re.compile(r"tmem\[\s*UR(\d+)\s*\]", re.IGNORECASE)
+_IDESC_UR_RE = re.compile(r"idesc\[\s*UR(\d+)\s*\]", re.IGNORECASE)
+_ANY_UR_RE = re.compile(r"\bUR(\d+)\b")
+_ANY_UP_RE = re.compile(r"\bUP([0-6])\b")
+_LEADING_UP_RE = re.compile(r"^!?UP([0-6])\b")
+
+
+def _producer_dst_upreds(ins: SassInsn) -> tuple[int, ...]:
+    """Return uniform predicate (``UP0..UP6``) destination indices written by ``ins``."""
+    if not ins.operands:
+        return ()
+    op = ins.base_op.upper()
+    if op in ("UISETP", "UFSETP", "UPLOP3", "VOTEU", "R2UP"):
+        cand_ops = ins.operands[:2]
+    elif op in ("ULOP3", "UIMNMX"):
+        cand_ops = ins.operands[:1]
+    elif op in ("UIADD3", "UIMAD", "ULEA"):
+        cand_ops = ins.operands[1:3]
+    else:
+        return ()
+    out: list[int] = []
+    for tok in cand_ops:
+        m = _LEADING_UP_RE.match(tok.strip())
+        if m:
+            p = int(m.group(1))
+            if p not in out:
+                out.append(p)
+    return tuple(out)
+
+
+def _tcgen05_consumer_reads(ins: SassInsn) -> list[tuple[str, int, str]]:
+    """Extract ``(reg_kind, reg_num, tier)`` reads for a ``tcgen05`` consumer.
+
+    Covers BOTH ``ins.guard`` (``@UPx`` / ``@!UPx`` -> tier ``"guard"``, 10c) AND
+    ``ins.operands`` (``gdesc[UR_k]`` expanded to ``{k, k+1}`` -> tier ``"gdesc"``,
+    ``tmem[UR_k]`` -> tier ``"tmem"`` with 7-op block-scale index-5 pair expansion,
+    ``idesc[UR_k]``/bare ``UR_k`` -> tier ``"tmem"``, and ``UPx`` -> tier ``"acc"``, 9c).
+    """
+    reads: dict[tuple[str, int], str] = {}
+
+    # 1. Predicate guard (@UPx / @!UPx -> highest priority "guard" tier = 10c)
+    gp = ins.guard_pred()
+    if gp is not None:
+        pname, _neg = gp
+        pu = pname.upper()
+        if pu.startswith("UP") and pu != "UPT" and pu[2:].isdigit():
+            pnum = int(pu[2:])
+            if 0 <= pnum <= 6:
+                reads[("UP", pnum)] = "guard"
+
+    # 2. Explicit operand reads
+    is_block_scaled_7op = len(ins.operands) >= 7
+    for op_idx, operand in enumerate(ins.operands):
+        for m in _GDESC_UR_RE.finditer(operand):
+            u = int(m.group(1))
+            if u < 255:
+                reads[("UR", u)] = "gdesc"
+            if u + 1 < 255:
+                reads[("UR", u + 1)] = "gdesc"
+
+        for m in _TMEM_UR_RE.finditer(operand):
+            u = int(m.group(1))
+            if u < 255 and ("UR", u) not in reads:
+                reads[("UR", u)] = "tmem"
+            # Block-scaled 7-operand UTC*MMA (e.g. UTCOMMA.4X) operand index 5 is paired tmem[UR_k:UR_{k+1}]
+            if is_block_scaled_7op and op_idx == 5 and u + 1 < 255 and ("UR", u + 1) not in reads:
+                reads[("UR", u + 1)] = "tmem"
+
+        for m in _IDESC_UR_RE.finditer(operand):
+            u = int(m.group(1))
+            if u < 255 and ("UR", u) not in reads:
+                reads[("UR", u)] = "tmem"
+
+        for m in _ANY_UR_RE.finditer(operand):
+            u = int(m.group(1))
+            if u < 255 and ("UR", u) not in reads:
+                reads[("UR", u)] = "tmem"
+
+        for m in _ANY_UP_RE.finditer(operand):
+            pnum = int(m.group(1))
+            if ("UP", pnum) not in reads:
+                reads[("UP", pnum)] = "acc"
+
+    return [(rk, rn, tier) for (rk, rn), tier in reads.items()]
+
+
+def rule_s103_013_tcgen05_ur_up_latency(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-013: B300 `sm_103a` `tcgen05` (`UTC*MMA`/`UTCBAR`) 5-tier UR/UP latency floor & strict `Y=0` at `S>=12` (RD9 RedTeam-V)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    if not any(ins.base_op.upper() in _TCGEN05_UR_UP_CONSUMER_OPS for ins in k.insns):
+        return []
+
+    cfg = ctx.laws.get("s103_013", {})
+    umov_tmem_floor = int(cfg.get("umov_to_tmem_floor", 1))
+    umov_gdesc_floor = int(cfg.get("umov_to_gdesc_floor", 2))
+    udp_alu_floor = int(cfg.get("udp_alu_to_gdesc_floor", 8))
+    uisetp_acc_floor = int(cfg.get("uisetp_to_acc_floor", 9))
+    uisetp_guard_floor = int(cfg.get("uisetp_to_guard_floor", 10))
+    y0_stall_min = int(cfg.get("y0_required_stall_min", 12))
+
+    blk_ranges = (
+        [(blk.start, blk.end) for blk in k.blocks]
+        if k.blocks
+        else [(0, len(k.insns))]
+    )
+
+    hazards: list[dict[str, Any]] = []
+    offending: set[int] = set()
+
+    for b_start, b_end in blk_ranges:
+        for i in range(b_start, b_end):
+            cons = k.insns[i]
+            if cons.guard == "@!PT" or cons.base_op.upper() not in _TCGEN05_UR_UP_CONSUMER_OPS:
+                continue
+
+            reads = _tcgen05_consumer_reads(cons)
+            if not reads:
+                continue
+
+            for reg_kind, reg_num, cons_tier in reads:
+                stall_sum = 0
+                any_y1_s12 = False
+                y1_s12_idxs: list[int] = []
+                had_s01_y0 = False
+
+                for p in range(i - 1, b_start - 1, -1):
+                    prev = k.insns[p]
+                    if prev.ctrl is not None:
+                        st = prev.ctrl.stall
+                        stall_sum += st
+                        if st >= y0_stall_min and prev.ctrl.yield_flag:
+                            any_y1_s12 = True
+                            y1_s12_idxs.append(p)
+                        if st == 1 and not prev.ctrl.yield_flag:
+                            had_s01_y0 = True
+                    else:
+                        stall_sum += 1
+
+                    if prev.guard == "@!PT":
+                        if stall_sum >= y0_stall_min and not any_y1_s12:
+                            break
+                        continue
+
+                    pop = prev.base_op.upper()
+                    if pop in _TCGEN05_BARRIER_STOP_OPS:
+                        break
+
+                    if reg_kind == "UR":
+                        writes_reg = reg_num in prev.dst_ugprs()
+                    else:
+                        writes_reg = reg_num in _producer_dst_upreds(prev)
+
+                    if not writes_reg:
+                        if stall_sum >= y0_stall_min and not any_y1_s12:
+                            break
+                        continue
+
+                    gp = prev.guard_pred()
+                    is_uncond = gp is None or gp[0] in ("PT", "UPT")
+
+                    if prev.ctrl is None:
+                        if is_uncond:
+                            break
+                        continue
+
+                    tier_name: str | None = None
+                    req_cycles = 0
+                    violated = False
+
+                    if reg_kind == "UR":
+                        if pop == "UMOV":
+                            if cons_tier == "tmem":
+                                tier_name = "umov_to_tmem"
+                                req_cycles = umov_tmem_floor
+                                violated = (stall_sum < req_cycles) or any_y1_s12
+                            else:
+                                tier_name = "umov_to_gdesc"
+                                req_cycles = umov_gdesc_floor
+                                # Blackwell [Y=0, S01] executes as 2c and passes; [Y=1, S01] fails 444/444
+                                s01_y0_pass = (
+                                    req_cycles == 2
+                                    and stall_sum == 1
+                                    and had_s01_y0
+                                    and not any_y1_s12
+                                )
+                                violated = ((stall_sum < req_cycles) and not s01_y0_pass) or any_y1_s12
+                        elif pop in _TCGEN05_UDP_ALU_OPS:
+                            tier_name = "udp_alu_to_gdesc" if cons_tier == "gdesc" else "udp_alu_to_tmem"
+                            req_cycles = udp_alu_floor
+                            violated = (stall_sum < req_cycles) or any_y1_s12
+                    else:
+                        if pop in _TCGEN05_UP_PRODUCER_OPS:
+                            if cons_tier == "guard":
+                                tier_name = "uisetp_to_guard"
+                                req_cycles = uisetp_guard_floor
+                            else:
+                                tier_name = "uisetp_to_acc"
+                                req_cycles = uisetp_acc_floor
+                            violated = (stall_sum < req_cycles) or any_y1_s12
+
+                    if tier_name is not None and violated:
+                        hazards.append({
+                            "producer_idx": p,
+                            "consumer_idx": i,
+                            "producer_op": prev.opcode_full,
+                            "consumer_op": cons.opcode_full,
+                            "reg": f"{reg_kind}{reg_num}",
+                            "consumer_tier": cons_tier,
+                            "tier": tier_name,
+                            "have_cycles": stall_sum,
+                            "required_cycles": req_cycles,
+                            "y1_stall_ge12": any_y1_s12,
+                            "y1_stall_ge12_indices": list(reversed(y1_s12_idxs)),
+                        })
+                        offending.add(p)
+                        offending.add(i)
+                        offending.update(y1_s12_idxs)
+
+                    if is_uncond:
+                        break
+                    if stall_sum >= y0_stall_min and not any_y1_s12:
+                        break
+
+    if not hazards:
+        return []
+
+    idxs = sorted(offending)
+    tiers_hit = sorted({str(h["tier"]) for h in hazards})
+    sample = hazards[0]
+    y1_cnt = sum(1 for h in hazards if h["y1_stall_ge12"])
+    return [
+        AuditFinding(
+            rule_id="S103-013",
+            severity="critical",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(idxs[0], idxs[-1] + 1),
+            insn_indices=idxs,
+            title="B300 tcgen05 UR/UP Latency Floor Violation (5-Tier 1/2/8/9/10c & Y=0 at S>=12)",
+            detail=(
+                f"{len(hazards)} tcgen05 UR/UP producer->consumer edge(s) violate B300 sm_103a's "
+                f"5-tier silicon floor (tiers={','.join(tiers_hit)}; e.g. insn {sample['producer_idx']} "
+                f"{sample['producer_op']} -> insn {sample['consumer_idx']} {sample['consumer_op']} "
+                f"on {sample['reg']} [{sample['tier']}]: have={sample['have_cycles']}c, "
+                f"required>={sample['required_cycles']}c, y1_stall_ge12={sample['y1_stall_ge12']}; "
+                f"total Y=1 S>={y0_stall_min} violations={y1_cnt}). Certified RedTeam-V B300 cliffs "
+                f"across UTCQMMA/UTCHMMA/UTCOMMA (+ .SP): UMOV->tmem={umov_tmem_floor}c, "
+                f"UMOV->gdesc{{k,k+1}}={umov_gdesc_floor}c (S01:- or S02:Y), "
+                f"UIADD3/ULOP3/ULEA->gdesc={udp_alu_floor}c, UISETP->acc(UPx)={uisetp_acc_floor}c, "
+                f"UISETP->@UPx guard={uisetp_guard_floor}c, with strict Y=0 for all S>={y0_stall_min} "
+                "(RD9 RedTeam-V)."
+            ),
+            estimated_impact="Correctness / silent tcgen05 MMA corruption (up to 444/444 CTAs)",
+            recommended_pass="tune",
+            metadata={
+                "kind": "tcgen05_ur_up_latency",
+                "hazard_count": len(hazards),
+                "tiers_hit": tiers_hit,
+                "y1_stall_ge12_count": y1_cnt,
+                "hazards": hazards[:32],
+            },
+        )
+    ]
+
+
 SM103A_RULES = (
     ("S103-001", rule_s103_001_ffma2_anti_pairing),
     ("S103-002", rule_s103_002_ffma2_rf_wall),
@@ -1461,4 +1744,5 @@ SM103A_RULES = (
     ("S103-010", rule_s103_010_ex2_rcp_to_tanh),
     ("S103-011", rule_s103_011_redux_and_r2ur_hazard),
     ("S103-012", rule_s103_012_sttm_hoisted_sync),
+    ("S103-013", rule_s103_013_tcgen05_ur_up_latency),
 )

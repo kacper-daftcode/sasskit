@@ -620,7 +620,7 @@ def _sm103a_portfolio() -> list[PortfolioEntry]:
         ),
         (
             "sm103a_wide_tensor_auto",
-            {**mode_a, "sb_kind": "wide", "sched2_pace": "tensor", "tensor_yield": "auto", "flag_rule": "1"},
+            {**mode_a, "sb_kind": "wide", "sched2_pace": "tensor", "tensor_yield": "auto"},
             "orig",
             "Mode A + wide SB + tensor pacing + tensor_yield=auto",
             ("mma", "attn", "nvlop"),
