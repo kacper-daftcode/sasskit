@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python:
+    name: Python ${{ matrix.python-version }} (pure-stdlib)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install sasskit (pure-stdlib core + dev)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Verify zero-dependency core and CLI entrypoints
+        run: |
+          python -c "import importlib.util; assert importlib.util.find_spec('numpy') is None; assert importlib.util.find_spec('cubit') is None"
+          sasskit --version
+          sasskit --help
+
+      - name: Run offline test suite
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: pytest tests -v
+
+  hook-c11:
+    name: C11 LD_PRELOAD hook (libsasskit_hook.so)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build libsasskit_hook.so with -Wall -Wextra -Werror
+        run: |
+          make -C csrc clean all
+          test -f build/libsasskit_hook.so
+          ldd build/libsasskit_hook.so
+          ! ldd build/libsasskit_hook.so | grep -E 'libssl|libcrypto|libcuda'
+          nm -D --defined-only build/libsasskit_hook.so | grep -q cuModuleLoadData
+          nm -D --defined-only build/libsasskit_hook.so | grep -q cuLibraryLoadData
+          nm -D --defined-only build/libsasskit_hook.so | grep -q cuGetProcAddress_v2

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 import tomllib
 from pathlib import Path
@@ -45,17 +46,35 @@ from sasskit.forge.loop import (
 )
 from sasskit.forge.symbolic import (
     SymbolicRegs,
+    _find_cubit_cli,
     compile_symbolic_sass,
 )
 from sasskit.tune.orchestrator import TuneConfig, TuneOrchestrator
 
-ATTN_V43B_FIXTURE = Path(
-    "/root/workspace/cubit/tests/fixtures/store_paths/attention_v43b.frozen.sass"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCHEMA_HARVEST_TOML = REPO_ROOT / "rules" / "schema_harvest.toml"
+
+
+def _resolve_optional_fixture(env_var: str, sibling_rel: str) -> Path | None:
+    candidates: list[Path] = []
+    env_val = os.environ.get(env_var)
+    if env_val:
+        candidates.append(Path(env_val))
+    candidates.append(REPO_ROOT.parent / sibling_rel)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+ATTN_V43B_FIXTURE = _resolve_optional_fixture(
+    "SASSKIT_TEST_ATTN_V43B_FIXTURE",
+    "cubit/tests/fixtures/store_paths/attention_v43b.frozen.sass",
 )
-REAL_B300_HARVEST_JSON = Path(
-    "/root/workspace/nvl-os/tools/nvl_harvest_sm103a_profile.json"
+REAL_B300_HARVEST_JSON = _resolve_optional_fixture(
+    "SASSKIT_TEST_HARVEST_B300_JSON",
+    "nvl-os/tools/nvl_harvest_sm103a_profile.json",
 )
-SCHEMA_HARVEST_TOML = Path("/root/workspace/sasskit/rules/schema_harvest.toml")
 
 
 def _build_standalone_sm120_loop_sass(name: str = "sm120_forge_loop") -> str:
@@ -123,9 +142,12 @@ def _build_sm120_loop_with_audit_issues(name: str = "sm120_audit_loop") -> str:
 
 def test_extract_hot_loop_contract_attention_v43b() -> None:
     """Extract hot loop contract from real production `attention_v43b.frozen.sass`."""
-    assert ATTN_V43B_FIXTURE.is_file(), f"Missing fixture: {ATTN_V43B_FIXTURE}"
-    sass_text = ATTN_V43B_FIXTURE.read_text(encoding="utf-8")
+    if ATTN_V43B_FIXTURE is None or not ATTN_V43B_FIXTURE.is_file():
+        pytest.skip("Optional external `attention_v43b.frozen.sass` fixture not found")
     bridge = CubitBridge()
+    if not bridge.has_v2_api:
+        pytest.skip("Requires live `cubit` PyO3 v2 wheel")
+    sass_text = ATTN_V43B_FIXTURE.read_text(encoding="utf-8")
 
     contract = extract_hot_loop_contract(sass_text, bridge=bridge)
 
@@ -166,16 +188,35 @@ def test_extract_hot_loop_contract_attention_v43b() -> None:
 def test_extract_hot_loop_contract_standalone_sm120_and_python_fallback() -> None:
     """Extract loop contract on a standalone SM120 loop via both cubit and pure-Python fallback."""
     sass_text = _build_standalone_sm120_loop_sass()
+
+    # Pure-Python fallback (cubit disabled — always verified offline)
+    offline_bridge = CubitBridge(module=None, allow_cli_fallback=False)
+    offline_bridge._mod = None
+    offline_bridge._explicit_module = True
+    py_contract = extract_hot_loop_contract(sass_text, kernel_name="sm120_forge_loop", bridge=offline_bridge)
+    assert py_contract.liveness_source == "python"
+    assert py_contract.kernel_name == "sm120_forge_loop"
+    assert py_contract.arch == "sm_120"
+    assert py_contract.header_label == "L_loop"
+    assert py_contract.uses_tmem is False
+    # Live-in: R0 (addr after loop), R2/R3 (out ptr), R6 (iters), R7 (i), R8/R9 (accumulators)
+    assert {0, 2, 3, 6, 7, 8, 9}.issubset(set(py_contract.live_in_r))
+    # Live-out: R0, R2/R3, R8, R9 needed by epilogue STG.E
+    assert {0, 2, 3, 8, 9}.issubset(set(py_contract.live_out_r))
+    assert py_contract.live_in_ur == [4]
+    assert py_contract.live_out_ur == [4]
+    assert {7, 8, 9}.issubset(set(py_contract.clobbered_r))
+
     bridge = CubitBridge()
+    if not bridge.has_v2_api:
+        return
 
     contract = extract_hot_loop_contract(sass_text, kernel_name="sm120_forge_loop", bridge=bridge)
     assert contract.kernel_name == "sm120_forge_loop"
     assert contract.arch == "sm_120"
     assert contract.header_label == "L_loop"
     assert contract.uses_tmem is False
-    # Live-in: R0 (addr after loop), R2/R3 (out ptr), R6 (iters), R7 (i), R8/R9 (accumulators)
     assert {0, 2, 3, 6, 7, 8, 9}.issubset(set(contract.live_in_r))
-    # Live-out: R0, R2/R3, R8, R9 needed by epilogue STG.E
     assert {0, 2, 3, 8, 9}.issubset(set(contract.live_out_r))
     assert contract.live_in_ur == [4]
     assert contract.live_out_ur == [4]
@@ -199,17 +240,11 @@ def test_extract_hot_loop_contract_standalone_sm120_and_python_fallback() -> Non
     cubin_repl, _ = bridge.asm_standalone(rebuilt_repl, arch="sm_120")
     assert len(cubin_repl) > 64
 
-    # Pure-Python fallback (cubit disabled)
-    offline_bridge = CubitBridge(module=None, allow_cli_fallback=False)
-    offline_bridge._mod = None
-    offline_bridge._explicit_module = True
-    py_contract = extract_hot_loop_contract(sass_text, bridge=offline_bridge)
-    assert py_contract.liveness_source == "python"
+    # Parity between pure-Python fallback and live cubit liveness
     assert py_contract.body_start == contract.body_start
     assert py_contract.body_end == contract.body_end
     assert set(py_contract.live_in_r) == set(contract.live_in_r)
     assert set(py_contract.live_out_r) == set(contract.live_out_r)
-    assert py_contract.live_in_ur == [4]
 
 
 def test_extract_detects_tmem_on_b300_loop() -> None:
@@ -341,6 +376,8 @@ def test_compile_symbolic_sass_real_sm120_kernel() -> None:
     ])
 
     bridge = CubitBridge()
+    if not bridge.has_v2_api or _find_cubit_cli(bridge) is None:
+        pytest.skip("Requires live `cubit` PyO3 v2 wheel and `cubit` CLI binary")
     res = compile_symbolic_sass(symbolic_sass, arch="sm_120", bridge=bridge)
     assert res.ok is True, f"Symbolic compile failed: {res.error}"
     assert res.cubin_bytes is not None and res.cubin_bytes[:4] == b"\x7fELF"
@@ -368,6 +405,9 @@ def test_compile_symbolic_sass_real_sm120_kernel() -> None:
 
 def test_compile_symbolic_sass_fail_closed_on_uninitialized_read() -> None:
     """`cubit ra --mode full --target sm120` must reject reads of unwritten registers fail-closed."""
+    bridge = CubitBridge()
+    if _find_cubit_cli(bridge) is None:
+        pytest.skip("Requires live `cubit` CLI binary")
     bad_sass = (
         ".entry bad_uninit\n"
         "    .reg R0-R15\n"
@@ -375,7 +415,7 @@ def test_compile_symbolic_sass_fail_closed_on_uninitialized_read() -> None:
         "    EXIT ;\n"
         ".endentry\n"
     )
-    res = compile_symbolic_sass(bad_sass, arch="sm_120")
+    res = compile_symbolic_sass(bad_sass, arch="sm_120", bridge=bridge)
     assert res.ok is False
     assert res.cubin_bytes is None
     assert res.error is not None and "failed" in res.error.lower()
@@ -390,6 +430,8 @@ def test_forge_engine_v2_three_iterations_fixes_com003_and_com004() -> None:
     """Run 3 audit-guided ForgeEngineV2 iterations fixing COM-004 then COM-003, certified via Gates 0-2."""
     seed_sass = _build_sm120_loop_with_audit_issues()
     bridge = CubitBridge()
+    if not bridge.has_v2_api or _find_cubit_cli(bridge) is None:
+        pytest.skip("Requires live `cubit` PyO3 v2 wheel and `cubit` CLI binary")
     contract = extract_hot_loop_contract(seed_sass, bridge=bridge)
 
     prompts_seen: list[str] = []
@@ -505,6 +547,8 @@ def test_forge_engine_v2_recovers_from_ra_failure_and_forges_symbolic_kernel() -
     """Verify ForgeEngineV2 recovers from a compile/RA failure and certifies a new symbolic kernel."""
     seed_sass = _build_sm120_loop_with_audit_issues()
     bridge = CubitBridge()
+    if not bridge.has_v2_api or _find_cubit_cli(bridge) is None:
+        pytest.skip("Requires live `cubit` PyO3 v2 wheel and `cubit` CLI binary")
     contract = extract_hot_loop_contract(seed_sass, bridge=bridge)
 
     def recovering_symbolic_agent(prompt: str, history: list[ForgeIteration]) -> str:
@@ -938,7 +982,11 @@ def test_schema_harvest_toml_valid() -> None:
 
 def test_harvest_real_b300_profile() -> None:
     """Verify `load_harvest_profile` + `derive_arch_laws` + `render_laws_toml` on REAL B300 JSON."""
-    assert REAL_B300_HARVEST_JSON.is_file(), f"Missing real harvest profile: {REAL_B300_HARVEST_JSON}"
+    if REAL_B300_HARVEST_JSON is None or not REAL_B300_HARVEST_JSON.is_file():
+        pytest.skip(
+            "Optional external B300 harvest fixture not present on disk "
+            "(set SASSKIT_TEST_HARVEST_B300_JSON to enable)"
+        )
 
     profile = load_harvest_profile(REAL_B300_HARVEST_JSON)
     assert profile.arch_sm == "sm_103a"

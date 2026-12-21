@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sasskit"
 version = "2.0.0-dev"
-description = "Post-compilation Blackwell SASS auditor, rewriter, tuner, and .nvlop factory"
+description = "Post-compilation Blackwell SASS auditor, rewriter, TDP/DVFS physics engine (sasskit.physics), tuner, and .nvlop factory"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.11"
@@ -41,6 +41,9 @@ dependencies = []
 compression = [
     "zstandard>=0.22",
     "lz4>=4.3",
+]
+physics-train = [
+    "numpy>=1.26",
 ]
 forge = [
     "anthropic>=0.30",

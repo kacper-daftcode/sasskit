@@ -38,9 +38,40 @@ from sasskit.tune.window_search import (
     validate_replay_order,
 )
 
-SM120_REAL_CUBIN = Path("/root/workspace/btcpuzzle-cubit/trackA_5090/kernel_sm120_stage10_5090.cubin")
-SM103A_FROZEN_FIXTURE = Path("/root/workspace/cubit/tests/fixtures/sched/alloc_c1_n128.sm103a.frozen.sass")
-SM120_MOE_FIXTURE = Path("/root/workspace/cubit/tests/fixtures/dep_latency_corpus/moe_kstep.sass")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _resolve_optional_fixture(env_var: str, sibling_rel: str) -> Path | None:
+    candidates: list[Path] = []
+    env_val = os.environ.get(env_var)
+    if env_val:
+        candidates.append(Path(env_val))
+    candidates.append(REPO_ROOT.parent / sibling_rel)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _require_cubit_v2() -> CubitBridge:
+    bridge = CubitBridge()
+    if not bridge.has_v2_api:
+        pytest.skip("Requires live `cubit` PyO3 v2 wheel")
+    return bridge
+
+
+SM120_REAL_CUBIN = _resolve_optional_fixture(
+    "SASSKIT_TEST_SM120_REAL_CUBIN",
+    "btcpuzzle-cubit/trackA_5090/kernel_sm120_stage10_5090.cubin",
+)
+SM103A_FROZEN_FIXTURE = _resolve_optional_fixture(
+    "SASSKIT_TEST_SM103A_FROZEN_FIXTURE",
+    "cubit/tests/fixtures/sched/alloc_c1_n128.sm103a.frozen.sass",
+)
+SM120_MOE_FIXTURE = _resolve_optional_fixture(
+    "SASSKIT_TEST_SM120_MOE_FIXTURE",
+    "cubit/tests/fixtures/dep_latency_corpus/moe_kstep.sass",
+)
 
 
 def _build_sm120_alu_loop_unfrozen(name: str = "sm120_alu_loop") -> str:
@@ -276,9 +307,9 @@ def test_cuda_driver_executor_refuses_busy_device_5(monkeypatch: pytest.MonkeyPa
 
 
 def test_funnel_gates_0_1_2_real_sm120_cubin_and_dedup() -> None:
-    assert SM120_REAL_CUBIN.is_file(), f"missing fixture: {SM120_REAL_CUBIN}"
-    bridge = CubitBridge()
-    assert bridge.has_v2_api
+    if SM120_REAL_CUBIN is None or not SM120_REAL_CUBIN.is_file():
+        pytest.skip("Optional external SM120 cubin fixture not found (set SASSKIT_TEST_SM120_REAL_CUBIN)")
+    bridge = _require_cubit_v2()
 
     orig_cubin = SM120_REAL_CUBIN.read_bytes()
     kmap = bridge.disassemble_frozen(orig_cubin, kernel="KernelB", arch="sm_120")
@@ -307,8 +338,9 @@ def test_funnel_gates_0_1_2_real_sm120_cubin_and_dedup() -> None:
 
 
 def test_funnel_gates_0_1_2_real_sm103a_fixture() -> None:
-    assert SM103A_FROZEN_FIXTURE.is_file(), f"missing fixture: {SM103A_FROZEN_FIXTURE}"
-    bridge = CubitBridge()
+    if SM103A_FROZEN_FIXTURE is None or not SM103A_FROZEN_FIXTURE.is_file():
+        pytest.skip("Optional external SM103a frozen fixture not found (set SASSKIT_TEST_SM103A_FROZEN_FIXTURE)")
+    bridge = _require_cubit_v2()
     seed_sass = SM103A_FROZEN_FIXTURE.read_text(encoding="utf-8")
     seed_cubin, _ = bridge.asm_standalone(seed_sass, arch="sm_103a")
 
@@ -333,7 +365,7 @@ def test_funnel_gates_0_1_2_real_sm103a_fixture() -> None:
 
 
 def test_funnel_gate1_rejects_injected_hazards() -> None:
-    bridge = CubitBridge()
+    bridge = _require_cubit_v2()
     seed_sass = (
         ".entry hazard_gate1\n"
         "    .reg R0-R15\n"
@@ -382,7 +414,7 @@ def test_funnel_gate1_opaque_raw_fail_closed_and_portfolio_guard(
     """
     import logging
 
-    bridge = CubitBridge()
+    bridge = _require_cubit_v2()
     bridge.select_table("sm_120")
 
     seed_sass = (
@@ -577,7 +609,9 @@ def test_portfolio_builders_and_strip_control_codes() -> None:
 
 
 def test_multithreaded_portfolio_search_sm103a_and_sm120() -> None:
-    bridge = CubitBridge()
+    if SM103A_FROZEN_FIXTURE is None or not SM103A_FROZEN_FIXTURE.is_file():
+        pytest.skip("Optional external SM103a frozen fixture not found (set SASSKIT_TEST_SM103A_FROZEN_FIXTURE)")
+    bridge = _require_cubit_v2()
 
     # SM103a fixture: parallel portfolio search across 8 threads
     s103 = SM103A_FROZEN_FIXTURE.read_text(encoding="utf-8")
@@ -594,8 +628,8 @@ def test_multithreaded_portfolio_search_sm103a_and_sm120() -> None:
     costs_103 = [c.cert.cost_cand for c in cands_103]
     assert costs_103 == sorted(costs_103)
 
-    # SM120 fixture (`moe_kstep.sass` if present, else standalone ALU loop)
-    if SM120_MOE_FIXTURE.is_file():
+    # SM120 fixture (`moe_kstep.sass` if present, else skipped)
+    if SM120_MOE_FIXTURE is not None and SM120_MOE_FIXTURE.is_file():
         moe_src = SM120_MOE_FIXTURE.read_text(encoding="utf-8")
         seed_c, seed_m = bridge.asm_standalone(
             moe_src,
@@ -618,7 +652,7 @@ def test_multithreaded_portfolio_search_sm103a_and_sm120() -> None:
 
 
 def test_stage2_m47_replay_validation_and_b300_anti_pairing() -> None:
-    bridge = CubitBridge()
+    bridge = _require_cubit_v2()
     bridge.select_table("sm_103a")
 
     # 6-op window with 3 adjacent FFMA2 x IMAD anti-pairs (0% overlap on B300) + 2 LOP3 fillers
@@ -682,7 +716,7 @@ def test_stage2_m47_replay_validation_and_b300_anti_pairing() -> None:
 
 
 def test_stage2_simulated_annealing_sm120_window() -> None:
-    bridge = CubitBridge()
+    bridge = _require_cubit_v2()
     bridge.select_table("sm_120")
 
     # SM120 window with RAW chain + Port B burst + independent fillers
@@ -736,7 +770,7 @@ def test_live_sm120_silicon_4gate_and_tune_orchestrator(tmp_path: Path) -> None:
     if os.environ.get("CUDA_VISIBLE_DEVICES") == "5":
         pytest.skip("Refusing to run silicon test on GPU 5")
 
-    bridge = CubitBridge()
+    bridge = _require_cubit_v2()
     bridge.select_table("sm_120")
 
     unfrozen = _build_sm120_alu_loop_unfrozen("sm120_alu_loop")

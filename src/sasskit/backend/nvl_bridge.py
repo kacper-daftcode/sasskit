@@ -375,16 +375,15 @@ def find_nvl_verify_bin(explicit: str | Path | None = None) -> Path:
     if env_bin:
         candidates.append(Path(env_bin))
 
-    repo_root = Path(__file__).resolve().parents[3]
-    candidates.extend([
-        Path("/root/workspace/nvl-os/target/release/nvl-verify"),
-        repo_root.parent / "nvl-os" / "target" / "release" / "nvl-verify",
-        Path("/root/workspace/nvl-os/target/debug/nvl-verify"),
-        repo_root.parent / "nvl-os" / "target" / "debug" / "nvl-verify",
-    ])
     on_path = shutil.which("nvl-verify")
     if on_path:
         candidates.append(Path(on_path))
+
+    repo_root = Path(__file__).resolve().parents[3]
+    candidates.extend([
+        repo_root.parent / "nvl-os" / "target" / "release" / "nvl-verify",
+        repo_root.parent / "nvl-os" / "target" / "debug" / "nvl-verify",
+    ])
 
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
@@ -408,8 +407,9 @@ def default_verify_tables(
         table_dirs.append(Path(env_dir))
     repo_root = Path(__file__).resolve().parents[3]
     table_dirs.extend([
-        Path("/root/workspace/cubit/tables"),
         repo_root.parent / "cubit" / "tables",
+        Path("/workspace/cubit/tables"),
+        Path("/root/workspace/cubit/tables"),
     ])
 
     resolved_isa: Path | None = Path(isa_path) if isa_path is not None else None

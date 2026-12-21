@@ -1350,7 +1350,7 @@ def load_triton_kernel_spec(
 ) -> TritonKernelSpec:
     """Load kernel launch parameters and typed I/O specs from Triton companion ``.json`` + ``.ttir``.
 
-    Supports Triton 3.x cubins from ``/root/.triton/cache`` and ``/root/.cache/vllm/triton``.
+    Supports Triton 3.x cubins from ``~/.triton/cache`` and ``~/.cache/vllm/triton``.
     Automatically appends Triton's trailing ``global_scratch`` and ``profile_scratch`` pointer
     arguments when the cubin's ELF ``.nv.info`` parameter count exceeds ``len(ttir_params)``.
     """

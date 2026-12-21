@@ -11,7 +11,7 @@ portfolio schedules (``sm120_preset_v5``, ``sm120_flag_rule_alu``,
 ``sm120_load_cover_1``, ``sm120_ra_full_v5``).
 
 Every certified winner (15/15 AB/BA wins, ``bit_exact=True``, ``gain_pct >= 1.0``)
-is registered into the ArtifactStore (default: ``/root/.cache/sasskit/vllm_store``).
+is registered into the ArtifactStore (default: ``~/.cache/sasskit/vllm_store`` or ``$SASSKIT_STORE``).
 """
 
 from __future__ import annotations
@@ -506,7 +506,14 @@ def _run_batch(args: argparse.Namespace) -> int:
     wins: list[dict[str, Any]] = []
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_idx)
-    env["PYTHONPATH"] = "/root/workspace/cubit:/root/workspace/sasskit/src"
+    repo_root = Path(__file__).resolve().parents[1]
+    py_paths: list[str] = [str(repo_root / "src")]
+    sibling_cubit = repo_root.parent / "cubit"
+    if sibling_cubit.is_dir():
+        py_paths.append(str(sibling_cubit))
+    if env.get("PYTHONPATH"):
+        py_paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
 
     def _invoke_worker(cubin_p: str) -> dict[str, Any]:
         cmd = [
@@ -626,11 +633,14 @@ def _run_batch(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    default_corpus = os.environ.get("VLLM_TRITON_CACHE", str(Path.home() / ".cache" / "vllm" / "triton"))
+    default_store = os.environ.get("SASSKIT_STORE", str(Path.home() / ".cache" / "sasskit" / "vllm_store"))
+    default_gpu = int(os.environ.get("SASSKIT_GPU", "0"))
     ap = argparse.ArgumentParser(description="Batch SM120 vLLM corpus scanner & 15/15 certifier")
     ap.add_argument("--worker", type=str, default=None, help="Internal: evaluate a single cubin path")
-    ap.add_argument("--corpus", type=str, default="/root/.cache/vllm/triton")
-    ap.add_argument("--store", type=str, default="/root/.cache/sasskit/vllm_store")
-    ap.add_argument("--gpu", type=int, default=5)
+    ap.add_argument("--corpus", type=str, default=default_corpus)
+    ap.add_argument("--store", type=str, default=default_store)
+    ap.add_argument("--gpu", type=int, default=default_gpu)
     ap.add_argument("--footprint-mb", type=float, default=256.0)
     ap.add_argument("--reps", type=int, default=15)
     ap.add_argument("--min-wins", type=int, default=15)

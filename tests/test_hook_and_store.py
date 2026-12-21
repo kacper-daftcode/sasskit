@@ -311,10 +311,22 @@ def test_build_libsasskit_hook_clean_zero_warnings() -> None:
         assert sym in nm_proc.stdout
 
 
+def _ensure_hook_so() -> None:
+    if not HOOK_SO.is_file():
+        proc = subprocess.run(
+            ["make", "-C", str(CSRC_DIR), "all"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"make failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+
+
 def test_hook_file_load_apis_offline_cpu(tmp_path: Path) -> None:
     """Offline CPU-only test (zero GPU touched) verifying cuModuleLoad, cuLibraryLoadFromFile,
     and cuGetProcAddress{,_v2} interception in both record and apply modes plus fail-safe edges.
     """
+    _ensure_hook_so()
     assert HOOK_SO.is_file(), f"Missing compiled hook: {HOOK_SO}"
 
     # Build a tiny fake libcuda mock + driver harness executable in tmp_path
@@ -676,6 +688,8 @@ def test_artifact_store_list_captured(tmp_path: Path) -> None:
 
 def test_patch_binary_raw_cubin_with_cubit_roundtrip(tmp_path: Path) -> None:
     bridge = CubitBridge()
+    if not bridge.has_v2_api:
+        pytest.skip("Requires live `cubit` PyO3 v2 wheel")
     orig_cubin, _ = bridge.asm_standalone(_sm120_write_const_sass(0x11111111), arch="sm_120")
     opt_cubin, _ = bridge.asm_standalone(_sm120_write_const_sass(0xCAFEBABE), arch="sm_120")
     orig_sha = hashlib.sha256(orig_cubin).hexdigest()
@@ -1232,6 +1246,7 @@ def test_hook_dlsym_and_cudart_entrypoint_interposition() -> None:
     """Verify libsasskit_hook.so intercepts dlsym(dlopen('libcuda.so.1'), 'cuModuleLoad*')
     used by PyTorch 2.x StaticCudaLauncher (torch.compile / Inductor) and exports
     cudaGetDriverEntryPoint* wrappers."""
+    _ensure_hook_so()
     assert HOOK_SO.is_file(), f"Missing {HOOK_SO}"
     probe = r"""
 import ctypes, sys

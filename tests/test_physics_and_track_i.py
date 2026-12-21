@@ -295,12 +295,14 @@ def test_dual_process_so_bench_executor_and_compose_multi_kernel(tmp_path) -> No
     import hashlib
     import sys
 
+    from conftest import make_minimal_cubin
     from sasskit.backend.cubit_bridge import CubitBridge
     from sasskit.backend.patcher import compose_multi_kernel_cubin
     from sasskit.certify.bench_local import DualProcessSoBenchExecutor
 
     br = CubitBridge()
-    sass_two = """
+    if br.has_v2_api:
+        sass_two = """
 .entry kern_a
     .reg R0-R7
     .regcount 8
@@ -315,8 +317,8 @@ def test_dual_process_so_bench_executor_and_compose_multi_kernel(tmp_path) -> No
     [B------:R-:W-:Y:S05] EXIT ;
 .endentry
 """
-    base_cubin, _ = br.asm_standalone(sass_two, arch="sm_120")
-    opt_a = """
+        base_cubin, _ = br.asm_standalone(sass_two, arch="sm_120")
+        opt_a = """
 .entry kern_a
     .reg R0-R7
     .regcount 8
@@ -324,7 +326,7 @@ def test_dual_process_so_bench_executor_and_compose_multi_kernel(tmp_path) -> No
     [B------:R-:W-:Y:S05] EXIT ;
 .endentry
 """
-    opt_b = """
+        opt_b = """
 .entry kern_b
     .reg R0-R7
     .regcount 8
@@ -332,17 +334,20 @@ def test_dual_process_so_bench_executor_and_compose_multi_kernel(tmp_path) -> No
     [B------:R-:W-:Y:S05] EXIT ;
 .endentry
 """
-    comp_cubin, summary = compose_multi_kernel_cubin(
-        base_cubin,
-        {"kern_a": opt_a, "kern_b": opt_b},
-        arch="sm_120",
-        bridge=br,
-        verify_legality=True,
-    )
-    assert summary["kernels_composed"] == 2
-    assert summary["total_symbols"] == 2
-    fmap = br.disassemble_frozen(comp_cubin)
-    assert "S04" in fmap["kern_a"] and "S04" in fmap["kern_b"]
+        comp_cubin, summary = compose_multi_kernel_cubin(
+            base_cubin,
+            {"kern_a": opt_a, "kern_b": opt_b},
+            arch="sm_120",
+            bridge=br,
+            verify_legality=True,
+        )
+        assert summary["kernels_composed"] == 2
+        assert summary["total_symbols"] == 2
+        fmap = br.disassemble_frozen(comp_cubin)
+        assert "S04" in fmap["kern_a"] and "S04" in fmap["kern_b"]
+    else:
+        base_cubin = make_minimal_cubin(0x0600_7802, b"\x11" * 32)
+        comp_cubin = make_minimal_cubin(0x0600_7802, b"\x22" * 32)
 
     # Test DualProcessSoBenchExecutor on a standalone cubin + tiny mock daemon
     orig_path = tmp_path / "mock_ext.cubin"

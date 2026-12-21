@@ -64,12 +64,11 @@ def _set_ctrl_stall(ctrl_str: str, new_stall: int) -> str:
 
 @lru_cache(maxsize=4)
 def _load_dep_tables(arch: str) -> tuple[dict[tuple[str, str], int], dict[tuple[str, str, str], int], int]:
+    from sasskit.backend.cubit_bridge import _candidate_table_dirs
+
     is_b300 = "103" in arch.lower() or "100" in arch.lower() or "b300" in arch.lower()
     fname = "dep_latency_sm103a.json" if is_b300 else "dep_latency_sm120.json"
-    candidates = [
-        Path("/root/workspace/cubit/tables") / fname,
-        Path(__file__).resolve().parents[4] / "cubit" / "tables" / fname,
-    ]
+    candidates = [d / fname for d in _candidate_table_dirs(module=None)]
     raw: dict[str, Any] = {}
     for p in candidates:
         if p.is_file():

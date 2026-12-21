@@ -75,9 +75,15 @@ The entire runtime core — including the consolidated **`sasskit.physics`** TDP
 git clone https://github.com/kacper-daftcode/sasskit.git && cd sasskit
 uv pip install --no-deps -e .
 
-# Optional extras: compressed fatbins (zstd/lz4) and physics model training (numpy)
+# Optional extras:
+#   compression    -> zstd/lz4 compressed fatbins
+#   physics-train  -> numpy for refitting/training sasskit.physics models
+#   lab            -> numpy + nvidia-ml-py telemetry/analysis tooling
+#   dev            -> pytest + pytest-cov test suite
 uv pip install -e ".[compression]"
 uv pip install -e ".[physics-train]"
+uv pip install -e ".[lab]"
+uv pip install -e ".[dev]"
 ```
 
 ### Building `libsasskit_hook.so`
@@ -243,7 +249,7 @@ CUDA_VISIBLE_DEVICES="" pytest tests -v
 CUDA_VISIBLE_DEVICES=0 pytest tests -v
 ```
 
-See [`docs/DESIGN_V2.md`](docs/DESIGN_V2.md) for the complete architecture specification. Legacy v0.1 is archived at tag `v0.1-legacy`.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete architecture specification and [`CHANGELOG.md`](CHANGELOG.md) for release notes. Legacy v0.1 is archived at tag `v0.1-legacy`.
 
 ## License
 

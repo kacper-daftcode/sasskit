@@ -1,6 +1,6 @@
-"""End-to-end CLI tests covering all 9 `sasskit` v2 subcommands.
+"""End-to-end CLI tests covering all `sasskit` v2 subcommands.
 
-Exercises the real installed console script `/root/workspace/.venv/bin/sasskit`
+Exercises the installed `sasskit` console script (or `python -m sasskit` fallback)
 via subprocess alongside direct `sasskit.cli.main([...])` checks:
 1. `sasskit audit` (real SM120 `.cubin` + `.sass`)
 2. `sasskit rewrite` (`reuse-inject` -> `.sass` / `.cubin` + `--json`)
@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -28,7 +29,12 @@ import pytest
 
 from sasskit.backend.cubit_bridge import CubitBridge
 from sasskit.backend.fatbin import ELF_MAGIC, detect_cubin_arch
-from sasskit.backend.nvl_bridge import keygen
+from sasskit.backend.nvl_bridge import (
+    NvlVerifyError,
+    default_verify_tables,
+    find_nvl_verify_bin,
+    keygen,
+)
 from sasskit.cli import main as cli_main
 from sasskit.deploy.fleet_watch import (
     FLIGHT_ENTRY_FMT,
@@ -46,13 +52,35 @@ from sasskit.nvlop import (
     verify_nvlop_package,
 )
 
-SASSKIT_BIN = Path("/root/workspace/.venv/bin/sasskit")
-HARVEST_B300_JSON = Path("/root/workspace/nvl-os/tools/nvl_harvest_sm103a_profile.json")
+
+def _resolve_cli_cmd() -> list[str]:
+    """Resolve the `sasskit` CLI command dynamically without hardcoded host paths."""
+    venv_bin = Path(sys.executable).resolve().parent / "sasskit"
+    if venv_bin.is_file() and os.access(venv_bin, os.X_OK):
+        return [str(venv_bin)]
+    on_path = shutil.which("sasskit")
+    if on_path:
+        return [on_path]
+    return [sys.executable, "-m", "sasskit"]
+
+
+def _resolve_harvest_b300_json() -> Path | None:
+    """Locate optional external B300 `nvl-harvest` fixture if available on disk."""
+    candidates: list[Path] = []
+    env_val = os.environ.get("SASSKIT_TEST_HARVEST_B300_JSON")
+    if env_val:
+        candidates.append(Path(env_val))
+    repo_root = Path(__file__).resolve().parents[1]
+    candidates.append(repo_root.parent / "nvl-os" / "tools" / "nvl_harvest_sm103a_profile.json")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
 
 
 def _run_cli(args: list[str], *, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    """Execute the real installed `sasskit` CLI binary (or `python -m sasskit` fallback)."""
-    cmd = [str(SASSKIT_BIN), *args] if SASSKIT_BIN.is_file() else [sys.executable, "-m", "sasskit", *args]
+    """Execute the resolved `sasskit` CLI binary (or `python -m sasskit` fallback)."""
+    cmd = [*_resolve_cli_cmd(), *args]
     env = dict(os.environ)
     env.setdefault("CUDA_VISIBLE_DEVICES", "0")
     if env_extra:
@@ -102,6 +130,7 @@ def test_cli_help_lists_all_9_subcommands_with_zero_stubs() -> None:
         "audit",
         "rewrite",
         "tune",
+        "graph",
         "build-nvlop",
         "forge",
         "patch",
@@ -110,6 +139,8 @@ def test_cli_help_lists_all_9_subcommands_with_zero_stubs() -> None:
         "harvest-laws",
     ):
         assert sub in proc.stdout
+    assert "38-rule" in proc.stdout
+    assert "31-rule" not in proc.stdout
     assert "scheduled for Wave 2+" not in proc.stdout
 
 
@@ -261,6 +292,11 @@ def test_cli_e2e_build_nvlop_repairs_broken_tasklet_and_signs(tmp_path: Path) ->
     bridge = CubitBridge()
     if not bridge.has_v2_api:
         pytest.skip("Requires live `cubit` PyO3 v2 wheel")
+    try:
+        find_nvl_verify_bin()
+        default_verify_tables()
+    except NvlVerifyError as exc:
+        pytest.skip(f"Requires live `nvl-verify` binary and tables: {exc}")
 
     # Case A: Intentionally broken sm_103a `.sass` tasklet:
     # - `S01` on IADD3 -> V4_SILICON_STALL_FLOOR before ISETP
@@ -729,13 +765,18 @@ def test_cli_e2e_fleet_watch(tmp_path: Path) -> None:
 
 
 def test_cli_e2e_harvest_laws_real_profile(tmp_path: Path) -> None:
-    assert HARVEST_B300_JSON.is_file(), f"Missing harvest fixture: {HARVEST_B300_JSON}"
+    harvest_json = _resolve_harvest_b300_json()
+    if harvest_json is None:
+        pytest.skip(
+            "Optional external B300 harvest fixture not present on disk "
+            "(set SASSKIT_TEST_HARVEST_B300_JSON to enable)"
+        )
 
     out_toml = tmp_path / "sm103a_derived_laws.toml"
     out_json = tmp_path / "sm103a_derived_laws.json"
     proc = _run_cli([
         "harvest-laws",
-        str(HARVEST_B300_JSON),
+        str(harvest_json),
         "-o",
         str(out_toml),
         "--json",
@@ -756,12 +797,12 @@ def test_cli_e2e_harvest_laws_real_profile(tmp_path: Path) -> None:
     assert parsed_json["meta"]["arch"] == "sm_103a"
 
     # Also verify stdout TOML emission when `-o` is omitted
-    proc_stdout = _run_cli(["harvest-laws", str(HARVEST_B300_JSON)])
+    proc_stdout = _run_cli(["harvest-laws", str(harvest_json)])
     assert proc_stdout.returncode == 0, proc_stdout.stderr
     assert tomllib.loads(proc_stdout.stdout)["meta"]["arch"] == "sm_103a"
 
     # Fail-closed check: tampered profile SHA-256 MUST exit non-zero
-    tampered = json.loads(HARVEST_B300_JSON.read_text(encoding="utf-8"))
+    tampered = json.loads(harvest_json.read_text(encoding="utf-8"))
     tampered["hardware_discovery"]["total_sms"] = 9999
     tampered_path = tmp_path / "tampered_profile.json"
     tampered_path.write_text(json.dumps(tampered), encoding="utf-8")

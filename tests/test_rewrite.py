@@ -1019,7 +1019,7 @@ def test_l2_policy_nop_scavenging_and_template_relocation() -> None:
     """P0a + P0b: l2-policy:evict-first scavenges leading NOPs with 0 offset shift when present,
     and cleanly relocates .nv.info offsets on template cubins when insertion is needed.
     """
-    bridge = CubitBridge()
+    bridge = _live_bridge()
     pipe = RewritePipeline(bridge=bridge)
 
     # Case 1: 2 safe leading NOPs -> in-place NOP scavenging (exact same instruction count, 0 shift!)
@@ -1114,6 +1114,9 @@ def test_l2_policy_skips_el_and_tc_ldgsts_and_portfolio_reserves_async_depbar_sb
 """
     res_tc = pipe.run(sass_tc_ldgsts, ["l2-policy:evict-first"], arch="sm_120", verify=False)
     assert res_tc.pass_results[0].applied is False
+
+    if not bridge.has_v2_api:
+        return
 
     sass_async_sb0 = """
 .entry async_sb0_k

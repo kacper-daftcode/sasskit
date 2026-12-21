@@ -7,7 +7,7 @@ interlock (`mma_spacing=2, mma_acc_latency=2, flag_rule=alu`).
 
 Also evaluates selective `L2::evict_first` on Matrix B only (`sel_B_ef`) vs Matrix A only
 (`sel_A_ef`) composed with `sm120_mma_interlock2_alu` at 8192^3, and registers every
-15/15 bit-exact winner (>= +1.0%) into `/root/.cache/sasskit/vllm_store`.
+15/15 bit-exact winner (>= +1.0%) into `~/.cache/sasskit/vllm_store` (or `--store` / `$SASSKIT_STORE`).
 """
 
 from __future__ import annotations
@@ -15,7 +15,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -201,12 +203,22 @@ def _make_2d_gemm_executor(
     )
 
 
-def _find_triton_cache_cubin(kernel_name: str, cubin_bytes: bytes) -> Path:
+def _default_triton_cache_dir() -> Path:
+    return Path(os.environ.get("TRITON_CACHE_DIR", str(Path.home() / ".triton" / "cache")))
+
+
+def _find_triton_cache_cubin(
+    kernel_name: str,
+    cubin_bytes: bytes,
+    triton_cache_dir: Path | None = None,
+) -> Path:
+    cache_dir = triton_cache_dir or _default_triton_cache_dir()
     sha = hashlib.sha256(cubin_bytes).hexdigest()
-    for p in Path("/root/.triton/cache").glob(f"*/{kernel_name}.cubin"):
-        if hashlib.sha256(p.read_bytes()).hexdigest() == sha:
-            return p
-    out = Path(f"/tmp/{kernel_name}_{sha[:10]}.cubin")
+    if cache_dir.is_dir():
+        for p in cache_dir.glob(f"*/{kernel_name}.cubin"):
+            if hashlib.sha256(p.read_bytes()).hexdigest() == sha:
+                return p
+    out = Path(tempfile.gettempdir()) / f"{kernel_name}_{sha[:10]}.cubin"
     out.write_bytes(cubin_bytes)
     return out
 
@@ -378,8 +390,16 @@ def _eval_suite(
 
 
 def main() -> int:
+    default_store = os.environ.get("SASSKIT_STORE", str(Path.home() / ".cache" / "sasskit" / "vllm_store"))
     ap = argparse.ArgumentParser()
-    ap.add_argument("--store", default="/root/.cache/sasskit/vllm_store")
+    ap.add_argument("--store", default=default_store)
+    ap.add_argument("--triton-cache", type=Path, default=_default_triton_cache_dir())
+    ap.add_argument(
+        "--fp16-cubin",
+        type=Path,
+        default=Path(os.environ["SASSKIT_FP16_CUBIN"]) if os.environ.get("SASSKIT_FP16_CUBIN") else None,
+        help="Optional path to an existing FP16 `triton_matmul_k.cubin` to evaluate at 8192^3",
+    )
     args = ap.parse_args()
 
     M = N = K = 4096
@@ -395,7 +415,7 @@ def main() -> int:
         BLOCK_M=128, BLOCK_N=128, BLOCK_K=32, num_warps=8, num_stages=3,
     )
     torch.cuda.synchronize()
-    bf16_cubin = _find_triton_cache_cubin("triton_matmul_bf16_w8_k", h_bf16.asm["cubin"])
+    bf16_cubin = _find_triton_cache_cubin("triton_matmul_bf16_w8_k", h_bf16.asm["cubin"], args.triton_cache)
 
     # 2. FP8 E4M3 QMMA (8 warps/CTA, BLOCK_K=64, num_stages=2 -> 32 KiB SMEM -> 2 CTAs/SM = 4 warps/SMSP!)
     a_fp8 = torch.randn((M, K), device="cuda", dtype=torch.float16).to(torch.float8_e4m3fn)
@@ -407,7 +427,7 @@ def main() -> int:
         BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, num_warps=8, num_stages=2,
     )
     torch.cuda.synchronize()
-    fp8_cubin = _find_triton_cache_cubin("triton_matmul_fp8_w8_k", h_fp8.asm["cubin"])
+    fp8_cubin = _find_triton_cache_cubin("triton_matmul_fp8_w8_k", h_fp8.asm["cubin"], args.triton_cache)
 
     del a_bf16, b_bf16, c_bf16, a_fp8, b_fp8, c_fp8
     torch.cuda.empty_cache()
@@ -435,8 +455,12 @@ def main() -> int:
         store=store, bridge=bridge,
     )
 
-    fp16_path = Path("/root/.triton/cache/LG765ZKPR7N77UWBNJWWHSDXO2HUHPVAJOM2WVXGHHGVM5Q3L3IQ/triton_matmul_k.cubin")
-    if fp16_path.is_file():
+    fp16_path = args.fp16_cubin
+    if fp16_path is None and args.triton_cache.is_dir():
+        matches = sorted(args.triton_cache.glob("*/triton_matmul_k.cubin"))
+        if matches:
+            fp16_path = matches[-1]
+    if fp16_path is not None and fp16_path.is_file():
         _eval_suite(
             "FP16 HMMA GEMM (triton_matmul_k + selective B=EF)",
             fp16_path,

@@ -1,9 +1,10 @@
 """Unified `sasskit` v2 command-line interface.
 
 Subcommands:
-- `audit`        : Static 31-rule silicon-law linter for `.sass`, `.cubin`, `.o`, `.so`, `.whl`, `.nvlop`.
+- `audit`        : Static 38-rule silicon-law linter for `.sass`, `.cubin`, `.o`, `.so`, `.whl`, `.nvlop`.
 - `rewrite`      : Deterministic SASS->SASS silicon-law passes with Gate 0 + Gate 1 atomic rollback.
 - `tune`         : Two-stage certified portfolio + M4.7 replay search (local GPU, NVL-os Zone B, or CPU-only).
+- `graph`        : Track G multi-kernel dispatch, CUDA Graph update, and PDL sequence planner.
 - `build-nvlop`  : Compile, repair (V1-V6 via live `nvl-verify`), and Ed25519-sign MegaVM `.nvlop` tasklets.
 - `forge`        : Hot-loop contract extraction (`forge extract`) and symbolic SASS RA+assembly (`forge compile`).
 - `patch`        : Static binary surgeon for `.cubin`, `.o`, `.so`, `.fatbin`, and `.whl` containers.
@@ -1084,7 +1085,7 @@ def _cmd_graph(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sasskit",
-        description="sasskit v2 — Post-compilation Blackwell SASS auditor, rewriter, tuner, and .nvlop factory",
+        description="sasskit v2 — Post-compilation Blackwell SASS auditor, rewriter, TDP/DVFS physics engine (sasskit.physics), tuner, and .nvlop factory",
     )
     parser.add_argument("--version", action="version", version=f"sasskit {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1092,7 +1093,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. audit
     p_audit = sub.add_parser(
         "audit",
-        help="Static 31-rule silicon-law audit of .sass / .cubin / .o / .so / .whl / .nvlop",
+        help="Static 38-rule silicon-law audit of .sass / .cubin / .o / .so / .whl / .nvlop",
     )
     p_audit.add_argument("input", help="Path to .sass, .cubin, .o, .so, .whl, or .nvlop file")
     p_audit.add_argument(

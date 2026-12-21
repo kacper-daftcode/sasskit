@@ -24,6 +24,8 @@ from sasskit.backend.nvl_bridge import (
     FlightRecorderEntry,
     NvlTraydClient,
     NvlVerifyDaemon,
+    NvlVerifyError,
+    default_verify_tables,
     encode_ipc_frame,
     find_nvl_verify_bin,
     read_flight_recorder,
@@ -327,8 +329,19 @@ class MockNvlTraydServer:
 # ---------------------------------------------------------------------------
 
 
+def _require_nvl_verify(*, require_cubit: bool = False) -> Path:
+    try:
+        exe = find_nvl_verify_bin()
+        default_verify_tables()
+    except NvlVerifyError as exc:
+        pytest.skip(f"Requires live `nvl-verify` binary and tables: {exc}")
+    if require_cubit and not CubitBridge().has_v2_api:
+        pytest.skip("Requires live `cubit` PyO3 v2 wheel")
+    return exe
+
+
 def test_nvl_verify_binary_exists_and_daemon_starts() -> None:
-    exe = find_nvl_verify_bin()
+    exe = _require_nvl_verify()
     assert exe.is_file()
     with NvlVerifyDaemon() as daemon:
         assert daemon.is_running
@@ -346,6 +359,7 @@ def test_live_e2e_3_violations_rejected_then_repaired_to_v1_v6_pass() -> None:
     3. Confirm NvlVerifyDaemon REJECTS with all 3 rules.
     4. Run NvlopFixer -> confirm repaired bytes PASS nvl-verify V1-V6 (ok=True, 0 errors)!
     """
+    _require_nvl_verify(require_cubit=True)
     src_sass = (
         ".entry tasklet_3viol\n"
         "    .reg R0-R31\n"
@@ -438,6 +452,7 @@ def test_live_sign_certify_ed25519_and_tamper_fails_closed(tmp_path: Path) -> No
     """Sign real verified sm_103a tasklet with fresh Ed25519 key, verify with --trusted-pubkey,
     run 3x Shadow Canary + mock trayd VerifyPackage, and confirm 1-byte sass_hex tamper fails closed!
     """
+    _require_nvl_verify(require_cubit=True)
     src_sass = (
         ".entry tasklet_sign_test\n"
         "    .reg R0-R31\n"
@@ -527,6 +542,7 @@ def test_live_v6_tma_sfi_raw_global_store_fails_closed_without_deleting_stg() ->
     """Confirm `V6_TMA_SFI_RAW_GLOBAL_STORE` (`STG`) fails closed in NvlopFixer
     and NEVER silently deletes the `STG` instruction!
     """
+    _require_nvl_verify(require_cubit=True)
     src_sass = (
         ".entry tasklet_stg_sfi\n"
         "    .reg R0-R31\n"
@@ -569,6 +585,7 @@ def test_live_v3_forbidden_op_and_v5_tmem_leak_fail_closed() -> None:
     """Confirm `V3_FORBIDDEN_OP` (`BPT.TRAP`) and `V5_TMEM_LEAK` (`UTCATOMSWS` without dealloc)
     both fail closed immediately in NvlopFixer without deleting semantic instructions!
     """
+    _require_nvl_verify(require_cubit=True)
     trap_sass = (
         ".entry tasklet_trap\n"
         "    .reg R0-R15\n"
@@ -608,6 +625,7 @@ def test_live_fixer_repairs_silicon_stall_floor_and_guard_hold_yield() -> None:
     """Confirm NvlopFixer repairs `V4_SILICON_STALL_FLOOR` (IADD3->IMAD S02 < S05)
     and A88 intermediate guard-hold `Y=1` (`S06:Y + S07:-` before `@P0 ATOMS`) to PASS!
     """
+    _require_nvl_verify(require_cubit=True)
     src_sass = (
         ".entry tasklet_floor_and_holdy\n"
         "    .reg R0-R31\n"
@@ -646,6 +664,7 @@ def test_live_builder_cubin_input_rel_mode_and_const_bank_whitelist() -> None:
     """Verify `.cubin` symbol extraction via `cubit.disassemble_frozen`, `ret_mode='rel'`,
     and `V2_CONST_BANK_VIOLATION` whitelist enforcement in `build_tasklet_sass`.
     """
+    _require_nvl_verify(require_cubit=True)
     bridge = CubitBridge()
     bridge.select_table("sm_103a")
 
@@ -691,6 +710,7 @@ def test_live_fixer_repairs_unbarriered_var_lat_and_v2_reg_envelope() -> None:
     """Confirm NvlopFixer repairs `V4_UNBARRIERED_VAR_LAT` via cubit rescheduling
     and `V2_REG_ENVELOPE` via `RegRescuePass` against live `nvl-verify`.
     """
+    _require_nvl_verify(require_cubit=True)
     # 1. V4_UNBARRIERED_VAR_LAT: LDG without write barrier -> IADD3 consumer
     varlat_sass = (
         ".entry varlat_bug\n"
