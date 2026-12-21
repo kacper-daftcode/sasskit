@@ -506,7 +506,7 @@ def _run_batch(args: argparse.Namespace) -> int:
     wins: list[dict[str, Any]] = []
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_idx)
-    env["PYTHONPATH"] = "/root/workspace/physopt:/root/workspace/cubit:/root/workspace/sasskit/src"
+    env["PYTHONPATH"] = "/root/workspace/cubit:/root/workspace/sasskit/src"
 
     def _invoke_worker(cubin_p: str) -> dict[str, Any]:
         cmd = [

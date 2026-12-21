@@ -85,6 +85,63 @@ class WindowProposal:
     moved: int
     sass_text: str
     full_cost: float
+    phys_bank_pen: float = 0.0
+    phys_serial_pen: float = 0.0
+    phys_locality_hits: float = 0.0
+    phys_power_burst: float = 0.0
+
+
+def _score_window_physics(
+    order: list[int],
+    insns: tuple[SassInsn, ...],
+    arch: str,
+) -> tuple[float, float, float, float]:
+    """Compute lightweight 4-axis physical metrics ``(bank_pen, serial_pen, locality, power_burst)``."""
+    from sasskit.physics.features import classify_pipe, estimate_insn_pj_dyn
+
+    bank_pen = 0.0
+    serial_pen = 0.0
+    locality = 0.0
+    power_burst = 0.0
+    prev_pipe = "NONE"
+    prev_heavy_bank = -1
+    prev_s0 = -1
+    prev_s1 = -1
+
+    for idx in order:
+        ins = insns[idx]
+        pipe = classify_pipe(ins.base_op)
+        pj = estimate_insn_pj_dyn(ins, arch=arch)
+        srcs = ins.src_gprs()
+        b0 = sum(1 for r in srcs[:3] if (r & 1) == 0)
+        b1 = sum(1 for r in srcs[:3] if (r & 1) == 1)
+        hb = 0 if b0 > b1 else (1 if b1 > b0 else -1)
+        bp = max(0.0, float(max(b0, b1) - 1))
+        if bp > 0.0 and prev_heavy_bank != -1 and hb != -1 and hb != prev_heavy_bank:
+            bp = max(0.0, bp - 1.35)
+        bank_pen += bp
+
+        if prev_pipe == pipe and pipe in ("CLASS_A", "CLASS_S", "PORT_B"):
+            serial_pen += 1.0
+        elif {prev_pipe, pipe} == {"CLASS_A", "CLASS_S"}:
+            serial_pen -= 0.45
+        elif prev_pipe != pipe and prev_pipe != "NONE":
+            serial_pen -= 0.15
+
+        s0 = srcs[0] if len(srcs) >= 1 else -1
+        s1 = srcs[1] if len(srcs) >= 2 else -1
+        if s0 != -1 and s0 == prev_s0:
+            locality += 1.0
+        if s1 != -1 and s1 == prev_s1:
+            locality += 1.0
+
+        power_burst += (pj / 1000.0) * (1.25 if prev_pipe == pipe and pj > 300.0 else 0.6)
+        prev_pipe = pipe
+        prev_heavy_bank = hb
+        prev_s0 = s0
+        prev_s1 = s1
+
+    return bank_pen, serial_pen, locality, power_burst
 
 
 @dataclass
@@ -582,6 +639,7 @@ def search_window_orders(
 
     base_win_cost = float(rep_id.get("cost_before", 0.0))
     base_full_cost, _ = score_sass_cost(text_id, cost_table, arch=canon, kernel_name=kernel_name)
+    b_bp, b_sp, b_loc, b_pb = _score_window_physics(identity, insns, canon)
     id_prop = WindowProposal(
         window=window,
         order=identity,
@@ -591,6 +649,10 @@ def search_window_orders(
         moved=0,
         sass_text=text_id,
         full_cost=base_full_cost,
+        phys_bank_pen=b_bp,
+        phys_serial_pen=b_sp,
+        phys_locality_hits=b_loc,
+        phys_power_burst=b_pb,
     )
 
     tried = 1
@@ -612,6 +674,7 @@ def search_window_orders(
             return None
         legal += 1
         f_cost, _ = score_sass_cost(out_txt, cost_table, arch=canon, kernel_name=kernel_name)
+        bp, sp, loc, pb = _score_window_physics(order, insns, canon)
         prop = WindowProposal(
             window=window,
             order=list(order),
@@ -621,6 +684,10 @@ def search_window_orders(
             moved=int(rep.get("moved", 0)),
             sass_text=out_txt,
             full_cost=f_cost,
+            phys_bank_pen=bp,
+            phys_serial_pen=sp,
+            phys_locality_hits=loc,
+            phys_power_burst=pb,
         )
         evaluated[key] = prop
         return prop
@@ -690,12 +757,53 @@ def search_window_orders(
                         if key not in next_pool:
                             next_pool[key] = prop
                             expanded_any = True
-            new_beam = sorted(next_pool.values(), key=prop_score)[:beam_width]
+            # 5-bucket diversity-preserving beam pruning (preserves cycle-equal / TDP-faster orders
+            # with better RF-bank alternation, pipe interleaving, operand locality, or power spread!)
+            pool_vals = list(next_pool.values())
+            q = max(1, beam_width // 5)
+            selected: dict[tuple[int, ...], WindowProposal] = {}
+            for bucket in (
+                sorted(pool_vals, key=prop_score)[: max(q, beam_width - 4 * q)],
+                sorted(pool_vals, key=lambda p: (p.phys_bank_pen, p.cost_after))[:q],
+                sorted(pool_vals, key=lambda p: (p.phys_serial_pen, p.cost_after))[:q],
+                sorted(pool_vals, key=lambda p: (-p.phys_locality_hits, p.cost_after))[:q],
+                sorted(pool_vals, key=lambda p: (p.phys_power_burst, p.phys_bank_pen))[:q],
+            ):
+                for item in bucket:
+                    selected[tuple(item.order)] = item
+            new_beam = list(selected.values())[:beam_width]
             if not expanded_any and [p.order for p in new_beam] == [p.order for p in beam]:
                 break
             beam = new_beam
 
-    ranked = sorted(evaluated.values(), key=prop_score)
+    # Return diverse top proposals: cycle-best first, plus top physics-bucket champions so
+    # Gate 2 (sasskit.physics TDP/DVFS triage) and Gate 3 see non-cycle-only winners!
+    all_vals = list(evaluated.values())
+    ranked: list[WindowProposal] = []
+    seen_out: set[tuple[int, ...]] = set()
+    for p in sorted(all_vals, key=prop_score):
+        k = tuple(p.order)
+        if k not in seen_out:
+            seen_out.add(k)
+            ranked.append(p)
+            if len(ranked) >= max(4, beam_width):
+                break
+    for bucket in (
+        sorted(all_vals, key=lambda p: (p.phys_bank_pen, p.cost_after))[:2],
+        sorted(all_vals, key=lambda p: (p.phys_serial_pen, p.cost_after))[:2],
+        sorted(all_vals, key=lambda p: (-p.phys_locality_hits, p.cost_after))[:2],
+        sorted(all_vals, key=lambda p: (p.phys_power_burst, p.phys_bank_pen))[:2],
+    ):
+        for p in bucket:
+            k = tuple(p.order)
+            if k not in seen_out:
+                seen_out.add(k)
+                ranked.append(p)
+    for p in sorted(all_vals, key=prop_score):
+        k = tuple(p.order)
+        if k not in seen_out:
+            seen_out.add(k)
+            ranked.append(p)
     return ranked, tried, legal
 
 

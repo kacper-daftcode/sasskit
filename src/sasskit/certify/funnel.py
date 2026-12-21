@@ -497,19 +497,20 @@ class CertificationFunnel:
         self._frozen_cache: dict[str, str] = {}
         self._cand_counter = 0
 
-        # Optional physopt TDP/DVFS/RF-bank physics triage predictor (graceful if uninstalled)
+        # Built-in sasskit.physics TDP/DVFS/RF-bank physics triage predictor (pure Python stdlib)
         if self.physics_model is not None:
             self._init_physics_predictor(scored_seed_sass)
 
     def _init_physics_predictor(self, scored_seed_sass: str) -> None:
         try:
-            phys_root = Path("/root/workspace/physopt")
-            if phys_root.is_dir() and str(phys_root) not in sys.path:
-                sys.path.insert(0, str(phys_root))
-            from physopt.features import HistoryContext, extract_features
-            from physopt.model import load_default_predictor
+            from sasskit.physics.features import HistoryContext, extract_features
+            from sasskit.physics.model import load_default_predictor
 
             steady = 0.0 if self.power_mode == "iso-clock" else 1.0
+            is_b300 = "103" in self.arch.lower() or "100" in self.arch.lower()
+            eff_cap_w = self.power_cap_w
+            if is_b300 and abs(eff_cap_w - 400.0) < 1e-6:
+                eff_cap_w = 1100.0
             warps_per_cta = 4.0
             if self.executor is not None and hasattr(self.executor, "block"):
                 try:
@@ -521,12 +522,20 @@ class CertificationFunnel:
             self._phys_history = HistoryContext(
                 regime_steady_state=steady,
                 governor_state_fast=0.8 if steady > 0.5 else 0.05,
-                power_cap_w=self.power_cap_w,
+                power_cap_w=eff_cap_w,
                 active_warps_per_cta=warps_per_cta,
             )
             self._phys_extract = extract_features
-            self._phys_predictor = load_default_predictor(kind=self.physics_model or "hybrid")
-            self._phys_seed_feats = extract_features(scored_seed_sass, history=self._phys_history)
+            self._phys_predictor = load_default_predictor(
+                kind=self.physics_model or "hybrid",
+                arch=self.arch,
+            )
+            self._phys_seed_feats = extract_features(
+                scored_seed_sass,
+                history=self._phys_history,
+                arch=self.arch,
+                kernel_name=self.kernel_name,
+            )
         except Exception:
             self._phys_predictor = None
             self._phys_extract = None
@@ -1030,7 +1039,7 @@ class CertificationFunnel:
         improvement_pct = -regression_pct
         ok = regression_pct <= max_regression_pct
 
-        # Optional physopt TDP/DVFS/RF-bank physics triage: preserves cycle-slower / TDP-faster winners!
+        # Built-in sasskit.physics TDP/DVFS/RF-bank triage: preserves cycle-slower / TDP-faster winners!
         phys_metrics: dict[str, Any] = {}
         eff_cost = cand_cost
         if (
@@ -1039,7 +1048,12 @@ class CertificationFunnel:
             and self._phys_seed_feats is not None
         ):
             try:
-                cand_feats = self._phys_extract(scored_sass, history=self._phys_history)
+                cand_feats = self._phys_extract(
+                    scored_sass,
+                    history=self._phys_history,
+                    arch=self.arch,
+                    kernel_name=self.kernel_name,
+                )
                 pr = self._phys_predictor.predict_pair(cand_feats, self._phys_seed_feats)
                 phys_pred_pct = float(pr.pred_pct_change)
                 phys_metrics = {

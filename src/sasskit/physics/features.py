@@ -1,0 +1,1472 @@
+"""Physical SASS Feature Extractor covering all 5 feature families (C, T, D, W, H).
+
+Pure Python 3.11+ stdlib, built natively on ``sasskit.ir.model.KernelIR`` / ``parse_frozen_sass``
+and ``sasskit.audit.rules_common`` (zero duplicate SASS parsers or RD8/RD9 verifiers).
+
+Grounded directly in silicon-verified Blackwell SM120 & B300 laws (BWM #005, #013, #020, #024,
+#027, #028, #029, #030, #032):
+- Set C: Cycles, SM120 Class A / Port B / Class S / TC / LSU / UDP / XU pipes,
+         128-bit aligned URF quad read port (`|{UR >> 2}|`, cr19 21/21 UDP model),
+         2-bank scalar RF (`R % 2`) + 1-insn opposite-bank lookahead + IMAD.WIDE parity wall,
+         RD8 credit-return MIO/LDCU/SFU queues, RD9 B300 STS.128 7/8 & LDTM.16x256b.
+- Set T: Consecutive operand repeats by port, HMMA B/A boundary repeats, `.reuse` + RFC flush
+         counts (`hi[45]=0`), bank transition runs, pipe-switching entropy, stall histogram,
+         and RD8 V3 calibrated SM120 / B300 dynamic energy estimates (pJ/warp-op, width mults).
+- Set D: Offline operand/data switching statistics (XOR bit-toggle density, Hamming weight,
+         zero fraction, exponent toggle rate, address repetition) + structural interactions.
+- Set W: Warp role mix, shadow-compute power-theft proxy, yield-flag polarization, occupancy.
+- Set H: Execution history, hardware state (fast/slow governor EMA, temp, power cap, suffix).
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any
+
+from sasskit.audit.rules_common import (
+    analyze_rfc_zero_write_snoop,
+    count_rd8_p0_soundness_violations,
+)
+from sasskit.ir.model import (
+    ControlWord,
+    KernelIR,
+    SassInsn,
+    parse_frozen_sass,
+)
+
+# SM120 / B300 physical execution units (BWM #005 + cubit tables/cost_sm120.json)
+PIPE_CLASS_A = frozenset({
+    "IMAD", "IDP", "HFMA2", "HADD2", "HMUL2", "FFMA", "FHFMA", "FHADD", "FADD", "FMUL", "F2FP",
+    "I2FP", "F2IP", "FMNMX", "FMNMX3", "FSEL", "FSETP", "HSET2", "HSETP2",
+    "FRND", "IADD3", "IADD", "LEA", "SEL", "MOV", "ISETP", "IMNMX", "IABS",
+    "VIADD", "VIMNMX", "VIADDMNMX", "VIMNMX3", "PLOP3", "BREV", "VOTE",
+    "VOTEU", "R2UR", "DFMA", "DADD", "DMUL", "DSETP", "FFMA2", "FADD2", "FMUL2",
+})
+PIPE_CLASS_S = frozenset({"SHF", "SGXT", "BMSK"})
+PIPE_PORT_B = frozenset({"LOP3", "PRMT"})
+TCGEN05_OPS = frozenset({
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCDMMA",
+})
+PIPE_TC = frozenset({
+    "HMMA", "QMMA", "OMMA", "IMMA", "DMMA",
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCDMMA",
+    "UTCHMMA.SP", "UTCQMMA.SP", "UTCOMMA.SP",
+})
+PIPE_LSU = frozenset({
+    "LDG", "LD", "LDS", "LDSM", "LDL", "LDC", "STG", "ST", "STS", "STSM",
+    "STL", "LDGSTS", "ATOM", "ATOMG", "ATOMS", "RED", "REDG",
+})
+PIPE_UDP = frozenset({
+    "UIADD3", "UIMAD", "ULEA", "ULOP3", "UMOV", "USHF", "USEL", "UISETP",
+    "UPLOP3", "UVIMNMX", "UIMNMX", "UPRMT", "UFLO", "UPOPC", "UBREV",
+    "UFFMA", "UFADD", "UFMUL", "UF2FP", "UFSETP", "UFSEL", "S2UR", "CS2UR", "LDCU",
+})
+PIPE_XU = frozenset({
+    "MUFU", "SHFL", "REDUX", "CREDUX", "I2F", "F2I", "F2F", "FLO", "POPC", "MATCH", "S2R",
+})
+PIPE_CTRL = frozenset({
+    "BRA", "BRX", "BRXU", "JMP", "CALL", "RET", "EXIT", "NOP", "BAR", "BSSY",
+    "BSYNC", "WARPSYNC", "DEPBAR", "MEMBAR", "FENCE", "NANOSLEEP", "SYNCS",
+})
+
+# Calibrated 4nm Blackwell iso-clock dynamic energy per warp-instruction (pJ/warp-op)
+# Standardized at realistic delta_XOR = 0.50 (BWM #027 + #028 RD8 Front S RedTeam-S V3).
+SM120_PJ_DYN_WARP: dict[str, float] = {
+    "FFMA": 348.0,
+    "FHFMA": 268.0,
+    "FHADD": 225.0,
+    "FADD": 327.0,
+    "FMUL": 350.0,
+    "HFMA2": 395.0,
+    "HADD2": 315.0,
+    "HMUL2": 390.0,
+    "IMAD": 384.0,
+    "IADD3": 331.0,
+    "LEA": 328.0,
+    "LOP3": 299.0,
+    "PRMT": 311.0,
+    "SHF": 304.0,
+    "SGXT": 304.0,
+    "MOV": 138.0,
+    "ISETP": 192.0,
+    "F2FP": 355.0,
+    "IDP": 385.0,
+    "MUFU": 392.0,
+    "SHFL": 868.0,
+    "HMMA": 4285.0,
+    "QMMA": 3600.0,
+    "OMMA": 3000.0,
+    "LDS": 2086.0,
+    "STS": 2683.0,
+    "LDSM": 2090.0,
+    "LDG_L2": 26567.0,
+    "STG_L2": 30012.0,
+    "LDG_DRAM": 89392.0,
+    "STG_DRAM": 93844.0,
+    "LDG": 26567.0,
+    "STG": 30012.0,
+    "LDGSTS": 25050.0,
+    "LDC": 302.0,
+    "LDCU": 75.0,
+    "UDP": 71.0,
+    "NOP": 15.0,
+    "NANOSLEEP": 0.0,
+}
+
+B300_PJ_DYN_WARP: dict[str, float] = {
+    "FFMA": 319.0,
+    "FHFMA": 280.0,
+    "FHADD": 185.0,
+    "FADD": 306.0,
+    "FMUL": 314.0,
+    "HFMA2": 325.0,
+    "HADD2": 280.0,
+    "HMUL2": 320.0,
+    "IMAD": 362.0,
+    "IADD3": 315.0,
+    "LEA": 356.0,
+    "LOP3": 323.0,
+    "PRMT": 329.0,
+    "SHF": 319.0,
+    "SGXT": 319.0,
+    "MOV": 126.0,
+    "ISETP": 199.0,
+    "F2FP": 310.0,
+    "IDP": 350.0,
+    "MUFU": 366.0,
+    "SHFL": 780.0,
+    "HMMA": 3800.0,
+    "QMMA": 3200.0,
+    "OMMA": 2700.0,
+    "UTCHMMA_BF16": 703500.0,
+    "UTCHMMA_FP8": 701500.0,
+    "UTCOMMA_NVFP4": 249340.0,
+    "UTCOMMA_MX96": 319590.0,
+    "LDS": 2138.0,
+    "STS": 2604.0,
+    "LDSM": 2127.0,
+    "LDG_L2": 16560.0,
+    "STG_L2": 29827.0,
+    "LDG_DRAM": 60008.0,
+    "STG_DRAM": 57317.0,
+    "LDG": 16560.0,
+    "STG": 29827.0,
+    "LDGSTS": 14280.0,
+    "LDC": 261.0,
+    "LDCU": 75.5,
+    "UDP": 43.1,
+    "NOP": 12.0,
+    "NANOSLEEP": 0.0,
+}
+
+# Exact empirical memory width multipliers relative to .128 (BWM #028 / RD8 Front S C9)
+WIDTH_MULT: dict[tuple[str, str], dict[int, float]] = {
+    ("sm120", "LDS"):      {32: 0.340, 64: 0.520, 128: 1.000},
+    ("sm120", "STS"):      {32: 0.386, 64: 0.524, 128: 1.000},
+    ("sm120", "LDSM"):     {32: 0.330, 64: 0.522, 128: 1.000},
+    ("sm120", "LDG_L2"):   {32: 0.280, 64: 0.515, 128: 1.000, 256: 1.920},
+    ("sm120", "STG_L2"):   {32: 0.322, 64: 0.522, 128: 1.000, 256: 1.985},
+    ("sm120", "LDG_DRAM"): {32: 0.284, 64: 0.538, 128: 1.000, 256: 1.959},
+    ("sm120", "STG_DRAM"): {32: 0.257, 64: 0.504, 128: 1.000, 256: 1.917},
+    ("b300",  "LDS"):      {32: 0.231, 64: 0.533, 128: 1.000},
+    ("b300",  "STS"):      {32: 0.294, 64: 0.468, 128: 1.000},
+    ("b300",  "LDSM"):     {32: 0.225, 64: 0.521, 128: 1.000},
+    ("b300",  "LDG_L2"):   {32: 0.310, 64: 0.545, 128: 1.000, 256: 1.883},
+    ("b300",  "STG_L2"):   {32: 0.252, 64: 0.510, 128: 1.000, 256: 1.977},
+    ("b300",  "LDG_DRAM"): {32: 0.276, 64: 0.521, 128: 1.000, 256: 1.990},
+    ("b300",  "STG_DRAM"): {32: 0.247, 64: 0.502, 128: 1.000, 256: 1.936},
+}
+
+# Certified sub-instruction energy & SMSP queue constants (RD8 Fronts T, U, S)
+SUBINSN_PHYSICS: dict[str, dict[str, Any]] = {
+    "sm120": {
+        "reuse_hit_save": 24.0,
+        "rf_write_pj": 29.0,
+        "extra_3rd_read_pj": 28.0,
+        "bank_conflict_cy_pj": 43.0,
+        "mov_imm_save_pj": 58.0,
+        "imad_wide_mult": 2.068,
+        "ldgsts_rf_bypass_l2": 4200.0,
+        "ldgsts_rf_bypass_dram": 11799.0,
+        "setd_slopes_per_dxor": {
+            "FFMA": 140.0, "FADD": 120.0, "FMUL": 130.0, "FHFMA": 125.0,
+            "IMAD": 100.0, "IADD3": 100.0, "SHFL": 180.0, "MUFU": 80.0,
+        },
+        "setd_tc_intra_exp_frac": 0.112,
+        "mio_q_hw": 5,
+        "ldcu_q_hw": 4,
+        "sfu_q_hw": 2,
+    },
+    "b300": {
+        "reuse_hit_save": 23.0,
+        "rf_write_pj": 27.3,
+        "extra_3rd_read_pj": 25.0,
+        "bank_conflict_cy_pj": 35.0,
+        "mov_imm_save_pj": 53.0,
+        "imad_wide_mult": 2.084,
+        "ldgsts_rf_bypass_l2": 4882.0,
+        "ldgsts_rf_bypass_dram": 6373.0,
+        "setd_slopes_per_dxor": {
+            "FFMA": 180.0, "FADD": 150.0, "FMUL": 160.0, "FHFMA": 160.0,
+            "IMAD": 150.0, "IADD3": 150.0, "SHFL": 300.0, "MUFU": 100.0,
+        },
+        "setd_tc_intra_exp_frac": 0.184,
+        "mio_q_hw": 10,
+        "ldcu_q_hw": 4,
+        "sfu_q_hw": 3,
+        "utchmma_q_hw": 7,
+    },
+}
+
+# RD9 Wave 5 RedTeam-P Certified & Corrected Special-Value Multipliers
+SPECIAL_VALUE_MULT_CERTIFIED: dict[str, dict[str, dict[str, float]]] = {
+    "sm120": {
+        "FFMA":            {"zero": 0.397, "subnorm": 0.529, "subnorm_ftz": 0.488, "inf": 0.455, "qnan": 0.486},
+        "HFMA2_FP16":      {"zero": 0.556, "subnorm": 0.818, "subnorm_ftz": 0.711, "inf": 0.628, "qnan": 0.666},
+        "HFMA2_BF16":      {"zero": 0.609, "subnorm": 0.843, "qnan": 0.709},
+        "MUFU_EX2":        {"zero": 0.309, "sub_in": 0.293, "neg_127": 0.713, "neg_128": 0.314, "sub_out_m130": 0.258, "neg_inf": 0.181, "qnan": 0.203},
+        "MUFU_RCP":        {"zero": 0.197, "sub_in": 0.253, "pos_inf": 0.283, "qnan": 0.380},
+        "HMMA_BF16":       {"zero": 0.321, "subnorm": 0.460, "inf": 0.321, "qnan": 0.368},
+        "QMMA_SF_E4M3":    {"zero_sf00": 0.225, "zero": 0.337, "qnan": 0.242, "subnorm": 0.880, "sf_00": 0.826, "sf_FF": 0.862},
+        "OMMA_SF_NVFP4":   {"zero_sf00": 0.248, "zero": 0.271, "zero_sf7F": 0.486, "subnorm_pm": 0.684, "sf_00": 0.730, "sf_7F": 0.825},
+        "QMMA_SF_SP_E4M3": {"zero": 0.337, "sp_unif_nan_vs_rand": 0.507},
+    },
+    "b300": {
+        "FFMA":            {"zero": 0.332, "subnorm": 0.539, "subnorm_ftz": 0.462, "inf": 0.416, "qnan": 0.430},
+        "FFMA2":           {"zero": 0.333, "subnorm": 0.544, "inf": 0.413, "qnan": 0.412},
+        "HFMA2_FP16":      {"zero": 0.476, "subnorm": 0.825, "subnorm_ftz": 0.695, "inf": 0.602, "qnan": 0.638},
+        "HFMA2_BF16":      {"zero": 0.550, "subnorm": 0.851, "qnan": 0.689},
+        "QFMA4_E4M3":      {"zero": 0.370, "subnorm": 0.561, "qnan": 0.533},
+        "MUFU_EX2":        {"zero": 0.334, "sub_in": 0.384, "neg_127p5": 0.723, "neg_128p5": 0.440, "neg_130p5": 0.401, "neg_inf": 0.296, "pos_inf": 0.296, "qnan": 0.366},
+        "MUFU_RCP":        {"zero": 0.335, "sub_in": 0.312, "pos_inf": 0.264, "qnan": 0.330},
+        "UTCHMMA_BF16":    {"zero": 0.225, "subnorm_pos": 0.467, "subnorm_pm": 0.608, "inf": 0.243, "qnan": 0.278},
+        "UTCQMMA_E4M3":    {"zero_sf00": 0.221, "zero": 0.245, "qnan": 0.280, "subnorm_pos": 0.499, "subnorm_pm": 0.806, "sf_00": 0.758, "sf_FF": 0.840},
+        "UTCOMMA_NVFP4":   {"zero": 0.261, "subnorm_pm": 0.681, "sf_00": 0.703, "sf_7F": 0.845},
+        "UTCOMMA_MX96":    {"zero": 0.257, "subnorm_pm": 0.674, "sf_00": 0.761, "sf_FF": 0.881},
+        "UTCQMMA_SP_E4M3": {"sp_unif_nan_vs_rand": 0.389, "sp_unif_const1_vs_rand": 0.361, "sp_pm_nan_vs_rand": 0.660},
+    },
+}
+
+# Universal Blackwell A-Stationary / B-Streaming Spatial Ratios (RedTeam-P #3)
+TC_BA_SPATIAL_RATIO: dict[str, dict[str, float]] = {
+    "sm120": {"HMMA_BF16": 2.55, "OMMA_SF_NVFP4": 2.95, "QMMA_SF_E4M3": 4.43},
+    "b300":  {"UTCQMMA_SMEM_KMAJ": 29.1, "UTCQMMA_SMEM_MNMAJ": 32.1, "UTCQMMA_TMEM_A": 93.4, "UTCQMMA_ACOLLECTOR": 208.5},
+}
+
+# Exact hardware MUFU.EX2 early-out comparator on BOTH SM120 & B300 (RedTeam-P #5)
+MUFU_EX2_EARLY_OUT_EXP: int = 0x86
+MUFU_EX2_EARLY_OUT_ABS_X: float = 128.0
+
+# Shadow-compute TDP-theft multiplier on SM120 (BWM #027)
+SM120_SHADOW_THEFT_WEIGHT: dict[str, float] = {
+    "MUFU": 1.60,
+    "FFMA": 1.35,
+    "IMAD": 1.25,
+    "IADD3": 0.95,
+    "LDS": 0.90,
+    "STS": 0.95,
+    "LDG": 1.40,
+    "STG": 1.50,
+    "UDP": 0.08,
+}
+
+SM120_MAX_REGS_PER_SM = 65536
+SM120_MAX_WARPS_PER_SM = 48
+SM120_MAX_CTAS_PER_SM = 32
+SM120_MAX_SMEM_PER_SM = 100 * 1024
+SM120_REG_GRANULE = 8
+SM120_SHADOW_REGS = 2  # BUG-040: SM120 reserves +2 shadow registers above max GPR index
+
+B300_MAX_WARPS_PER_SM = 64
+B300_MAX_SMEM_PER_SM = 228 * 1024
+
+_UDP_64B_SRC_PAIR_OPS = frozenset({"UMOV", "USEL", "UIADD3", "UISETP", "UIMNMX"})
+_NO_DEST_OPS = frozenset({
+    "STG", "STS", "ST", "STL", "STSM", "STTM", "RED", "REDG", "LDGSTS",
+    "BRA", "BRX", "BRXU", "JMP", "CALL", "RET", "EXIT", "NOP", "BAR",
+    "BSSY", "BSYNC", "WARPSYNC", "DEPBAR", "MEMBAR", "ERRBAR", "FENCE",
+    "NANOSLEEP", "SETMAXREG", "USETMAXREG", "UTMALDG", "UTMASTG", "UTMAPF",
+    "ISETP", "FSETP", "DSETP", "HSETP2", "UISETP", "UFSETP", "PLOP3", "UPLOP3",
+})
+_RAW_HEX_RE = re.compile(r"^__raw__0x([0-9a-fA-F]{32})$", re.IGNORECASE)
+_REG_TOKEN_RE = re.compile(r"\bR(\d+)(\.reuse)?\b")
+_UREG_TOKEN_RE = re.compile(r"\bUR(\d+)(\.reuse)?\b")
+
+
+def should_transpose_b300_tc(row_sparsity: float, elem_sparsity: float = 0.0) -> bool:
+    """RedTeam-P certified C^T = B^T A^T transpose gate for B300 tcgen05 (A-stationary / B-streaming)."""
+    r = max(0.0, min(1.0, float(row_sparsity)))
+    e = max(0.0, min(1.0, float(elem_sparsity)))
+    if r >= 0.25:
+        return True
+    if e > 0.60:
+        return True
+    return False
+
+
+def _norm_arch_key(arch: str) -> str:
+    a = arch.lower()
+    return "b300" if ("103" in a or "100" in a or "b300" in a) else "sm120"
+
+
+def classify_pipe(base_op: str) -> str:
+    b = base_op.upper()
+    if b in PIPE_TC:
+        return "TC"
+    if b in PIPE_UDP:
+        return "UDP"
+    if b in PIPE_CLASS_S:
+        return "CLASS_S"
+    if b in PIPE_PORT_B:
+        return "PORT_B"
+    if b in PIPE_LSU:
+        return "LSU"
+    if b in PIPE_XU:
+        return "XU"
+    if b in PIPE_CLASS_A:
+        return "CLASS_A"
+    if b in PIPE_CTRL:
+        return "CTRL"
+    return "OTHER"
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Normalized Instruction View over sasskit.ir.model.SassInsn
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _PhysInsnView:
+    """Normalized physics-extractor view over ``SassInsn`` (handles opaque B300 LDG.E.NA.128)."""
+
+    idx: int
+    label: str | None
+    wait_mask: str
+    rbar: str
+    wbar: str
+    yield_flag: bool
+    stall: int
+    pred_guard: str | None
+    opcode_full: str
+    base_op: str
+    operands_text: str
+    dst_regs: tuple[int, ...]
+    src_regs: tuple[tuple[int, bool], ...]  # port-ordered (reg, has_reuse), duplicates preserved
+    dst_uregs: tuple[int, ...]
+    src_uregs: tuple[int, ...]
+
+
+def _decode_raw_ldg_na_128_insn(ins: SassInsn) -> _PhysInsnView | None:
+    """Decode B300 bare ``LDG.E.NA.128`` opaque ``__raw__0x...0c5e1d00...0981`` word (RD9 Front V)."""
+    m = _RAW_HEX_RE.match(ins.opcode_full.strip())
+    if not m:
+        return None
+    word = int(m.group(1), 16)
+    lo = word & ((1 << 64) - 1)
+    hi = word >> 64
+    if (lo & 0xFFF) != 0x981 or (hi & 0xFFFFFFFF) != 0x0C5E1D00:
+        return None
+    pg = (lo >> 12) & 0xF
+    rd = (lo >> 16) & 0xFF
+    ra = (lo >> 24) & 0xFF
+    ur = (lo >> 32) & 0xFF
+    imm = (lo >> 40) & 0xFFFFFF
+    if imm & 0x800000:
+        imm -= 0x1000000
+    stall = max(1, (hi >> 41) & 0xF)
+    yflag = bool((hi >> 45) & 1)
+    wbar_n = (hi >> 46) & 0x7
+    rbar_n = (hi >> 49) & 0x7
+    bmask = (hi >> 52) & 0x3F
+    wait_mask = "".join(str(b) if ((bmask >> b) & 1) else "-" for b in range(6))
+    wbar = str(wbar_n) if wbar_n < 6 else "-"
+    rbar = str(rbar_n) if rbar_n < 6 else "-"
+    imm_str = f"+0x{imm:x}" if imm > 0 else (f"-0x{-imm:x}" if imm < 0 else "")
+    pred_guard = None if pg == 0x7 else f"@{'!' if (pg & 8) else ''}P{pg & 7}"
+    rd_tok = "RZ" if rd == 255 else f"R{rd}"
+    ra_tok = "RZ" if ra == 255 else f"R{ra}"
+    ur_tok = "URZ" if ur >= 64 else f"UR{ur}"
+    operands_text = f"{rd_tok}, desc[{ur_tok}][{ra_tok}.64{imm_str}]"
+    dst_regs = tuple(range(rd, min(255, rd + 4))) if rd != 255 else ()
+    src_regs = ((ra, False),) if ra != 255 else ()
+    src_uregs = (ur,) if ur < 64 else ()
+    return _PhysInsnView(
+        idx=ins.idx,
+        label=ins.label_before[-1] if ins.label_before else None,
+        wait_mask=wait_mask,
+        rbar=rbar,
+        wbar=wbar,
+        yield_flag=yflag,
+        stall=stall,
+        pred_guard=pred_guard,
+        opcode_full="LDG.E.NA.128",
+        base_op="LDG",
+        operands_text=operands_text,
+        dst_regs=dst_regs,
+        src_regs=src_regs,
+        dst_uregs=(),
+        src_uregs=src_uregs,
+    )
+
+
+def _reg_width_for_op(opcode_full: str, base_op: str, op_idx: int) -> int:
+    up = opcode_full.upper()
+    b = base_op.upper()
+    if b in ("HMMA", "QMMA", "OMMA", "IMMA"):
+        if op_idx in (0, 1, 3):
+            return 4
+        if op_idx == 2:
+            return 2
+    if b == "DMMA":
+        return 2
+    if ".128" in up or (b == "LDSM" and ".4" in up):
+        return 4
+    if ".64" in up or ".WIDE" in up or b == "CS2R":
+        if b == "IMAD" and ".WIDE" in up:
+            return 2 if op_idx in (0, 3) else 1
+        return 2
+    if b in ("FFMA2", "FADD2", "FMUL2"):
+        return 2
+    return 1
+
+
+def _to_phys_view(ins: SassInsn) -> _PhysInsnView:
+    """Convert a ``sasskit.ir.model.SassInsn`` to a port-ordered physics view."""
+    if ins.opcode_full.lower().startswith("__raw__0x"):
+        decoded = _decode_raw_ldg_na_128_insn(ins)
+        if decoded is not None:
+            return decoded
+
+    ctrl: ControlWord | None = ins.ctrl
+    if ctrl is not None:
+        wait_mask = "".join(str(b) if (ctrl.wait_mask & (1 << b)) else "-" for b in range(6))
+        rbar = "-" if ctrl.read_bar is None else str(ctrl.read_bar)
+        wbar = "-" if ctrl.write_bar is None else str(ctrl.write_bar)
+        yflag = ctrl.yield_flag
+        stall = ctrl.stall
+    else:
+        wait_mask, rbar, wbar, yflag, stall = "------", "-", "-", False, 1
+
+    base_op = ins.base_op.upper()
+    opcode_full = ins.opcode_full
+    op_tokens = ins.operands
+    operands_text = ", ".join(op_tokens)
+
+    dst_regs: list[int] = []
+    src_regs: list[tuple[int, bool]] = []
+    dst_uregs: list[int] = []
+    src_uregs: list[int] = []
+
+    has_dst = base_op not in _NO_DEST_OPS
+    dst_consumed = False
+    reg_op_pos = 0
+    for tok_idx, tok in enumerate(op_tokens):
+        if re.fullmatch(r"!?(?:UP|P)(?:T|\d+)", tok):
+            continue
+        if "[" in tok:
+            tok_low = tok.lower()
+            is_gdesc = tok_low.startswith("gdesc[")
+            is_bscale_tmem = (
+                base_op in TCGEN05_OPS
+                and tok_low.startswith("tmem[")
+                and tok_idx == 5
+                and len(op_tokens) >= 7
+            )
+            for um in _UREG_TOKEN_RE.finditer(tok):
+                u = int(um.group(1))
+                if u < 64:
+                    src_uregs.append(u)
+                    if (is_gdesc or is_bscale_tmem) and (u + 1) < 64:
+                        src_uregs.append(u + 1)
+            for rm in _REG_TOKEN_RE.finditer(tok):
+                r = int(rm.group(1))
+                if r != 255:
+                    src_regs.append((r, bool(rm.group(2))))
+            continue
+
+        rm = _REG_TOKEN_RE.search(tok)
+        um = _UREG_TOKEN_RE.search(tok)
+        if rm:
+            r = int(rm.group(1))
+            is_reuse = bool(rm.group(2))
+            w = _reg_width_for_op(opcode_full, base_op, reg_op_pos)
+            if has_dst and not dst_consumed:
+                dst_consumed = True
+                if r != 255:
+                    dst_regs.extend(range(r, min(255, r + w)))
+            else:
+                if r != 255:
+                    src_regs.append((r, is_reuse))
+            reg_op_pos += 1
+        elif um:
+            u = int(um.group(1))
+            if has_dst and not dst_consumed and (
+                base_op.startswith("U") or base_op in ("R2UR", "S2UR", "CS2UR", "LDCU")
+            ):
+                dst_consumed = True
+                if u < 64:
+                    up_op = opcode_full.upper()
+                    uw = (
+                        4
+                        if ".128" in up_op
+                        else (
+                            2
+                            if any(m in up_op for m in (".64", ".U64", ".S64", ".WIDE"))
+                            else 1
+                        )
+                    )
+                    dst_uregs.extend(range(u, min(64, u + uw)))
+            else:
+                if u < 64:
+                    src_uregs.append(u)
+            reg_op_pos += 1
+
+    return _PhysInsnView(
+        idx=ins.idx,
+        label=ins.label_before[-1] if ins.label_before else None,
+        wait_mask=wait_mask,
+        rbar=rbar,
+        wbar=wbar,
+        yield_flag=yflag,
+        stall=stall,
+        pred_guard=ins.guard,
+        opcode_full=opcode_full,
+        base_op=base_op,
+        operands_text=operands_text,
+        dst_regs=tuple(dst_regs),
+        src_regs=tuple(src_regs),
+        dst_uregs=tuple(dst_uregs),
+        src_uregs=tuple(src_uregs),
+    )
+
+
+def urf_quad_cost(ins: Any) -> tuple[int, int]:
+    """Return ``(r_128_quads, r_64_pairs)`` for a UDP instruction (BWM #024 & cr19 N-URF1).
+
+    Accepts either a ``SassInsn``, a ``_PhysInsnView``, or any ParsedInsn-compatible object.
+    """
+    if isinstance(ins, SassInsn):
+        ins = _to_phys_view(ins)
+    if not ins.src_uregs:
+        return (1, 1)
+    b = ins.base_op.upper()
+    mods = {f".{m}" for m in ins.opcode_full.upper().split(".")[1:]}
+    has_64 = bool(mods & {".64", ".U64", ".S64"})
+    src_pair_op = has_64 and b in _UDP_64B_SRC_PAIR_OPS
+    is_wide_mul = b == "UIMAD" and ".WIDE" in mods
+    wide_addend_ur: int | None = None
+    if is_wide_mul and ins.operands_text:
+        toks = [t.strip() for t in ins.operands_text.split(",") if t.strip()]
+        for tok in reversed(toks[1:]):
+            if re.fullmatch(r"!?(?:UP|P)(?:T|\d+)", tok, re.IGNORECASE):
+                continue
+            m_add = re.search(r"\bUR(\d+)\b", tok)
+            if m_add:
+                u_add = int(m_add.group(1))
+                if 0 <= u_add < 64:
+                    wide_addend_ur = u_add
+            break
+
+    expanded: list[int] = []
+    for u in ins.src_uregs:
+        if not (0 <= u < 64):
+            continue
+        expanded.append(u)
+        if src_pair_op or (wide_addend_ur is not None and u == wide_addend_ur):
+            if u + 1 < 64:
+                expanded.append(u + 1)
+
+    if not expanded:
+        return (1, 1)
+    q128 = len({u >> 2 for u in expanded})
+    p64 = len({u >> 1 for u in expanded})
+    return (max(1, q128), max(1, p64))
+
+
+def estimate_insn_pj_dyn(
+    ins: Any,
+    *,
+    arch: str = "sm120",
+    dram_miss_rate: float = 0.0,
+    reuse_hits: int = 0,
+    extra_bank_cy: float = 0.0,
+    delta_xor: float = 0.50,
+    active_lane_frac: float = 1.0,
+    has_enl2_desc: bool = False,
+) -> float:
+    """RD8-calibrated sub-instruction dynamic energy (pJ/warp-op, BWM #028 V3)."""
+    if isinstance(ins, SassInsn):
+        ins = _to_phys_view(ins)
+    akey = _norm_arch_key(arch)
+    tbl = SM120_PJ_DYN_WARP if akey == "sm120" else B300_PJ_DYN_WARP
+    phy = SUBINSN_PHYSICS[akey]
+    b = ins.base_op.upper()
+    up = ins.opcode_full.upper()
+
+    if b in PIPE_UDP:
+        e = float(tbl["LDCU"] if b == "LDCU" else tbl["UDP"])
+    elif b in ("LDS", "STS", "LDSM"):
+        w = 128 if (".128" in up or ".4" in up or ".X4" in up) else (64 if (".64" in up or ".2" in up or ".X2" in up) else 32)
+        e = float(tbl[b]) * WIDTH_MULT[(akey, b)][w]
+    elif b in ("LDG", "STG"):
+        w = 256 if ".256" in up else (128 if ".128" in up else (64 if ".64" in up else 32))
+        eff_miss = max(0.0, min(1.0, dram_miss_rate))
+        if b == "LDG" and akey == "b300":
+            if ".NA" in up and not has_enl2_desc:
+                eff_miss = max(eff_miss, 0.94)
+            elif ".EF" in up or ".CS" in up:
+                eff_miss = max(eff_miss, 0.55)
+        if b == "STG" and akey == "sm120" and (".EF" in up or ".CS" in up):
+            eff_miss = max(eff_miss, 0.65)
+        e_l2 = float(tbl[f"{b}_L2"]) * WIDTH_MULT[(akey, f"{b}_L2")][w]
+        e_dr = float(tbl[f"{b}_DRAM"]) * WIDTH_MULT[(akey, f"{b}_DRAM")][w]
+        e = (1.0 - eff_miss) * e_l2 + eff_miss * e_dr
+    elif b == "LDGSTS":
+        is_bypass = ".BYPASS" in up
+        save_l2 = float(phy["ldgsts_rf_bypass_l2"]) * (1.0 if is_bypass else 0.5)
+        save_dr = float(phy["ldgsts_rf_bypass_dram"]) * (1.0 if is_bypass else 0.5)
+        e_l2 = max(1000.0, float(tbl["LDG_L2"]) + float(tbl["STS"]) - save_l2)
+        e_dr = max(5000.0, float(tbl["LDG_DRAM"]) + float(tbl["STS"]) - save_dr)
+        eff_miss = max(0.0, min(1.0, dram_miss_rate))
+        e = (1.0 - eff_miss) * e_l2 + eff_miss * e_dr
+    elif b in TCGEN05_OPS:
+        if b == "UTCHMMA":
+            e = float(B300_PJ_DYN_WARP["UTCHMMA_BF16"]) / 4.0
+        elif b == "UTCQMMA":
+            e = float(B300_PJ_DYN_WARP["UTCHMMA_FP8"]) / 4.0
+        elif b == "UTCOMMA":
+            is_mx96 = (".6X" in up) or ("MX" in up) or ("K96" in up)
+            key = "UTCOMMA_MX96" if is_mx96 else "UTCOMMA_NVFP4"
+            e = float(B300_PJ_DYN_WARP[key]) / 4.0
+        else:
+            e = float(B300_PJ_DYN_WARP["UTCHMMA_BF16"]) / 4.0
+    else:
+        e = float(tbl.get(b, 200.0))
+        if b == "LDC" and ".64" in up:
+            e *= 1.32 if akey == "sm120" else 1.14
+        elif b == "IMAD" and ".WIDE" in up:
+            e *= float(phy["imad_wide_mult"])
+        elif b == "MOV" and not ins.src_regs:
+            e = max(20.0, e - float(phy["mov_imm_save_pj"]))
+        elif b in ("FFMA", "FHFMA", "IADD3", "IMAD") and len(ins.src_regs) >= 3:
+            e += float(phy["extra_3rd_read_pj"])
+        if b in ("FFMA", "FHFMA", "FADD", "FMUL", "IADD3", "IMAD", "LEA", "LOP3", "SHF", "PRMT") and not ins.dst_regs:
+            e = max(20.0, e - float(phy["rf_write_pj"]))
+        if reuse_hits > 0:
+            e = max(20.0, e - reuse_hits * float(phy["reuse_hit_save"]))
+        if extra_bank_cy > 0.0:
+            e += extra_bank_cy * float(phy["bank_conflict_cy_pj"])
+        slope = phy["setd_slopes_per_dxor"].get(b)
+        if slope is not None and abs(delta_xor - 0.50) > 1e-6:
+            e = max(20.0, e + slope * (delta_xor - 0.50))
+
+    # RD8 Front U C6-C7 two-tier affine predication gating
+    if ins.pred_guard and active_lane_frac < 0.999:
+        if active_lane_frac <= 0.0:
+            e *= 0.03
+        else:
+            e *= 0.40 + 0.60 * max(0.0, min(1.0, active_lane_frac))
+    return max(0.0, e)
+
+
+def _estimate_rf_bank_model(insns: list[_PhysInsnView]) -> dict[str, float]:
+    """Simulate Blackwell's 2-bank (R%2) scalar RF + 6-entry RFC + 1-insn opposite-bank lookahead."""
+    rfc: dict[tuple[int, int], int] = {}
+    extra_bank_cycles = 0.0
+    imad_wide_same_parity = 0
+    reuse_hits = 0
+    reuse_marks = 0
+    rfc_flushes = 0
+    prev_heavy_bank: int | None = None
+    opp_bank_overlaps = 0
+    bank_run_len = 0
+    max_bank_run = 0
+    same_bank_3read_insns = 0
+
+    for ins in insns:
+        if ins.label is not None or ins.base_op in PIPE_CTRL:
+            rfc.clear()
+            prev_heavy_bank = None
+            bank_run_len = 0
+
+        bank_reads = [0, 0]
+        is_wide_imad = ins.base_op == "IMAD" and ".WIDE" in ins.opcode_full.upper()
+        seen_32: set[int] = set()
+        for port, (r, has_reuse) in enumerate(ins.src_regs[:3]):
+            if has_reuse:
+                reuse_marks += 1
+            slot = (port, r & 1)
+            hit = rfc.get(slot) == r
+            if hit:
+                reuse_hits += 1
+            else:
+                if is_wide_imad and port == 2:
+                    bank_reads[0] += 1
+                    bank_reads[1] += 1
+                elif r not in seen_32:
+                    bank_reads[r & 1] += 1
+                    seen_32.add(r)
+            if has_reuse:
+                rfc[slot] = r
+            else:
+                rfc.pop(slot, None)
+
+        if is_wide_imad and len(ins.src_regs) >= 2:
+            r0, _ = ins.src_regs[0]
+            r1, _ = ins.src_regs[1]
+            if r0 != r1 and (r0 & 1) == (r1 & 1) and not any(x[1] for x in ins.src_regs[:3]):
+                imad_wide_same_parity += 1
+
+        max_b = max(bank_reads[0], bank_reads[1])
+        heavy_bank = 0 if bank_reads[0] > bank_reads[1] else (1 if bank_reads[1] > bank_reads[0] else None)
+        if max_b >= 3:
+            same_bank_3read_insns += 1
+        if max_b > 1:
+            extra = float(max_b - 1)
+            if prev_heavy_bank is not None and heavy_bank is not None and heavy_bank != prev_heavy_bank:
+                extra = max(0.0, extra - 1.35)
+                opp_bank_overlaps += 1
+                bank_run_len = 1
+            elif heavy_bank is not None and heavy_bank == prev_heavy_bank:
+                bank_run_len += 1
+                max_bank_run = max(max_bank_run, bank_run_len)
+            else:
+                bank_run_len = 1
+            extra_bank_cycles += extra
+        else:
+            bank_run_len = 0
+
+        prev_heavy_bank = heavy_bank
+
+        if not ins.yield_flag:
+            rfc.clear()
+            rfc_flushes += 1
+
+    n = max(1, len(insns))
+    return {
+        "c_rf_extra_bank_cy": extra_bank_cycles,
+        "c_rf_extra_bank_cy_per_insn": extra_bank_cycles / n,
+        "c_rf_3read_same_bank_frac": same_bank_3read_insns / n,
+        "c_rf_opp_bank_overlaps": float(opp_bank_overlaps),
+        "c_rf_max_bank_run": float(max_bank_run),
+        "c_imad_wide_same_parity": float(imad_wide_same_parity),
+        "t_reuse_marks": float(reuse_marks),
+        "t_reuse_hits": float(reuse_hits),
+        "t_reuse_hit_rate": reuse_hits / max(1, reuse_marks),
+        "t_rfc_flushes_y0": float(rfc_flushes),
+    }
+
+
+def _extract_all_loop_bodies(insns: list[Any]) -> list[list[Any]]:
+    """Extract all real inner loops (backward BRA target..BRA) excluding post-EXIT padding."""
+    label_pos: dict[str, int] = {}
+    for i, x in enumerate(insns):
+        lbl = getattr(x, "label", None)
+        if lbl:
+            label_pos[lbl] = i
+        else:
+            lbs = getattr(x, "label_before", ())
+            for lb in lbs:
+                label_pos[lb] = i
+    spans: list[tuple[int, int]] = []
+    for i, x in enumerate(insns):
+        if x.base_op == "BRA" and x.operands_text:
+            tgt = x.operands_text.split(",")[-1].strip()
+            if tgt in label_pos and label_pos[tgt] < i:
+                s, e = label_pos[tgt], i + 1
+                if (e - s) < 4:
+                    continue
+                if any(y.base_op in ("EXIT", "RET") and not y.pred_guard for y in insns[s:i]):
+                    continue
+                spans.append((s, e))
+    if not spans:
+        return [insns]
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in spans:
+        if merged and s < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return [insns[s:e] for s, e in merged]
+
+
+def _extract_loop_body(insns: list[Any]) -> list[Any]:
+    loops = _extract_all_loop_bodies(insns)
+    if len(loops) == 1:
+        return loops[0]
+    out: list[Any] = []
+    for lp in loops:
+        out.extend(lp)
+    return out
+
+
+@dataclass
+class DataStats:
+    """Set D — offline representative operand / switching statistics."""
+
+    b_xor_toggle_density: float = 0.50
+    b_hamming_mean: float = 0.50
+    b_zero_frac: float = 0.0
+    a_zero_frac: float = 0.0
+    exp_toggle_rate: float = 0.35
+    addr_repeat_rate: float = 0.25
+
+
+@dataclass
+class HistoryContext:
+    """Set H — execution history, hardware state & graph neighborhood context."""
+
+    prefix_power_w: float = 200.0
+    prefix_duration_ms: float = 0.0
+    governor_state_fast: float = 0.0
+    governor_state_slow: float = 0.0
+    temp_start_c: float = 35.0
+    power_cap_w: float = 400.0
+    suffix_is_tdp_capped: float = 0.0
+    suffix_compute_intensity: float = 0.5
+    regime_steady_state: float = 1.0
+    active_warps_per_cta: float = 8.0
+    ctas_per_sm: float = 2.0
+
+
+def compute_sm120_occupancy(
+    regcount: int,
+    warps_per_cta: int,
+    shared_bytes: int = 0,
+) -> tuple[int, int, float]:
+    """Compute exact SM120 occupancy ``(ctas_per_sm, active_warps_per_sm, occ_frac)``."""
+    w = max(1, min(32, int(warps_per_cta)))
+    rc_g = max(SM120_REG_GRANULE, ((max(1, int(regcount)) + SM120_REG_GRANULE - 1) // SM120_REG_GRANULE) * SM120_REG_GRANULE)
+    max_ctas_warps = SM120_MAX_WARPS_PER_SM // w
+    max_ctas_regs = SM120_MAX_REGS_PER_SM // (rc_g * 32 * w)
+    max_ctas_smem = (SM120_MAX_SMEM_PER_SM // int(shared_bytes)) if int(shared_bytes) > 0 else SM120_MAX_CTAS_PER_SM
+    ctas = max(1, min(SM120_MAX_CTAS_PER_SM, max_ctas_warps, max_ctas_regs, max_ctas_smem))
+    active_warps = ctas * w
+    return ctas, active_warps, active_warps / float(SM120_MAX_WARPS_PER_SM)
+
+
+def compute_blackwell_occupancy(
+    regcount: int,
+    warps_per_cta: int,
+    shared_bytes: int = 0,
+    *,
+    arch: str = "sm120",
+) -> tuple[int, int, float]:
+    """Compute exact SM120 (48w, 100 KiB) or B300 sm_103a (64w, 228 KiB) occupancy."""
+    akey = _norm_arch_key(arch)
+    max_warps = B300_MAX_WARPS_PER_SM if akey == "b300" else SM120_MAX_WARPS_PER_SM
+    max_smem = B300_MAX_SMEM_PER_SM if akey == "b300" else SM120_MAX_SMEM_PER_SM
+    w = max(1, min(32, int(warps_per_cta)))
+    rc_g = max(SM120_REG_GRANULE, ((max(1, int(regcount)) + SM120_REG_GRANULE - 1) // SM120_REG_GRANULE) * SM120_REG_GRANULE)
+    max_ctas_warps = max_warps // w
+    max_ctas_regs = SM120_MAX_REGS_PER_SM // (rc_g * 32 * w)
+    max_ctas_smem = (max_smem // int(shared_bytes)) if int(shared_bytes) > 0 else SM120_MAX_CTAS_PER_SM
+    ctas = max(1, min(SM120_MAX_CTAS_PER_SM, max_ctas_warps, max_ctas_regs, max_ctas_smem))
+    active_warps = ctas * w
+    return ctas, active_warps, active_warps / float(max_warps)
+
+
+def extract_features(
+    sass_text: str | KernelIR,
+    *,
+    data_stats: DataStats | None = None,
+    history: HistoryContext | None = None,
+    use_loop_body: bool = True,
+    arch: str = "sm120",
+    kernel_name: str | None = None,
+) -> dict[str, float]:
+    """Extract full C + T + D + W + H physical feature dictionary from final SASS or KernelIR."""
+    akey = _norm_arch_key(arch)
+    canon_arch = "sm_103a" if akey == "b300" else "sm_120"
+    phy = SUBINSN_PHYSICS[akey]
+
+    if isinstance(sass_text, KernelIR):
+        kernel = sass_text
+    else:
+        kernels = parse_frozen_sass(sass_text, arch=canon_arch)
+        if not kernels:
+            kernel = KernelIR(
+                name="unknown",
+                arch=canon_arch,
+                regcount=None,
+                shared_bytes=0,
+                directives=(),
+                insns=(),
+                blocks=(),
+                loops=(),
+                raw_text=sass_text,
+            )
+        elif kernel_name:
+            kernel = next((k for k in kernels if k.name == kernel_name), kernels[0])
+        else:
+            kernel = kernels[0]
+
+    all_insns = [_to_phys_view(ins) for ins in kernel.insns]
+    body = _extract_loop_body(all_insns) if use_loop_body else all_insns
+    n = max(1, len(body))
+
+    d_stats = data_stats or DataStats()
+    hist = history or HistoryContext()
+
+    pipe_counts: Counter[str] = Counter()
+    pair_counts: Counter[tuple[str, str]] = Counter()
+    stall_sum = 0
+    stall_s01 = 0
+    stall_s02 = 0
+    stall_s03_05 = 0
+    stall_s06_11 = 0
+    stall_s12_15 = 0
+    yield_true = 0
+    hmma_y1 = 0
+    hmma_count = 0
+    tcgen05_count = 0
+    utchmma_count = 0
+    utcqmma_count = 0
+    utcomma_count = 0
+    tcgen05_stall_sum = 0
+    qmma_count = 0
+    hmma_interlock_s02 = 0
+    hmma_mid_stall = 0
+    hmma_stall_sum = 0
+    alu_count = 0
+    alu_y0 = 0
+    shfl_count = 0
+    ffma_y0 = 0
+    ffma_count = 0
+    wait_count = 0
+    bar_count = 0
+    ldg_ef_count = 0
+    ldg_ltc_count = 0
+    ldg_total = 0
+
+    urf_quad_excess_cy = 0.0
+    urf_pair_excess_cy = 0.0
+    udp_count = 0
+
+    prev_src_by_port: dict[int, int] = {}
+    port_repeats = [0, 0, 0]
+    port_totals = [0, 0, 0]
+
+    hmma_b_seq: list[int] = []
+    hmma_a_seq: list[int] = []
+    hmma_acc_seq: list[int] = []
+
+    total_pj_dyn = 0.0
+    shadow_theft_pj = 0.0
+    tc_pj = 0.0
+    mem_pj = 0.0
+    udp_pj = 0.0
+    vec_alu_pj = 0.0
+
+    pending_var_bar: dict[str, int] = {}
+    var_hide_stalls: list[int] = []
+    running_cyc = 0
+
+    prev_pipe: str | None = None
+    same_pipe_serial = 0
+    good_as_overlap = 0
+    ab_overlap = 0
+
+    # Detect valid Blackwell little-endian desc[URk] cache-policy pairs (0x12f00000 EF / 0x16f00000 ENL2)
+    ef_desc_urs: set[int] = set()
+    enl2_desc_urs: set[int] = set()
+    ur_const: dict[int, int] = {}
+
+    def _parse_u_const(tok: str) -> int | None:
+        t = tok.strip()
+        if t == "URZ":
+            return 0
+        m_u = re.fullmatch(r"UR(\d+)", t)
+        if m_u:
+            return ur_const.get(int(m_u.group(1)))
+        try:
+            return int(t, 0) & 0xFFFFFFFF
+        except ValueError:
+            return None
+
+    for ins in all_insns:
+        if not ins.dst_uregs:
+            continue
+        u = ins.dst_uregs[0]
+        toks_u = [t.strip() for t in ins.operands_text.split(",") if t.strip()]
+        val_u: int | None = None
+        if ins.base_op == "UMOV" and len(toks_u) >= 2:
+            val_u = _parse_u_const(toks_u[1])
+        elif ins.base_op == "USHF" and len(toks_u) >= 4:
+            v_src = _parse_u_const(toks_u[1])
+            v_sh = _parse_u_const(toks_u[2])
+            if v_src is not None and v_sh is not None:
+                up_s = ins.opcode_full.upper()
+                if ".R." in up_s:
+                    val_u = (v_src >> (v_sh & 31)) & 0xFFFFFFFF
+                elif ".L." in up_s:
+                    val_u = (v_src << (v_sh & 31)) & 0xFFFFFFFF
+        elif ins.base_op == "ULOP3" and len(toks_u) >= 5:
+            va = _parse_u_const(toks_u[1])
+            vb = _parse_u_const(toks_u[2])
+            vc = _parse_u_const(toks_u[3])
+            lut = _parse_u_const(toks_u[4])
+            if va is not None and vb is not None and vc is not None and lut == 0xF8:
+                val_u = (va | (vb & vc)) & 0xFFFFFFFF
+        if val_u is not None:
+            ur_const[u] = val_u
+            if u % 2 == 1:
+                if val_u == 0x12F00000:
+                    ef_desc_urs.add(u - 1)
+                elif val_u == 0x16F00000:
+                    enl2_desc_urs.add(u - 1)
+        else:
+            ur_const.pop(u, None)
+
+    stg_total = 0
+    stg_ef_count = 0
+    ldg_na_bare_count = 0
+    mio_run = 0
+    ldcu_run = 0
+    sfu_run = 0
+    mio_queue_excess_cy = 0.0
+    y0_s01_count = 0
+    mio_q_hw = int(phy["mio_q_hw"])
+    ldcu_q_hw = int(phy["ldcu_q_hw"])
+    sfu_q_hw = int(phy["sfu_q_hw"])
+
+    sts128_run = 0
+    sts128_throttle_run_cy = 0.0
+    ldtm_16x256b_count = 0
+    ldtm_16x256b_excess_cy = 0.0
+    mufu_ex2_bf16x2_count = 0
+    nonftz_ex2_wrapper_count = 0
+
+    for b_idx, ins in enumerate(body):
+        p = classify_pipe(ins.base_op)
+        pipe_counts[p] += 1
+        if prev_pipe is not None:
+            pair_counts[(prev_pipe, p)] += 1
+            if prev_pipe == p and p in ("CLASS_A", "CLASS_S", "PORT_B"):
+                same_pipe_serial += 1
+            elif {prev_pipe, p} == {"CLASS_A", "CLASS_S"}:
+                good_as_overlap += 1
+            elif {prev_pipe, p} == {"CLASS_A", "PORT_B"}:
+                ab_overlap += 1
+        prev_pipe = p
+
+        st = max(1, ins.stall)
+        up_full = ins.opcode_full.upper()
+        stall_sum += st
+        if st == 1:
+            stall_s01 += 1
+            if not ins.yield_flag and ins.base_op not in PIPE_CTRL:
+                y0_s01_count += 1
+        elif st == 2:
+            stall_s02 += 1
+        elif st <= 5:
+            stall_s03_05 += 1
+        elif st <= 11:
+            stall_s06_11 += 1
+        else:
+            stall_s12_15 += 1
+
+        is_sts128 = (ins.base_op == "STS" and ".128" in up_full) or (
+            ins.base_op == "STSM" and (".4" in up_full or ".X4" in up_full)
+        )
+        if is_sts128:
+            sts128_run += 1
+        else:
+            if akey == "b300" and sts128_run >= 3:
+                sts128_throttle_run_cy += float(sts128_run) / 7.0
+            sts128_run = 0
+
+        if akey == "b300" and ins.base_op == "LDTM" and ("16DP256" in up_full or "16X256" in up_full):
+            ldtm_16x256b_count += 1
+            ldtm_16x256b_excess_cy += 1.25 * float(st)
+
+        if ins.base_op == "FSETP" and ".GEU" in up_full and (
+            "-126" in ins.operands_text or "0xc2fc0000" in ins.operands_text.lower()
+        ):
+            la_slice = body[b_idx + 1 : min(len(body), b_idx + 9)]
+            has_ex2 = any(x.base_op == "MUFU" and ".EX2" in x.opcode_full.upper() for x in la_slice)
+            has_pfmul = any(x.base_op == "FMUL" and x.pred_guard is not None for x in la_slice)
+            if has_ex2 and has_pfmul:
+                nonftz_ex2_wrapper_count += 1
+
+        if ins.base_op in ("LDG", "STG", "LDS", "STS", "LDGSTS", "LDSM", "STSM"):
+            mio_run += 1
+            if mio_run > mio_q_hw:
+                if ins.base_op == "STG":
+                    drain = 10.0
+                elif ins.base_op in ("STS", "STSM"):
+                    drain = 4.0 if (".128" in up_full or ".4" in up_full or ".X4" in up_full) else 2.0
+                elif ins.base_op in ("LDS", "LDSM"):
+                    drain = 2.0
+                else:
+                    drain = 4.0
+                mio_queue_excess_cy += max(0.0, drain - float(st))
+            ldcu_run = 0
+            sfu_run = 0
+        elif ins.base_op == "LDCU":
+            ldcu_run += 1
+            if ldcu_run > ldcu_q_hw:
+                mio_queue_excess_cy += max(0.0, 2.0 - float(st))
+            mio_run = 0
+            sfu_run = 0
+        elif ins.base_op == "MUFU":
+            is_bf16x2_ex2 = ".EX2" in up_full and ("BF16" in up_full or "F16" in up_full)
+            if is_bf16x2_ex2:
+                mufu_ex2_bf16x2_count += 1
+            sfu_run += 1
+            if sfu_run > sfu_q_hw:
+                sfu_d = 4.0 if (akey == "b300" and ".EX2" in up_full and not is_bf16x2_ex2) else 8.0
+                mio_queue_excess_cy += max(0.0, sfu_d - float(st))
+            mio_run = 0
+            ldcu_run = 0
+        else:
+            mio_run = max(0, mio_run - 1)
+            ldcu_run = 0
+            sfu_run = 0
+
+        if ins.yield_flag:
+            yield_true += 1
+        if ins.wait_mask != "------":
+            wait_count += 1
+            for ch in ins.wait_mask:
+                if ch != "-" and ch in pending_var_bar:
+                    var_hide_stalls.append(running_cyc - pending_var_bar.pop(ch))
+        if ins.wbar != "-":
+            pending_var_bar[ins.wbar] = running_cyc
+        if ins.base_op == "BAR":
+            bar_count += 1
+
+        if ins.base_op in PIPE_TC:
+            hmma_count += 1
+            if ins.base_op in TCGEN05_OPS:
+                tcgen05_count += 1
+                tcgen05_stall_sum += st
+                if ins.base_op == "UTCHMMA":
+                    utchmma_count += 1
+                elif ins.base_op == "UTCQMMA":
+                    utcqmma_count += 1
+                elif ins.base_op == "UTCOMMA":
+                    utcomma_count += 1
+            if ins.base_op in ("QMMA", "OMMA", "UTCQMMA", "UTCOMMA"):
+                qmma_count += 1
+            hmma_stall_sum += st
+            if ins.yield_flag:
+                hmma_y1 += 1
+                if st <= 2:
+                    hmma_interlock_s02 += 1
+            if 3 <= st <= 15:
+                hmma_mid_stall += 1
+            if len(ins.src_regs) >= 2:
+                hmma_a_seq.append(ins.src_regs[0][0])
+                hmma_b_seq.append(ins.src_regs[1][0])
+            if ins.dst_regs:
+                hmma_acc_seq.append(ins.dst_regs[0])
+        elif ins.base_op == "SHFL":
+            shfl_count += 1
+        elif ins.base_op == "FFMA":
+            ffma_count += 1
+            if not ins.yield_flag:
+                ffma_y0 += 1
+
+        if p in ("CLASS_A", "CLASS_S", "PORT_B"):
+            alu_count += 1
+            if not ins.yield_flag:
+                alu_y0 += 1
+
+        has_enl2 = False
+        if ins.base_op in ("LDG", "LDGSTS"):
+            ldg_total += 1
+            up = ins.opcode_full.upper()
+            if ".EF" in up or any(f"desc[UR{u}]" in ins.operands_text for u in ef_desc_urs):
+                ldg_ef_count += 1
+            if "LTC" in up:
+                ldg_ltc_count += 1
+            has_enl2 = ".ENL2" in up or any(f"desc[UR{u}]" in ins.operands_text for u in enl2_desc_urs)
+            if ins.base_op == "LDG" and ".NA" in up and not has_enl2:
+                ldg_na_bare_count += 1
+        elif ins.base_op == "STG":
+            stg_total += 1
+            up = ins.opcode_full.upper()
+            if ".EF" in up or ".CS" in up or any(f"desc[UR{u}]" in ins.operands_text for u in ef_desc_urs):
+                stg_ef_count += 1
+
+        if p == "UDP":
+            udp_count += 1
+            q128, p64 = urf_quad_cost(ins)
+            urf_quad_excess_cy += max(0, q128 - 1)
+            urf_pair_excess_cy += max(0, p64 - 1)
+
+        for port, (r, _) in enumerate(ins.src_regs[:3]):
+            port_totals[port] += 1
+            if prev_src_by_port.get(port) == r:
+                port_repeats[port] += 1
+            prev_src_by_port[port] = r
+
+        pj = estimate_insn_pj_dyn(
+            ins,
+            arch=arch,
+            delta_xor=d_stats.b_xor_toggle_density,
+            has_enl2_desc=has_enl2,
+        )
+        total_pj_dyn += pj
+        if p == "TC":
+            tc_pj += pj
+        elif p == "LSU":
+            mem_pj += pj
+            shadow_theft_pj += pj * SM120_SHADOW_THEFT_WEIGHT.get(ins.base_op, 0.9)
+        elif p == "UDP":
+            udp_pj += pj
+            shadow_theft_pj += pj * SM120_SHADOW_THEFT_WEIGHT["UDP"]
+        else:
+            vec_alu_pj += pj
+            shadow_theft_pj += pj * SM120_SHADOW_THEFT_WEIGHT.get(ins.base_op, 0.85)
+
+        running_cyc += st
+
+    if akey == "b300" and sts128_run >= 3:
+        sts128_throttle_run_cy += float(sts128_run) / 7.0
+
+    hmma_b_repeats = sum(1 for a, b in zip(hmma_b_seq, hmma_b_seq[1:]) if a == b)
+    hmma_a_repeats = sum(1 for a, b in zip(hmma_a_seq, hmma_a_seq[1:]) if a == b)
+    hmma_b_pairs = max(1, len(hmma_b_seq) - 1)
+    hmma_b_repeat_rate = hmma_b_repeats / hmma_b_pairs if len(hmma_b_seq) > 1 else 0.0
+    hmma_a_repeat_rate = hmma_a_repeats / hmma_b_pairs if len(hmma_a_seq) > 1 else 0.0
+
+    tot_pairs = sum(pair_counts.values())
+    pipe_entropy = 0.0
+    if tot_pairs > 0:
+        for cnt in pair_counts.values():
+            pr = cnt / tot_pairs
+            pipe_entropy -= pr * math.log2(pr)
+
+    rf_feats = _estimate_rf_bank_model(body)
+
+    # Delegate RFC & RD8/RD9 P0 soundness counts natively to sasskit.audit.rules_common!
+    body_idxs = {v.idx for v in body}
+    rfc_all = analyze_rfc_zero_write_snoop(kernel) if kernel.insns else []
+    rfc_count = sum(1 for h in rfc_all if h.get("insn_idx") in body_idxs) if use_loop_body else len(rfc_all)
+    rd8_counts = count_rd8_p0_soundness_violations(kernel, canon_arch) if kernel.insns else {}
+    rd8_err_count = sum(rd8_counts.values())
+
+    reuse_pj_saved = rf_feats["t_reuse_hits"] * float(phy["reuse_hit_save"])
+    bank_conflict_pj = rf_feats["c_rf_extra_bank_cy"] * float(phy["bank_conflict_cy_pj"])
+    tc_exp_delta = tc_pj * float(phy["setd_tc_intra_exp_frac"]) * ((d_stats.exp_toggle_rate - 0.35) / 0.35)
+    total_pj_dyn = max(1.0, total_pj_dyn - reuse_pj_saved + bank_conflict_pj + tc_exp_delta)
+
+    n_bars_all = sum(1 for x in all_insns if x.base_op == "BAR")
+    n_loops = len(_extract_all_loop_bodies(all_insns)) if use_loop_body else 1
+    bar_before_drain = 1.0 if (n_bars_all >= 3 and n_loops >= 2) else 0.0
+    shfl_ffma_warp_spec = 1.0 if (shfl_count >= 4 and ffma_count >= 4 and n_loops >= 2) else 0.0
+
+    warp_tc_count = max(0, hmma_count - tcgen05_count)
+    eff_stall_sum = max(float(stall_sum), 16.0 * warp_tc_count) if warp_tc_count >= 4 else float(stall_sum)
+    est_cycles = (
+        eff_stall_sum
+        + rf_feats["c_rf_extra_bank_cy"]
+        + urf_quad_excess_cy
+        + 0.5 * same_pipe_serial
+        + sts128_throttle_run_cy
+        + ldtm_16x256b_excess_cy
+    )
+    naive_cycles = float(stall_sum) + urf_pair_excess_cy
+
+    raw_rc = kernel.regcount
+    if raw_rc is not None and int(raw_rc) > 0:
+        eff_regcount = int(raw_rc)
+    else:
+        max_r = 0
+        for ins in all_insns:
+            for r in ins.dst_regs:
+                if r < 255:
+                    max_r = max(max_r, r)
+            for r, _ in ins.src_regs:
+                if r < 255:
+                    max_r = max(max_r, r)
+        eff_regcount = max(8, ((max_r + 1 + SM120_SHADOW_REGS + 7) // 8) * 8)
+
+    eff_ctas_sm, eff_warps_sm, eff_occ_frac = compute_blackwell_occupancy(
+        eff_regcount,
+        max(1, int(round(hist.active_warps_per_cta))),
+        int(kernel.shared_bytes or 0),
+        arch=arch,
+    )
+    y0_s01_floor_excess_cy = float(y0_s01_count) if (eff_warps_sm / 4.0) <= 1.0 else 0.0
+
+    pj_per_cycle = total_pj_dyn / max(est_cycles, 1.0)
+    has_tc = 1.0 if hmma_count > 0 else 0.0
+    shadow_theft_per_cycle = (shadow_theft_pj / max(est_cycles, 1.0)) * has_tc
+    mean_var_hide = float(sum(var_hide_stalls) / len(var_hide_stalls)) if var_hide_stalls else 0.0
+
+    return {
+        # ---- Set C ----
+        "c_n_insns_total": float(len(all_insns)),
+        "c_n_insns_loop": float(len(body)),
+        "c_stall_sum": float(stall_sum),
+        "c_mean_stall": stall_sum / n,
+        "c_est_cycles": est_cycles,
+        "c_naive_cycles": naive_cycles,
+        "c_log_est_cycles": math.log(max(est_cycles, 1.0)),
+        "c_hmma_count": float(hmma_count),
+        "c_hmma_stall_sum": float(hmma_stall_sum),
+        "c_tcgen05_count": float(tcgen05_count),
+        "c_utchmma_count": float(utchmma_count),
+        "c_utcqmma_count": float(utcqmma_count),
+        "c_utcomma_count": float(utcomma_count),
+        "c_tcgen05_stall_sum": float(tcgen05_stall_sum),
+        "c_sts128_throttle_run_cy": float(sts128_throttle_run_cy),
+        "c_ldtm_16x256b_count": float(ldtm_16x256b_count),
+        "c_ldtm_16x256b_excess_cy": float(ldtm_16x256b_excess_cy),
+        "c_mufu_ex2_bf16x2_count": float(mufu_ex2_bf16x2_count),
+        "c_mufu_ex2_bf16x2_frac": mufu_ex2_bf16x2_count / n,
+        "c_nonftz_ex2_wrapper_count": float(nonftz_ex2_wrapper_count),
+        "c_pipe_class_a_frac": pipe_counts["CLASS_A"] / n,
+        "c_pipe_class_s_frac": pipe_counts["CLASS_S"] / n,
+        "c_pipe_port_b_frac": pipe_counts["PORT_B"] / n,
+        "c_pipe_tc_frac": pipe_counts["TC"] / n,
+        "c_pipe_lsu_frac": pipe_counts["LSU"] / n,
+        "c_pipe_udp_frac": pipe_counts["UDP"] / n,
+        "c_pipe_xu_frac": pipe_counts["XU"] / n,
+        "c_same_pipe_serial_rate": same_pipe_serial / n,
+        "c_good_as_overlap_rate": good_as_overlap / n,
+        "c_ab_overlap_rate": ab_overlap / n,
+        "c_urf_quad_excess_cy": urf_quad_excess_cy,
+        "c_urf_pair_excess_cy": urf_pair_excess_cy,
+        "c_urf_quad_minus_pair": urf_quad_excess_cy - urf_pair_excess_cy,
+        "c_mean_var_hide_cy": mean_var_hide,
+        "c_wait_frac": wait_count / n,
+        "c_regcount": float(eff_regcount),
+        "c_shared_kb": float(kernel.shared_bytes) / 1024.0,
+        "c_mio_queue_excess_cy": float(mio_queue_excess_cy),
+        "c_y0_s01_floor_excess_cy": float(y0_s01_floor_excess_cy),
+        **rf_feats,
+        # ---- Set T ----
+        "t_src0_repeat_rate": port_repeats[0] / max(1, port_totals[0]),
+        "t_src1_repeat_rate": port_repeats[1] / max(1, port_totals[1]),
+        "t_src2_repeat_rate": port_repeats[2] / max(1, port_totals[2]),
+        "t_hmma_b_repeat_rate": hmma_b_repeat_rate,
+        "t_hmma_a_repeat_rate": hmma_a_repeat_rate,
+        "t_hmma_b_repeats": float(hmma_b_repeats),
+        "t_pipe_entropy": pipe_entropy,
+        "t_stall_s01_frac": stall_s01 / n,
+        "t_stall_s02_frac": stall_s02 / n,
+        "t_stall_s03_05_frac": stall_s03_05 / n,
+        "t_stall_s06_11_frac": stall_s06_11 / n,
+        "t_stall_s12_15_frac": stall_s12_15 / n,
+        "t_total_pj_dyn_k": total_pj_dyn / 1000.0,
+        "t_log_total_pj_dyn": math.log(max(total_pj_dyn, 1.0)),
+        "t_pj_per_cycle": pj_per_cycle,
+        "t_tc_pj_share": tc_pj / max(total_pj_dyn, 1.0),
+        "t_mem_pj_share": mem_pj / max(total_pj_dyn, 1.0),
+        "t_udp_pj_share": udp_pj / max(total_pj_dyn, 1.0),
+        "t_vec_alu_pj_share": vec_alu_pj / max(total_pj_dyn, 1.0),
+        "t_udp_to_vec_ratio": udp_count / max(1, pipe_counts["CLASS_A"] + pipe_counts["PORT_B"] + pipe_counts["CLASS_S"]),
+        "t_ldg_ef_frac": ldg_ef_count / max(1, ldg_total),
+        "t_ldg_ltc_frac": ldg_ltc_count / max(1, ldg_total),
+        "t_stg_ef_spill_frac": stg_ef_count / max(1, stg_total),
+        "t_ldg_na_bare_frac": ldg_na_bare_count / max(1, ldg_total),
+        "t_reuse_pj_saved_k": reuse_pj_saved / 1000.0,
+        "t_bank_conflict_pj_k": bank_conflict_pj / 1000.0,
+        "t_rfc_hazard_count": float(rfc_count),
+        "t_rd8_hazard_count": float(rd8_err_count),
+        # ---- Set D ----
+        "d_b_xor_toggle_density": d_stats.b_xor_toggle_density,
+        "d_b_hamming_mean": d_stats.b_hamming_mean,
+        "d_b_zero_frac": d_stats.b_zero_frac,
+        "d_a_zero_frac": d_stats.a_zero_frac,
+        "d_exp_toggle_rate": d_stats.exp_toggle_rate,
+        "d_addr_repeat_rate": d_stats.addr_repeat_rate,
+        "d_inter_hmma_b_toggle": (1.0 - hmma_b_repeat_rate) * d_stats.b_xor_toggle_density,
+        "d_inter_rf_toggle": (1.0 - (port_repeats[0] / max(1, port_totals[0]))) * d_stats.b_hamming_mean,
+        # ---- Set W ----
+        "w_yield_true_frac": yield_true / n,
+        "w_hmma_y1_frac": hmma_y1 / max(1, hmma_count),
+        "w_qmma_frac": qmma_count / max(1, hmma_count),
+        "w_hmma_interlock_s02_frac": hmma_interlock_s02 / max(1, hmma_count),
+        "w_hmma_mid_stall_frac": hmma_mid_stall / max(1, hmma_count),
+        "w_alu_y0_frac": alu_y0 / max(1, alu_count),
+        "w_ffma_y0_frac": ffma_y0 / max(1, ffma_count),
+        "w_shfl_ffma_coexist": shfl_ffma_warp_spec,
+        "w_bar_before_drain": bar_before_drain,
+        "w_bar_density": bar_count / n,
+        "w_has_tc": has_tc,
+        "w_shadow_theft_pj_k": shadow_theft_pj / 1000.0,
+        "w_shadow_theft_per_cy": shadow_theft_per_cycle,
+        "w_active_warps": hist.active_warps_per_cta,
+        "w_ctas_per_sm": hist.ctas_per_sm,
+        "w_eff_ctas_per_sm": float(eff_ctas_sm),
+        "w_eff_warps_per_sm": float(eff_warps_sm),
+        "w_occ_frac": float(eff_occ_frac),
+        "w_log_occ_warps": math.log(max(1.0, float(eff_warps_sm))),
+        # ---- Set H ----
+        "h_prefix_power_w": hist.prefix_power_w,
+        "h_prefix_duration_ms": hist.prefix_duration_ms,
+        "h_gov_fast": hist.governor_state_fast,
+        "h_gov_slow": hist.governor_state_slow,
+        "h_temp_start_c": hist.temp_start_c,
+        "h_power_cap_w": hist.power_cap_w,
+        "h_suffix_tdp_capped": hist.suffix_is_tdp_capped,
+        "h_suffix_compute_intensity": hist.suffix_compute_intensity,
+        "h_regime_steady": hist.regime_steady_state,
+        # Key physics interactions
+        "x_pj_x_steady": (total_pj_dyn / 1000.0) * hist.regime_steady_state,
+        "x_shadow_x_gov": shadow_theft_per_cycle * (0.5 + 0.5 * hist.governor_state_fast),
+        "x_cyc_x_uncapped": math.log(max(est_cycles, 1.0)) * (1.0 - hist.governor_state_fast),
+    }
+
+
+def feature_diff(cand_feats: dict[str, float], base_feats: dict[str, float]) -> dict[str, float]:
+    """Compute pairwise differences ``phi(v) - phi(b)`` plus key baseline regime indicators."""
+    diff: dict[str, float] = {}
+    for k, v in cand_feats.items():
+        if k.startswith("h_") or k.startswith("d_"):
+            diff[k] = v
+        else:
+            diff[f"d_{k}"] = v - base_feats.get(k, 0.0)
+    for bk in (
+        "c_log_est_cycles",
+        "t_log_total_pj_dyn",
+        "t_pj_per_cycle",
+        "w_shadow_theft_per_cy",
+        "w_has_tc",
+        "w_qmma_frac",
+        "c_pipe_lsu_frac",
+        "c_pipe_udp_frac",
+    ):
+        diff[f"base_{bk}"] = base_feats.get(bk, 0.0)
+
+    d_log_cyc = cand_feats["c_log_est_cycles"] - base_feats["c_log_est_cycles"]
+    d_log_pj = cand_feats["t_log_total_pj_dyn"] - base_feats["t_log_total_pj_dyn"]
+    tdp_pressure = min(1.0, max(0.0, (base_feats["t_pj_per_cycle"] - 250.0) / 800.0))
+    diff["inter_d_log_pj_x_tdp"] = d_log_pj * tdp_pressure * cand_feats["h_regime_steady"]
+    diff["inter_d_log_cyc_x_tdp"] = d_log_cyc * tdp_pressure * cand_feats["h_regime_steady"]
+    diff["inter_d_log_pj_x_gov"] = d_log_pj * cand_feats["h_gov_fast"]
+    diff["inter_d_shadow_x_tdp"] = (
+        cand_feats["w_shadow_theft_per_cy"] - base_feats["w_shadow_theft_per_cy"]
+    ) * tdp_pressure
+
+    has_tc_pair = max(base_feats.get("w_has_tc", 0.0), cand_feats.get("w_has_tc", 0.0))
+
+    def _tc_yield_alu(ft: dict[str, float]) -> float:
+        is_tc5_only = ft.get("c_tcgen05_count", 0.0) > 0.5 and (
+            ft.get("c_hmma_count", 0.0) - ft.get("c_tcgen05_count", 0.0)
+        ) < 0.5
+        if is_tc5_only:
+            return ft.get("w_alu_y0_frac", 0.0)
+        return ft.get("w_hmma_interlock_s02_frac", 0.0) * (0.20 + 0.80 * ft.get("w_alu_y0_frac", 0.0))
+
+    c_tc_s02_alu = _tc_yield_alu(cand_feats)
+    b_tc_s02_alu = _tc_yield_alu(base_feats)
+    diff["inter_d_tc_s02_alu"] = (c_tc_s02_alu - b_tc_s02_alu) * has_tc_pair
+    qmma_f = max(base_feats.get("w_qmma_frac", 0.0), cand_feats.get("w_qmma_frac", 0.0))
+    diff["inter_d_qmma_s02_x_steady"] = (c_tc_s02_alu - b_tc_s02_alu) * qmma_f * cand_feats["h_regime_steady"]
+
+    c_ef = cand_feats.get("t_ldg_ef_frac", 0.0)
+    b_ef = base_feats.get("t_ldg_ef_frac", 0.0)
+    c_ef_full = c_ef if c_ef > 0.75 else 0.0
+    b_ef_full = b_ef if b_ef > 0.75 else 0.0
+    diff["inter_d_l2_ef_x_tc_full"] = (c_ef_full - b_ef_full) * has_tc_pair
+    return diff

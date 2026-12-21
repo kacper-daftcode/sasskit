@@ -300,6 +300,121 @@ def rewrite_insn_lines(
     return result
 
 
+_SCAVENGE_ANCHOR_OPS = frozenset({
+    "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU", "CALL", "RET", "EXIT", "TRAP",
+    "BAR", "BSSY", "BSYNC", "WARPSYNC", "DEPBAR", "MEMBAR", "FENCE", "SYNCS",
+    "NANOSLEEP", "CS2R", "S2R", "LDCU", "SETMAXREG", "USETMAXREG",
+})
+_CTRL_INLINE_RE = re.compile(r"\[B([0-5-]{6}):R([0-5-]):W([0-5-]):([Y-]):S(\d{1,2})\]")
+
+
+def scavenge_nops_before_insn(
+    raw_text: str,
+    kernel: KernelIR,
+    target_idx: int,
+    new_lines: Sequence[str],
+) -> str | None:
+    """In-place NOP slot scavenging: overwrite safe preheader/prologue NOPs with ZERO offset shift.
+
+    Scans backwards inside the contiguous basic block immediately preceding ``target_idx``
+    (or forward from index 0 when ``target_idx == 0``) for unguarded, unlabelled,
+    non-barrier ``NOP`` slots. Preserves at least the original NOP's stall count (enforcing
+    ``Y=0`` for ``S >= 12``) so upstream timing floors never shrink.
+    """
+    needed = len(new_lines)
+    if needed == 0:
+        return raw_text
+
+    insns = kernel.insns
+    if target_idx < 0 or target_idx >= len(insns):
+        return None
+
+    cand_slots: list[int] = []
+    if target_idx == 0:
+        for idx in range(0, min(len(insns), needed + 8)):
+            ins = insns[idx]
+            if idx > 0 and ins.label_before:
+                break
+            if ins.base_op.upper() in _SCAVENGE_ANCHOR_OPS:
+                break
+            ctrl = ins.ctrl
+            if (
+                ins.base_op.upper() == "NOP"
+                and ins.guard is None
+                and (ctrl is None or (ctrl.wait_mask == 0 and ctrl.read_bar is None and ctrl.write_bar is None))
+                and (idx == 0 or not ins.label_before)
+            ):
+                cand_slots.append(idx)
+                if len(cand_slots) >= needed:
+                    break
+            else:
+                break
+    else:
+        for idx in range(target_idx - 1, -1, -1):
+            ins = insns[idx]
+            ctrl = ins.ctrl
+            if (
+                ins.base_op.upper() == "NOP"
+                and not ins.label_before
+                and ins.guard is None
+                and (ctrl is None or (ctrl.wait_mask == 0 and ctrl.read_bar is None and ctrl.write_bar is None))
+            ):
+                cand_slots.append(idx)
+                if len(cand_slots) >= needed:
+                    break
+            else:
+                break
+        cand_slots.reverse()
+
+    if len(cand_slots) < needed:
+        return None
+
+    lines = raw_text.splitlines()
+    had_nl = raw_text.endswith("\n")
+    insn_lines = locate_insn_lines(raw_text)
+    if len(insn_lines) < len(insns):
+        return None
+
+    for slot_idx, replacement in zip(cand_slots[:needed], new_lines):
+        orig_ins = insns[slot_idx]
+        lno = insn_lines[slot_idx]
+        orig_ln = lines[lno]
+        indent, inline_lbl, _ = split_inline_label(orig_ln)
+        lbl_pref = f"{inline_lbl}:  " if inline_lbl else ""
+        rep_s = replacement.strip()
+        orig_stall = orig_ins.ctrl.stall if orig_ins.ctrl is not None else 1
+        m_rep = _CTRL_INLINE_RE.search(rep_s)
+        if m_rep and orig_stall > int(m_rep.group(5)):
+            b_m, rb, wb, y_ch, _st = m_rep.groups()
+            new_st = max(1, min(15, orig_stall))
+            eff_y = "-" if new_st >= 12 else y_ch
+            bumped = f"[B{b_m}:R{rb}:W{wb}:{eff_y}:S{new_st:02d}]"
+            rep_s = rep_s[: m_rep.start()] + bumped + rep_s[m_rep.end() :]
+        lines[lno] = f"{indent}{lbl_pref}{rep_s}"
+
+    return "\n".join(lines) + ("\n" if had_nl else "")
+
+
+def scavenge_or_insert_before_insn(
+    raw_text: str,
+    kernel: KernelIR,
+    target_idx: int,
+    new_lines: Sequence[str],
+    *,
+    allow_insert: bool = True,
+) -> tuple[str | None, bool]:
+    """Try in-place NOP scavenging first (0 offset shift); optionally fall back to pre-label insertion."""
+    scavenged = scavenge_nops_before_insn(raw_text, kernel, target_idx, new_lines)
+    if scavenged is not None:
+        return scavenged, True
+    if not allow_insert:
+        return None, False
+    return (
+        rewrite_insn_lines(raw_text, insertions_before_label={target_idx: list(new_lines)}),
+        False,
+    )
+
+
 def used_ugprs_in_kernel(
     kernel: KernelIR,
     bridge: CubitBridge | None = None,
@@ -997,13 +1112,17 @@ def _ensure_builtin_passes_registered() -> None:
         return
     from sasskit.rewrite.b300_credux import B300CreduxPass
     from sasskit.rewrite.b300_ffma2_ur import B300Ffma2UrPass
+    from sasskit.rewrite.bank_parity import BankParityPass
     from sasskit.rewrite.coexec_polite import CoexecPolitePass
     from sasskit.rewrite.fhfma_peephole import FhfmaPeepholePass
     from sasskit.rewrite.l2_policy import L2PolicyPass
+    from sasskit.rewrite.ldcu_offload import LdcuOffloadPass
+    from sasskit.rewrite.pred_to_bra import PredToBraPass
     from sasskit.rewrite.reg_rescue import RegRescuePass
     from sasskit.rewrite.reuse_inject import ReuseInjectPass
     from sasskit.rewrite.sm120_port_balance import Sm120PortBalancePass
     from sasskit.rewrite.sm120_shfl_ffma_y0 import Sm120ShflFfmaY0Pass
+    from sasskit.rewrite.udp_offload import UdpOffloadPass
     from sasskit.rewrite.ws_yield_polarize import WsYieldPolarizePass
 
     register_pass(
@@ -1022,6 +1141,16 @@ def _ensure_builtin_passes_registered() -> None:
     register_pass("reg-rescue", lambda _arg, b: RegRescuePass(bridge=b))
     register_pass("coexec-polite", lambda _arg, b: CoexecPolitePass(bridge=b))
     register_pass("fhfma-peephole", lambda _arg, b: FhfmaPeepholePass(bridge=b))
+    register_pass("udp-offload", lambda arg, b: UdpOffloadPass(mode=(arg or "32"), bridge=b))
+    register_pass("ldcu-offload", lambda arg, b: LdcuOffloadPass(mode=(arg or "32"), bridge=b))
+    register_pass("bank-parity", lambda _arg, b: BankParityPass(bridge=b))
+    register_pass(
+        "pred-to-bra",
+        lambda arg, b: PredToBraPass(
+            min_block_len=(int(arg) if (arg and arg.isdigit()) else 4),
+            bridge=b,
+        ),
+    )
 
 
 def get_pass(spec: str, *, bridge: CubitBridge | None = None) -> RewritePass:

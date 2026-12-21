@@ -693,3 +693,94 @@ def patch_binary(
         verified_roundtrip=verified,
         details=details,
     )
+
+
+def compose_multi_kernel_cubin(
+    base_cubin: bytes,
+    kernel_replacements: dict[str, str | bytes],
+    *,
+    arch: str = "sm_120",
+    bridge: CubitBridge | None = None,
+    verify_legality: bool = True,
+    legality_configs: dict[str, dict[str, Any]] | None = None,
+    allow_regcount_change: bool = False,
+    relocate_metadata: bool = True,
+) -> tuple[bytes, dict[str, Any]]:
+    """Compose multiple per-symbol optimized kernels into one unified multi-kernel cubin.
+
+    Each entry in ``kernel_replacements`` maps a kernel symbol name present in ``base_cubin``
+    to either frozen SASS text (``str``) or an already-assembled cubin (``bytes``) containing
+    that optimized symbol. Every symbol is spliced sequentially via ``cubit.asm_template``
+    with fail-closed ``allow_stale_metadata=False`` and optional Gate 1 ``legality_diff == 0``
+    verification against ``base_cubin``.
+    """
+    br = bridge or CubitBridge()
+    orig_sha = hashlib.sha256(base_cubin).hexdigest()
+    orig_map = br.disassemble_frozen(base_cubin)
+    cur_cubin = bytes(base_cubin)
+    applied: list[dict[str, Any]] = []
+
+    for sym, payload in kernel_replacements.items():
+        if sym not in orig_map:
+            raise PatchError(f"Kernel symbol {sym!r} not found in base cubin ({len(orig_map)} symbols)")
+        if isinstance(payload, (bytes, bytearray, memoryview)):
+            sub_map = br.disassemble_frozen(bytes(payload), kernel=sym)
+            if sym not in sub_map:
+                raise PatchError(f"Kernel symbol {sym!r} not found in replacement cubin blob")
+            opt_sass = sub_map[sym]
+        elif isinstance(payload, str):
+            opt_sass = payload
+        else:
+            raise TypeError(f"Unsupported replacement payload type for {sym!r}: {type(payload)!r}")
+
+        if verify_legality:
+            sym_cfg = (legality_configs or {}).get(sym)
+            seed_leg = br.legality_report(orig_map[sym], arch=arch, config=sym_cfg, flow=True)
+            cand_leg = br.legality_report(opt_sass, arch=arch, config=sym_cfg, flow=True)
+            if seed_leg and cand_leg:
+                diff = br.legality_diff(seed_leg[0], cand_leg[0])
+                diff_ok = bool(diff.get("ok", False))
+                if not diff_ok and diff.get("not_comparable"):
+                    from sasskit.rewrite.pipeline import _validate_length_changed_legality
+
+                    diff_ok, lc_reason = _validate_length_changed_legality(
+                        seed_leg[0], cand_leg[0]
+                    )
+                    if not diff_ok:
+                        raise PatchError(
+                            f"Gate 1 length-changed legality failed while composing {sym!r}: {lc_reason}"
+                        )
+                elif not diff_ok:
+                    raise PatchError(
+                        f"Gate 1 legality_diff failed while composing {sym!r}: {diff.get('summary') or diff}"
+                    )
+
+        new_cubin, meta = br.asm_template(
+            opt_sass,
+            cur_cubin,
+            arch=arch,
+            allow_regcount_change=allow_regcount_change,
+            allow_stale_metadata=False,
+            relocate_metadata=relocate_metadata,
+        )
+        cur_cubin = bytes(new_cubin)
+        applied.append({
+            "symbol": sym,
+            "cubin_size": len(cur_cubin),
+            "meta": dict(meta) if isinstance(meta, dict) else {},
+        })
+
+    # Verify round-trip disassembly of the final composite cubin
+    final_map = br.disassemble_frozen(cur_cubin)
+    missing = [s for s in kernel_replacements if s not in final_map]
+    if missing:
+        raise PatchError(f"Composite cubin lost symbol(s) after round-trip: {missing}")
+
+    return cur_cubin, {
+        "orig_sha256": orig_sha,
+        "new_sha256": hashlib.sha256(cur_cubin).hexdigest(),
+        "arch": arch,
+        "kernels_composed": len(applied),
+        "total_symbols": len(final_map),
+        "applied": applied,
+    }

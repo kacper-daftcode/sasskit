@@ -996,6 +996,86 @@ def _cmd_harvest_laws(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_graph(args: argparse.Namespace) -> int:
+    """Track G multi-kernel graph sequence composition & PDL carveout/dispatch optimizer."""
+    from sasskit.physics.dispatch import GraphOpOption, search_graph_composition
+    from sasskit.physics.model import FittedStateModel
+
+    in_path = Path(args.input)
+    if not in_path.is_file():
+        _err("graph", f"graph spec JSON not found: {in_path}")
+        return 2
+
+    spec = json.loads(in_path.read_text(encoding="utf-8"))
+    arch = canonical_arch(args.arch or spec.get("arch", "sm_120"))
+    raw_stages = spec.get("stages", [])
+    if not isinstance(raw_stages, list) or not raw_stages:
+        _err("graph", "graph spec JSON must contain non-empty 'stages' list")
+        return 2
+
+    stages: list[list[GraphOpOption]] = []
+    for st in raw_stages:
+        opts: list[GraphOpOption] = []
+        for raw_opt in st:
+            opts.append(
+                GraphOpOption(
+                    op_name=str(raw_opt["op_name"]),
+                    variant_id=str(raw_opt["variant_id"]),
+                    base_time_ms=float(raw_opt["base_time_ms"]),
+                    power_w=float(raw_opt["power_w"]),
+                    tdp_sensitivity=float(raw_opt.get("tdp_sensitivity", 0.0)),
+                    launch_mode=raw_opt.get("launch_mode"),
+                    param_bytes=int(raw_opt.get("param_bytes", 0)),
+                    grid_ctas=int(raw_opt.get("grid_ctas", 148)),
+                    smem_bytes=int(raw_opt.get("smem_bytes", 0)),
+                    carveout_pct=raw_opt.get("carveout_pct"),
+                    rf_occ_pct=float(raw_opt.get("rf_occ_pct", 0.0)),
+                    uses_cond_switch=bool(raw_opt.get("uses_cond_switch", False)),
+                    update_kind=raw_opt.get("update_kind"),
+                    update_n_nodes=int(raw_opt.get("update_n_nodes", 1)),
+                )
+            )
+        stages.append(opts)
+
+    sm_raw = spec.get("state_model") or {}
+    state_model = FittedStateModel(
+        order=int(sm_raw.get("order", 2)),
+        tau_fast_ms=float(sm_raw.get("tau_fast_ms", 1.5 if "103" in arch else 25.0)),
+        tau_slow_ms=float(sm_raw.get("tau_slow_ms", 400.0)),
+        weights=list(sm_raw.get("weights", [0.0, 0.25, 0.10])),
+        train_rmse_pct=float(sm_raw.get("train_rmse_pct", 0.0)),
+        val_rmse_pct=float(sm_raw.get("val_rmse_pct", 0.0)),
+    )
+
+    res = search_graph_composition(
+        stages,
+        state_model,
+        init_h_fast=float(args.init_h_fast),
+        init_h_slow=float(args.init_h_slow),
+        beam_width=int(args.beam_width),
+        terminal_weight=float(args.terminal_weight),
+        arch=arch,
+        b300_barrier_local_die=bool(args.b300_local_die),
+    )
+    payload = {"schema_version": "sasskit-graph-1", "arch": arch, **res}
+
+    wrote_stdout = False
+    if args.json is not None:
+        wrote_stdout = (
+            _write_text_or_stdout(args.json, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            or wrote_stdout
+        )
+    if not wrote_stdout:
+        sys.stdout.write(
+            f"sasskit graph [OK]: arch={arch} total={res['predicted_total_ms']:.4f} ms "
+            f"(launch={res['launch_overhead_ms'] * 1000.0:.2f} us) "
+            f"seq={' -> '.join(res['best_sequence'])}\n"
+        )
+        for adv in res["advisories"]:
+            sys.stdout.write(f"  [advisory] {adv}\n")
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Argument Parser Construction
 # ---------------------------------------------------------------------------
@@ -1131,7 +1211,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--physics-model",
         choices=("none", "physics", "hybrid"),
         default="none",
-        help="Optional physopt TDP/DVFS/RF-bank Gate 2 triage model (default: none)",
+        help="Built-in sasskit.physics TDP/DVFS/RF-bank Gate 2 triage model (default: none)",
     )
     p_tune.add_argument("--top-k", type=int, default=8, metavar="N", help="Top-K Stage 1 candidates to keep/evaluate")
     p_tune.add_argument("--workers", type=int, default=6, metavar="N", help="Parallel CPU worker count")
@@ -1383,6 +1463,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit derived laws as JSON to stdout (bare --json) or write to PATH",
     )
     p_harvest.set_defaults(func=_cmd_harvest_laws)
+
+    # 10. graph (Track G)
+    p_graph = sub.add_parser(
+        "graph",
+        help="Track G multi-kernel graph sequence composition & PDL carveout/dispatch optimizer",
+    )
+    p_graph.add_argument("input", metavar="graph_spec.json", help="Path to Track G graph stages JSON spec")
+    p_graph.add_argument("--arch", default=None, help="Target SM architecture override (sm_120, sm_103a)")
+    p_graph.add_argument("--beam-width", type=int, default=16, help="Graph beam width (default: 16)")
+    p_graph.add_argument("--init-h-fast", type=float, default=0.0, help="Initial fast governor state [0..1]")
+    p_graph.add_argument("--init-h-slow", type=float, default=0.0, help="Initial slow thermal state [0..1]")
+    p_graph.add_argument("--terminal-weight", type=float, default=0.0, help="Terminal governor penalty weight")
+    p_graph.add_argument("--b300-local-die", action="store_true", help="B300 home-die local MegaVM barrier")
+    p_graph.add_argument(
+        "--json",
+        nargs="?",
+        const="-",
+        default=None,
+        metavar="PATH",
+        help="Emit Track G plan JSON to stdout (bare --json) or write to PATH",
+    )
+    p_graph.set_defaults(func=_cmd_graph)
 
     return parser
 

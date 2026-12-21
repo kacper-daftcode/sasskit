@@ -5,6 +5,7 @@ from sasskit.certify.bench_local import (
     BenchExecutor,
     CudaDriverBenchExecutor,
     CudaDriverError,
+    DualProcessSoBenchExecutor,
     KernelArg,
     PersistentSubprocessBenchExecutor,
     SubprocessBenchExecutor,
@@ -14,6 +15,7 @@ from sasskit.certify.bench_local import (
     load_triton_kernel_spec,
     parse_bench_stdout,
     run_bench_daemon_loop,
+    run_so_bench_daemon_loop,
 )
 from sasskit.certify.correctness import (
     CorrectnessResult,
@@ -39,6 +41,7 @@ __all__ = [
     "CorrectnessResult",
     "CudaDriverBenchExecutor",
     "CudaDriverError",
+    "DualProcessSoBenchExecutor",
     "GateResult",
     "KernelArg",
     "PersistentSubprocessBenchExecutor",
@@ -50,6 +53,7 @@ __all__ = [
     "load_triton_kernel_spec",
     "parse_bench_stdout",
     "run_bench_daemon_loop",
+    "run_so_bench_daemon_loop",
     "run_memcheck",
     "score_kernel_ir_cost",
     "score_sass_cost",

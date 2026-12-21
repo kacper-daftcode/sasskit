@@ -47,7 +47,7 @@ _SHA_RE = re.compile(r"(?:output_sha256|sha256)\s*[=:]\s*([0-9a-fA-F]{64})")
 
 @dataclass
 class AbbaResult:
-    """Counter-ordered A-B / B-A silicon benchmark result."""
+    """Counter-ordered A-B / B-A silicon benchmark result with Student's t paired contrast."""
 
     reps: int
     wins: int
@@ -60,9 +60,13 @@ class AbbaResult:
     accepted: bool
     correctness: CorrectnessResult | None
     detail: str
+    p_two_sided: float | None = None
+    ci95_low_pct: float | None = None
+    ci95_high_pct: float | None = None
+    t_stat: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "reps": self.reps,
             "wins": self.wins,
             "seed_median_us": self.seed_median_us,
@@ -75,6 +79,12 @@ class AbbaResult:
             "correctness": self.correctness.to_dict() if self.correctness is not None else None,
             "detail": self.detail,
         }
+        if self.p_two_sided is not None:
+            out["p_two_sided"] = round(self.p_two_sided, 6)
+            out["ci95_low_pct"] = round(self.ci95_low_pct or 0.0, 4)
+            out["ci95_high_pct"] = round(self.ci95_high_pct or 0.0, 4)
+            out["t_stat"] = round(self.t_stat or 0.0, 4)
+        return out
 
 
 def evaluate_abba_pairs(
@@ -137,6 +147,24 @@ def evaluate_abba_pairs(
             f"[median {seed_med:.2f} -> {cand_med:.2f} us, {gain_pct:+.2f}%]"
         )
 
+    p_two_sided: float | None = None
+    ci95_low_pct: float | None = None
+    ci95_high_pct: float | None = None
+    t_stat: float | None = None
+    valid_logs = [
+        math.log(b / a)
+        for a, b in zip(seed_times, cand_times)
+        if a > 0.0 and b > 0.0
+    ]
+    if len(valid_logs) >= 2:
+        from sasskit.physics.metrology import analyze_paired_log_contrast
+
+        st = analyze_paired_log_contrast("abba", valid_logs)
+        p_two_sided = st.p_two_sided
+        ci95_low_pct = st.ci95_low_pct
+        ci95_high_pct = st.ci95_high_pct
+        t_stat = st.t_stat
+
     return AbbaResult(
         reps=reps,
         wins=wins,
@@ -149,6 +177,10 @@ def evaluate_abba_pairs(
         accepted=accepted,
         correctness=correctness,
         detail=detail,
+        p_two_sided=p_two_sided,
+        ci95_low_pct=ci95_low_pct,
+        ci95_high_pct=ci95_high_pct,
+        t_stat=t_stat,
     )
 
 
@@ -746,6 +778,249 @@ def run_bench_daemon_loop(
                     str(req.get("power_mode", "iso-clock")),
                     bool(req.get("want_output", True)),
                 )
+        except Exception as exc:
+            resp = {"error": f"{type(exc).__name__}: {exc}"}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+
+
+class _SoBenchDaemonClient:
+    """Line-delimited JSON-RPC client for one isolated single-`.so` CUDA process."""
+
+    def __init__(
+        self,
+        cmd: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout_s: float = 120.0,
+    ) -> None:
+        self._timeout_s = float(timeout_s)
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        assert self._proc.stdout is not None
+        ready = self._proc.stdout.readline()
+        if not ready:
+            err = self._proc.stderr.read() if self._proc.stderr else ""
+            raise RuntimeError(f"SO bench daemon failed to start ({cmd}): {err[-400:]}")
+        try:
+            payload = json.loads(ready)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"SO bench daemon emitted non-JSON ready line: {ready!r}") from exc
+        if not payload.get("ready"):
+            raise RuntimeError(f"SO bench daemon rejected startup: {payload}")
+
+    def call(self, payload: dict[str, Any]) -> dict[str, Any]:
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        self._proc.stdin.write(json.dumps(payload) + "\n")
+        self._proc.stdin.flush()
+        resp = self._proc.stdout.readline()
+        if not resp:
+            err = self._proc.stderr.read() if self._proc.stderr else ""
+            raise RuntimeError(f"SO bench daemon crashed: {err[-400:]}")
+        out = json.loads(resp)
+        if "error" in out:
+            raise RuntimeError(f"SO bench daemon error: {out['error']}")
+        return out
+
+    def close(self) -> None:
+        try:
+            if self._proc.stdin and not self._proc.stdin.closed:
+                self._proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                self._proc.stdin.flush()
+            self._proc.wait(timeout=3.0)
+        except Exception:
+            try:
+                self._proc.kill()
+                self._proc.wait(timeout=2.0)
+            except Exception:
+                pass
+
+
+class DualProcessSoBenchExecutor:
+    """True isolated dual-process AB/BA executor for compiled CUDA C++ ``.so`` binaries.
+
+    Solves ``libcudart``'s process-global static ``.nv_fatbin`` registration collision when
+    ``dlopen``-ing two copies of the same CUDA C++ extension (original vs patched ``.so``)
+    inside one Python process. Keeps ``proc_A`` (``orig_so``) persistent while spawning a
+    separate ``proc_B`` (patched ``cand_so``) per candidate, ping-ponging strictly in
+    counter-ordered A-B / B-A order with ``determinism_runs``× bit-exact SHA-256 verification.
+
+    The daemon command must accept ``{so}`` (or receives the ``.so`` path appended) and speak
+    the newline-delimited JSON-RPC protocol served by :func:`run_so_bench_daemon_loop`:
+      - startup line: ``{"ready": true}``
+      - request ``{"cmd": "hash"}`` -> ``{"sha256": "<hex>"}``
+      - request ``{"cmd": "time"}`` -> ``{"us": <float>}``
+      - request ``{"cmd": "quit"}`` -> exit 0
+    """
+
+    def __init__(
+        self,
+        *,
+        orig_so: Path | str,
+        orig_cubin_sha: str,
+        daemon_cmd: str | list[str] | tuple[str, ...],
+        tmp_dir: Path | str | None = None,
+        env: dict[str, str] | None = None,
+        timeout_s: float = 120.0,
+    ) -> None:
+        self.orig_so = Path(orig_so)
+        self.orig_cubin_sha = orig_cubin_sha.strip().lower()
+        self._daemon_cmd = list(daemon_cmd) if isinstance(daemon_cmd, (list, tuple)) else shlex.split(daemon_cmd)
+        self._env = dict(env) if env is not None else None
+        self._timeout_s = float(timeout_s)
+        self._owns_tmp = tmp_dir is None
+        self._tmp_dir = (
+            Path(tempfile.mkdtemp(prefix="sasskit_dualproc_"))
+            if tmp_dir is None
+            else Path(tmp_dir)
+        )
+        self._tmp_dir.mkdir(parents=True, exist_ok=True)
+        self._counter = 0
+        self._orig_daemon = _SoBenchDaemonClient(
+            self._build_cmd(self.orig_so),
+            env=self._env,
+            timeout_s=self._timeout_s,
+        )
+        self._ref_sha = str(self._orig_daemon.call({"cmd": "hash"})["sha256"])
+
+    def _build_cmd(self, so_path: Path) -> list[str]:
+        replaced = False
+        out: list[str] = []
+        for tok in self._daemon_cmd:
+            if "{so}" in tok:
+                out.append(tok.replace("{so}", str(so_path)))
+                replaced = True
+            else:
+                out.append(tok)
+        if not replaced:
+            out.append(str(so_path))
+        return out
+
+    def close(self) -> None:
+        self._orig_daemon.close()
+        if self._owns_tmp:
+            import shutil
+
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+    def __enter__(self) -> DualProcessSoBenchExecutor:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def run_abba(
+        self,
+        seed_cubin: bytes,
+        cand_cubin: bytes,
+        kernel_name: str,
+        *,
+        reps: int = 15,
+        min_wins: int = 13,
+        min_gain_pct: float = 1.0,
+        power_mode: str = "power-cap",
+        warmup_us: float = 250.0,
+        l2_flush_mb: int = 128,
+        determinism_runs: int = 3,
+    ) -> AbbaResult:
+        from sasskit.backend.patcher import patch_binary
+
+        _ = (seed_cubin, kernel_name, warmup_us, l2_flush_mb)
+        self._counter += 1
+        cand_so = self._tmp_dir / f"{self.orig_so.stem}__cand_{self._counter}.so"
+        patch_binary(self.orig_so, {self.orig_cubin_sha: cand_cubin}, cand_so)
+
+        cand_daemon = _SoBenchDaemonClient(
+            self._build_cmd(cand_so),
+            env=self._env,
+            timeout_s=self._timeout_s,
+        )
+        try:
+            cand_shas = [
+                str(cand_daemon.call({"cmd": "hash"})["sha256"])
+                for _ in range(max(1, int(determinism_runs)))
+            ]
+            bit_exact = all(s == self._ref_sha for s in cand_shas)
+            det_ok = len(set(cand_shas)) == 1
+            corr = CorrectnessResult(
+                ok=(bit_exact and det_ok),
+                bit_exact=bit_exact,
+                max_abs_err=0.0 if bit_exact else float("inf"),
+                max_ulp_err=0 if bit_exact else 999999,
+                deterministic_runs=len(cand_shas),
+                sha256_digests=cand_shas,
+                detail=(
+                    f"bit-exact {len(cand_shas)}x SHA-256 match"
+                    if (bit_exact and det_ok)
+                    else f"MISMATCH ref={self._ref_sha[:12]} cand={cand_shas[0][:12]}"
+                ),
+            )
+            if not corr.ok:
+                return evaluate_abba_pairs(
+                    [],
+                    min_wins=min_wins,
+                    min_gain_pct=min_gain_pct,
+                    power_mode=power_mode,
+                    correctness=corr,
+                )
+
+            # Warmup pair + strictly counter-ordered AB/BA across separate OS processes
+            self._orig_daemon.call({"cmd": "time"})
+            cand_daemon.call({"cmd": "time"})
+            pairs: list[tuple[float, float]] = []
+            for rep in range(int(reps)):
+                if rep % 2 == 0:
+                    a_us = float(self._orig_daemon.call({"cmd": "time"})["us"])
+                    b_us = float(cand_daemon.call({"cmd": "time"})["us"])
+                else:
+                    b_us = float(cand_daemon.call({"cmd": "time"})["us"])
+                    a_us = float(self._orig_daemon.call({"cmd": "time"})["us"])
+                pairs.append((a_us, b_us))
+
+            return evaluate_abba_pairs(
+                pairs,
+                min_wins=min_wins,
+                min_gain_pct=min_gain_pct,
+                power_mode=power_mode,
+                correctness=corr,
+            )
+        finally:
+            cand_daemon.close()
+            try:
+                cand_so.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def run_so_bench_daemon_loop(
+    *,
+    hash_fn: Callable[[], str],
+    time_fn: Callable[[], float],
+) -> None:
+    """Serve newline-delimited JSON-RPC requests for :class:`DualProcessSoBenchExecutor`."""
+    sys.stdout.write(json.dumps({"ready": True}) + "\n")
+    sys.stdout.flush()
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            cmd = req.get("cmd")
+            if cmd == "quit":
+                break
+            elif cmd == "hash":
+                resp: dict[str, Any] = {"sha256": str(hash_fn())}
+            elif cmd == "time":
+                resp = {"us": float(time_fn())}
+            else:
+                resp = {"error": f"unsupported cmd: {cmd!r}"}
         except Exception as exc:
             resp = {"error": f"{type(exc).__name__}: {exc}"}
         sys.stdout.write(json.dumps(resp) + "\n")

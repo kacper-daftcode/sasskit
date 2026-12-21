@@ -51,8 +51,9 @@ class TuneConfig:
     abba_min_wins: int = 13
     abba_min_gain_pct: float = 1.0
     power_mode: str = "iso-clock"
-    physics_model: str | None = None  # None | "physics" | "hybrid" (physopt TDP/DVFS triage)
+    physics_model: str | None = None  # None | "physics" | "hybrid" (built-in sasskit.physics triage)
     power_cap_w: float = 400.0
+    compose_rounds: int = 2
     warmup_us: float = 250.0
     l2_flush_mb: int = 128
     determinism_runs: int = 3
@@ -100,6 +101,63 @@ class TuneResult:
             "best_cert": self.best_cert.to_dict() if self.best_cert is not None else None,
             "candidates": [c.to_dict() for c in self.candidates],
         }
+
+
+def _candidate_mechanism_family(cid: str) -> str:
+    """Classify candidate ID into mechanism family for round-robin Gate 3 silicon diversity."""
+    low = cid.lower()
+    if "mma_interlock" in low or "mma_s11" in low or "_ef_i2" in low:
+        return "tc_interlock"
+    if low.startswith("rw_l2") or "+l2_ef" in low:
+        return "l2_policy"
+    if any(k in low for k in ("reg_rescue", "fhfma", "udp", "ldcu", "bank_parity", "pred_to_bra", "shfl_ffma_y0")):
+        return "track_i_s1"
+    if low.startswith("win_"):
+        return "stage2_window"
+    if "ra_full" in low or "ra_no_share" in low:
+        return "stage1_ra"
+    if "reuse" in low:
+        return "reuse_comp"
+    return "stage1_sched"
+
+
+def _select_diverse_silicon_pool(
+    pool: list[tuple[CandidateCert, bytes, str]],
+    max_evals: int,
+) -> list[tuple[CandidateCert, bytes, str]]:
+    """Round-robin across optimization mechanism families (preserving cost order within each)."""
+    if len(pool) <= max_evals:
+        return list(pool)
+    buckets: dict[str, list[tuple[CandidateCert, bytes, str]]] = {}
+    for item in pool:
+        fam = _candidate_mechanism_family(item[0].candidate_id)
+        buckets.setdefault(fam, []).append(item)
+    # Priority order ensures high-leverage silicon mechanisms always receive Gate 3 shots
+    fam_order = [
+        "tc_interlock",
+        "l2_policy",
+        "track_i_s1",
+        "stage1_sched",
+        "reuse_comp",
+        "stage1_ra",
+        "stage2_window",
+    ]
+    ordered_fams = [f for f in fam_order if f in buckets] + [f for f in buckets if f not in fam_order]
+    selected: list[tuple[CandidateCert, bytes, str]] = []
+    idx = 0
+    while len(selected) < max_evals:
+        added_round = False
+        for fam in ordered_fams:
+            bl = buckets[fam]
+            if idx < len(bl):
+                selected.append(bl[idx])
+                added_round = True
+                if len(selected) >= max_evals:
+                    break
+        if not added_round:
+            break
+        idx += 1
+    return selected
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -303,6 +361,28 @@ class TuneOrchestrator:
                     ("rw_l2_evict_first_wide", seed_sass, ["l2-policy:evict-first-wide"], False),
                     ("rw_shfl_ffma_y0", seed_sass, ["sm120-shfl-ffma-y0"], False),
                 ]
+                # Fast syntactic pre-checks for Track I passes (0 ms overhead when inapplicable)
+                if seed_parsed_k is not None:
+                    body_ins = seed_parsed_k.insns[: seed_parsed_k.tail]
+                    has_ldc = any(ins.base_op.upper() == "LDC" for ins in body_ins)
+                    if has_ldc:
+                        immediate_bundles.append(("rw_ldcu_offload", seed_sass, ["ldcu-offload:32"], False))
+                        if any(ins.base_op.upper() == "LDC" and ins.has_modifier("64") for ins in body_ins):
+                            immediate_bundles.append(("rw_ldcu64_offload", seed_sass, ["ldcu-offload:64"], False))
+                    if seed_parsed_k.loops or any(ins.base_op.upper() == "BRA" for ins in body_ins):
+                        if any(ins.base_op.upper() in ("IMAD", "IADD3", "IADD") for ins in body_ins):
+                            immediate_bundles.extend([
+                                ("rw_udp_offload", seed_sass, ["udp-offload:32"], False),
+                                ("rw_udp_ustride", seed_sass, ["udp-offload:ustride"], False),
+                            ])
+                        if any(
+                            ins.base_op.upper() == "IMAD" and ins.has_modifier("WIDE")
+                            for ins in body_ins
+                        ):
+                            immediate_bundles.append(("rw_bank_parity", seed_sass, ["bank-parity"], False))
+                            immediate_bundles.append(("rw_udp64_offload", seed_sass, ["udp-offload:64"], False))
+                    if any(ins.guard is not None and ins.guard.startswith(("@P", "@!P")) for ins in body_ins):
+                        immediate_bundles.append(("rw_pred_to_bra", seed_sass, ["pred-to-bra"], False))
                 has_fhfma_cand = bool(
                     seed_parsed_k is not None
                     and any(
@@ -311,6 +391,7 @@ class TuneOrchestrator:
                     )
                     and any(
                         ins.base_op.upper() in ("SHF", "LOP3", "HADD2")
+                        or (ins.base_op.upper() == "IMAD" and ins.has_modifier("SHL"))
                         for ins in seed_parsed_k.insns[: seed_parsed_k.tail]
                     )
                 )
@@ -338,6 +419,8 @@ class TuneOrchestrator:
                         immediate_bundles.extend([
                             ("rw_l2_sel_stream0_ef_i2", seed_sass, ["l2-policy:selective-stream0"], False),
                             ("rw_l2_sel_stream1_ef_i2", seed_sass, ["l2-policy:selective-stream1"], False),
+                            ("rw_l2_sel_stream0_ef_i1", seed_sass, ["l2-policy:selective-stream0"], False),
+                            ("rw_l2_sel_stream1_ef_i1", seed_sass, ["l2-policy:selective-stream1"], False),
                         ])
                 if not auto_skip_s1 and cfg.include_ra_variants:
                     immediate_bundles.append(("rw_reg_rescue", seed_sass, ["reg-rescue"], True))
@@ -379,6 +462,18 @@ class TuneOrchestrator:
                                 "mma_acc_latency": 2,
                                 "flag_rule": "alu",
                             }
+                        elif rw_id in ("rw_l2_sel_stream0_ef_i1", "rw_l2_sel_stream1_ef_i1"):
+                            rw_cfg = {
+                                "keep_barriers": True,
+                                "sync_classes": True,
+                                "sched2": True,
+                                "sched2_lat": "sm120",
+                                "sched2_memstall": "table",
+                                "sched2_lower": True,
+                                "mma_spacing": 1,
+                                "mma_acc_latency": 1,
+                                "flag_rule": "alu",
+                            }
                         elif rw_id == "rw_reg_rescue":
                             # Compacted registers invalidate old frozen SB assignments; re-schedule cleanly!
                             rw_sass = strip_control_codes(rw_sass)
@@ -405,7 +500,13 @@ class TuneOrchestrator:
                             )
                         eff_max_reg = (
                             max(cfg.max_regression_pct, 25.0)
-                            if rw_id in ("rw_reg_rescue", "rw_l2_sel_stream0_ef_i2", "rw_l2_sel_stream1_ef_i2")
+                            if rw_id in (
+                                "rw_reg_rescue",
+                                "rw_l2_sel_stream0_ef_i2",
+                                "rw_l2_sel_stream1_ef_i2",
+                                "rw_l2_sel_stream0_ef_i1",
+                                "rw_l2_sel_stream1_ef_i1",
+                            )
                             else cfg.max_regression_pct
                         )
                         cert_rw, cub_rw = funnel.evaluate_cpu_gates(
@@ -418,6 +519,24 @@ class TuneOrchestrator:
                             relocate_metadata=cfg.relocate_metadata,
                             max_regression_pct=eff_max_reg,
                         )
+                        if (not cert_rw.accepted or cub_rw is None) and rw_cfg is not None and cert_rw.text_sha256:
+                            g1_fail = next((g for g in cert_rw.gates if not g.ok and g.gate == "gate1_legality"), None)
+                            if g1_fail is not None and g1_fail.metrics.get("rd8_p0_regressions"):
+                                from sasskit.tune.portfolio import _repair_rd8_p0_ctrl_words
+
+                                bad_frz = funnel.get_cached_frozen_sass(cert_rw.text_sha256)
+                                rep_s = _repair_rd8_p0_ctrl_words(bad_frz, arch, kernel_name) if bad_frz else None
+                                if rep_s is not None:
+                                    cert_rw, cub_rw = funnel.evaluate_cpu_gates(
+                                        rep_s,
+                                        config=None,
+                                        candidate_id=rw_id,
+                                        standalone=cfg.standalone,
+                                        allow_regcount_change=cfg.allow_regcount_change or allow_rc,
+                                        allow_stale_metadata=cfg.allow_stale_metadata,
+                                        relocate_metadata=cfg.relocate_metadata,
+                                        max_regression_pct=eff_max_reg,
+                                    )
                         if cert_rw.accepted and cub_rw is not None:
                             frozen_rw = funnel.get_cached_frozen_sass(cert_rw.text_sha256) or rw_sass
                             out_items.append((cert_rw, cub_rw, frozen_rw))
@@ -477,6 +596,75 @@ class TuneOrchestrator:
                         ])
                     for item in all_bundles:
                         pool.extend(_eval_rw_bundle(item))
+
+                # Round 2 Compositional Synthesis: compose top diverse Stage 1 / 1b winners
+                # with complementary Track I / S1 passes (e.g. udp-offload + bank-parity + reuse-inject)
+                if cfg.compose_rounds >= 2 and pool:
+                    r1_ranked = sorted(
+                        pool,
+                        key=lambda it: (
+                            it[0].cost_cand if it[0].cost_cand is not None else float("inf"),
+                            it[0].candidate_id,
+                        ),
+                    )
+                    parents = r1_ranked[:3]
+                    r2_bundles: list[tuple[str, str, bytes, list[str]]] = []
+                    for p_cert, p_cubin, p_sass in parents:
+                        pid = p_cert.candidate_id
+                        if "reuse" not in pid:
+                            r2_bundles.append((f"{pid}+reuse", p_sass, p_cubin, ["reuse-inject"]))
+                        if "bank_parity" not in pid and "IMAD.WIDE" in p_sass:
+                            r2_bundles.append((f"{pid}+bank_parity", p_sass, p_cubin, ["bank-parity"]))
+                        if "ldcu" not in pid and "LDC " in p_sass:
+                            r2_bundles.append((f"{pid}+ldcu", p_sass, p_cubin, ["ldcu-offload:32"]))
+                        if "l2_" not in pid and not pid.startswith("rw_l2"):
+                            r2_bundles.append((f"{pid}+l2_ef", p_sass, p_cubin, ["l2-policy:evict-first"]))
+
+                    def _eval_r2(
+                        item: tuple[str, str, bytes, list[str]],
+                    ) -> list[tuple[CandidateCert, bytes, str]]:
+                        r2_id, p_sass, p_cub, plist = item
+                        out_r2: list[tuple[CandidateCert, bytes, str]] = []
+                        try:
+                            rpipe_r2 = RewritePipeline(bridge=self.bridge)
+                            rres = rpipe_r2.run(
+                                p_sass,
+                                plist,
+                                arch=arch,
+                                kernel_name=kernel_name,
+                                plan=audit_plan,
+                                verify=False,
+                            )
+                            if rres.final_sass != p_sass and any(r.applied for r in rres.pass_results):
+                                cert_r2, cub_r2 = funnel.evaluate_cpu_gates(
+                                    rres.final_sass,
+                                    config=None,
+                                    candidate_id=r2_id,
+                                    standalone=cfg.standalone,
+                                    allow_regcount_change=False,
+                                    allow_stale_metadata=cfg.allow_stale_metadata,
+                                    relocate_metadata=cfg.relocate_metadata,
+                                    max_regression_pct=cfg.max_regression_pct,
+                                    template_override=p_cub,
+                                )
+                                if cert_r2.accepted and cub_r2 is not None:
+                                    out_r2.append((
+                                        cert_r2,
+                                        cub_r2,
+                                        funnel.get_cached_frozen_sass(cert_r2.text_sha256) or rres.final_sass,
+                                    ))
+                        except Exception:
+                            pass
+                        return out_r2
+
+                    if r2_bundles:
+                        if rw_workers > 1:
+                            with ThreadPoolExecutor(max_workers=rw_workers) as r2_exec:
+                                for res_list in r2_exec.map(_eval_r2, r2_bundles):
+                                    pool.extend(res_list)
+                        else:
+                            for it_r2 in r2_bundles:
+                                pool.extend(_eval_r2(it_r2))
             except Exception:
                 pass
 
@@ -552,7 +740,8 @@ class TuneOrchestrator:
 
         if cfg.run_silicon and self.executor is not None and pool:
             best_gain = -1e9
-            for cert, cbytes, csass in pool[: max(1, int(cfg.max_silicon_evals))]:
+            silicon_queue = _select_diverse_silicon_pool(pool, max(1, int(cfg.max_silicon_evals)))
+            for cert, cbytes, csass in silicon_queue:
                 if (time.perf_counter() - t0) >= cfg.time_budget_s and silicon_evals > 0:
                     break
                 g3, abba = funnel.gate3_silicon(

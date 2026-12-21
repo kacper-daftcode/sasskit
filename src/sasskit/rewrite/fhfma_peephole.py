@@ -66,9 +66,14 @@ def _parse_unpack(ins: SassInsn) -> tuple[str, int, int, str] | None:
     bop = ins.base_op.upper()
     ops = [t.strip() for t in ins.operands]
 
-    # 1. BF16 low-half unpack: SHF.L.U32 Rt, Rsrc, 0x10, RZ
+    # 1. BF16 low-half unpack: SHF.L.U32 Rt, Rsrc, 0x10, RZ  OR  ptxas 13.3 B300 IMAD.SHL.U32 Rt, Rsrc, 0x10000, RZ
     if bop == "SHF" and ins.has_modifier("L") and len(ops) == 4:
         if ops[2].lower() in ("0x10", "16") and ops[3].upper() == "RZ":
+            src_r = _plain_gpr(ops[1])
+            if src_r is not None:
+                return ("bf16", dst_r, src_r, "")
+    if bop == "IMAD" and ins.has_modifier("SHL") and len(ops) == 4:
+        if ops[2].lower() in ("0x10000", "65536") and ops[3].upper() == "RZ":
             src_r = _plain_gpr(ops[1])
             if src_r is not None:
                 return ("bf16", dst_r, src_r, "")
@@ -114,7 +119,11 @@ class FhfmaPeepholePass:
 
         # Fast pre-check before computing full CFG GPR liveness
         has_ffma = any(ins.base_op.upper() == "FFMA" and ins.guard is None for ins in kernel.insns)
-        has_unpack = any(ins.base_op.upper() in ("SHF", "LOP3", "HADD2") for ins in kernel.insns)
+        has_unpack = any(
+            ins.base_op.upper() in ("SHF", "LOP3", "HADD2")
+            or (ins.base_op.upper() == "IMAD" and ins.has_modifier("SHL"))
+            for ins in kernel.insns
+        )
         if not (has_ffma and has_unpack):
             return []
 

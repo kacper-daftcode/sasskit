@@ -506,9 +506,10 @@ class L2PolicyPass:
                 )
             ]
 
-        # P0b: In-place NOP slot scavenging in prologue (0 instruction-count change, 0 offset shift!)
+        # P0b: In-place NOP slot scavenging in prologue OR preheader before first target load (0 offset shift!)
         label_idxs = set(kernel.labels.values())
         scavenged_slots: list[int] = []
+        # 1. Scan leading prologue NOPs
         for idx in range(0, min(len(kernel.insns), 8)):
             ins = kernel.insns[idx]
             if idx in replacements:
@@ -528,6 +529,36 @@ class L2PolicyPass:
                     break
             else:
                 break
+
+        # 2. If prologue has no NOPs, scan contiguous preheader NOPs immediately preceding first target load/loop header
+        if len(scavenged_slots) < len(prologue_insns):
+            first_target = min(s.insn_idx for s in sites)
+            # Also check loop header containing first_target
+            anchor_idx = first_target
+            for lp in kernel.loops:
+                if lp.start <= first_target < lp.end:
+                    anchor_idx = min(anchor_idx, lp.start)
+            pre_slots: list[int] = []
+            for idx in range(anchor_idx - 1, -1, -1):
+                ins = kernel.insns[idx]
+                if idx in replacements or idx in label_idxs or ins.label_before:
+                    break
+                if (
+                    ins.base_op.upper() == "NOP"
+                    and ins.guard is None
+                    and (
+                        ins.ctrl is None
+                        or (ins.ctrl.wait_mask == 0 and ins.ctrl.read_bar is None and ins.ctrl.write_bar is None)
+                    )
+                ):
+                    pre_slots.append(idx)
+                    if len(pre_slots) == len(prologue_insns):
+                        break
+                else:
+                    break
+            if len(pre_slots) == len(prologue_insns):
+                pre_slots.reverse()
+                scavenged_slots = pre_slots
 
         if len(scavenged_slots) == len(prologue_insns):
             for slot_idx, pline in zip(scavenged_slots, prologue_insns):

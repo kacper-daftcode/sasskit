@@ -763,6 +763,78 @@ def _apply_ra_variant(
     return None
 
 
+def _repair_rd8_p0_ctrl_words(frozen_sass: str, arch: str, kernel_name: str) -> str | None:
+    """Deterministically repair post-scheduler RD8 P0 control-word hazards (R2UR Y=0/floor, DEPBAR S>=4, Wx:Y:S01).
+
+    Applied ONLY to freshly scheduled frozen SASS that tripped ``COM-014`` in Gate 1, and
+    the repaired output MUST re-pass the full fail-closed Gate 0 + Gate 1 oracle.
+    """
+    from dataclasses import replace as _dc_replace
+
+    from sasskit.audit.engine import AuditContext
+    from sasskit.audit.rules_common import rule_com_014_scoreboard_arm_and_depbar
+    from sasskit.ir.model import parse_frozen_sass
+    from sasskit.rewrite.pipeline import locate_insn_lines, replace_insn_ctrl
+
+    ks = parse_frozen_sass(frozen_sass, arch=arch)
+    target = next((k for k in ks if k.name == kernel_name), ks[0] if ks else None)
+    if target is None or not target.insns:
+        return None
+
+    findings = rule_com_014_scoreboard_arm_and_depbar(AuditContext(kernel=target, arch=arch, laws={}))
+    if not findings:
+        return None
+
+    lines = frozen_sass.splitlines()
+    had_nl = frozen_sass.endswith("\n")
+    insn_lines = locate_insn_lines(frozen_sass)
+    if len(insn_lines) < len(target.insns):
+        return None
+
+    changed = False
+    for f in findings:
+        kind = str(f.metadata.get("kind", ""))
+        if kind == "r2ur_stall_hazard":
+            for h in f.metadata.get("hazards", ()):
+                idx = int(h["r2ur_idx"])
+                if not (0 <= idx < len(target.insns)):
+                    continue
+                ins = target.insns[idx]
+                if ins.ctrl is None:
+                    continue
+                need_add = max(0, int(h.get("required_cycles", 12)) - int(h.get("have_cycles", 0)))
+                new_st = min(15, ins.ctrl.stall + need_add)
+                req_y0 = bool(h.get("require_y0", False)) or new_st >= 12
+                new_y = False if req_y0 else ins.ctrl.yield_flag
+                if new_st != ins.ctrl.stall or new_y != ins.ctrl.yield_flag:
+                    new_ctrl = _dc_replace(ins.ctrl, stall=new_st, yield_flag=new_y)
+                    lines[insn_lines[idx]] = replace_insn_ctrl(lines[insn_lines[idx]], new_ctrl)
+                    changed = True
+        elif kind == "depbar_stall_lt4":
+            for idx in f.insn_indices:
+                if not (0 <= idx < len(target.insns)):
+                    continue
+                ins = target.insns[idx]
+                if ins.ctrl is not None and ins.ctrl.stall < 4:
+                    new_ctrl = _dc_replace(ins.ctrl, stall=4)
+                    lines[insn_lines[idx]] = replace_insn_ctrl(lines[insn_lines[idx]], new_ctrl)
+                    changed = True
+        elif kind == "wx_y_s01_to_bx":
+            for idx in f.insn_indices:
+                if not (0 <= idx < len(target.insns)):
+                    continue
+                ins = target.insns[idx]
+                if ins.ctrl is not None and ins.ctrl.yield_flag and ins.ctrl.stall == 1:
+                    # RD8 Front T C8 certified cure: [Wx:-:S01] (100% pass, 0 extra stalls)
+                    new_ctrl = _dc_replace(ins.ctrl, yield_flag=False)
+                    lines[insn_lines[idx]] = replace_insn_ctrl(lines[insn_lines[idx]], new_ctrl)
+                    changed = True
+
+    if not changed:
+        return None
+    return "\n".join(lines) + ("\n" if had_nl else "")
+
+
 def run_portfolio_search(
     funnel: CertificationFunnel,
     seed_sass: str,
@@ -845,14 +917,41 @@ def run_portfolio_search(
         )
         if not cert.accepted or cubin_bytes is None:
             failed = next((g for g in cert.gates if not g.ok), None)
-            if failed is not None:
-                return None, (
-                    entry.name,
-                    failed.gate,
-                    failed.detail,
-                    bool(failed.metrics.get("opaque_raw_barrier_change", False)),
-                )
-            return None, (entry.name, "unknown", "candidate rejected", False)
+            # If cubit's scheduler passed Gate 0 + legality_diff but tripped RD8 P0 COM-014
+            # (e.g. R2UR Y=1 instead of Y=0 on Stage-0 consumer), repair deterministically
+            # and re-verify through the full fail-closed Gate 0 + Gate 1 oracle!
+            if (
+                failed is not None
+                and failed.gate == "gate1_legality"
+                and failed.metrics.get("rd8_p0_regressions")
+                and cert.text_sha256
+            ):
+                bad_frozen = funnel.get_cached_frozen_sass(cert.text_sha256)
+                if bad_frozen:
+                    repaired = _repair_rd8_p0_ctrl_words(bad_frozen, canon, funnel.kernel_name)
+                    if repaired is not None:
+                        cert2, cubin2 = funnel.evaluate_cpu_gates(
+                            repaired,
+                            config=None,
+                            candidate_id=entry.name,
+                            allow_regcount_change=allow_reg,
+                            allow_stale_metadata=allow_stale_metadata,
+                            standalone=standalone,
+                            max_regression_pct=max_regression_pct,
+                            deduplicate=True,
+                        )
+                        if cert2.accepted and cubin2 is not None:
+                            cert, cubin_bytes, cand_sass = cert2, cubin2, repaired
+                            failed = None
+            if not cert.accepted or cubin_bytes is None:
+                if failed is not None:
+                    return None, (
+                        entry.name,
+                        failed.gate,
+                        failed.detail,
+                        bool(failed.metrics.get("opaque_raw_barrier_change", False)),
+                    )
+                return None, (entry.name, "unknown", "candidate rejected", False)
 
         # Defense-in-depth fail-closed check for kernels containing opaque __raw__ words
         if has_opaque_raw:

@@ -45,6 +45,10 @@ compression = [
 forge = [
     "anthropic>=0.30",
 ]
+lab = [
+    "numpy>=1.26",
+    "nvidia-ml-py",
+]
 dev = [
     "pytest>=8.0",
     "pytest-cov",
