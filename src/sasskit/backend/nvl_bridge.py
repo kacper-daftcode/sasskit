@@ -386,8 +386,11 @@ def find_nvl_verify_bin(explicit: str | Path | None = None) -> Path:
     ])
 
     for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
+        except OSError:
+            continue
 
     tried = ", ".join(str(p) for p in candidates)
     raise NvlVerifyError(
@@ -417,9 +420,12 @@ def default_verify_tables(
         for d in table_dirs:
             for fname in ("sm103a.json.gz", "sm103a.json"):
                 cand = d / fname
-                if cand.is_file():
-                    resolved_isa = cand
-                    break
+                try:
+                    if cand.is_file():
+                        resolved_isa = cand
+                        break
+                except OSError:
+                    continue
             if resolved_isa is not None:
                 break
 
@@ -427,9 +433,12 @@ def default_verify_tables(
     if resolved_dep is None:
         for d in table_dirs:
             cand = d / "dep_latency_sm103a.json"
-            if cand.is_file():
-                resolved_dep = cand
-                break
+            try:
+                if cand.is_file():
+                    resolved_dep = cand
+                    break
+            except OSError:
+                continue
 
     if resolved_isa is None or not resolved_isa.is_file():
         raise NvlVerifyError(

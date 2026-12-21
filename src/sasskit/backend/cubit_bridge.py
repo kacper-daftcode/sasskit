@@ -76,6 +76,27 @@ def table_spec_for_arch(arch: str) -> str:
     return canon
 
 
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_exec_file(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
 def _candidate_table_dirs(module: Any | None = None) -> list[Path]:
     """Locate candidate directories containing ``dep_latency_*.json`` and ``cost_*.json``."""
     dirs: list[Path] = []
@@ -176,7 +197,7 @@ class CubitBridge:
             repo_root.parent / "cubit" / "target" / "release" / "cubit",
             Path("/root/workspace/cubit/target/release/cubit"),
         ):
-            if cand.is_file() and os.access(cand, os.X_OK):
+            if _safe_is_exec_file(cand):
                 return str(cand)
         return None
 
@@ -494,11 +515,11 @@ class CubitBridge:
             specs.append("sm103a")
 
         for directory in _candidate_table_dirs(self._mod):
-            if not directory.is_dir():
+            if not _safe_is_dir(directory):
                 continue
             for sp in specs:
                 cand = directory / f"{kind}_{sp}.json"
-                if cand.is_file():
+                if _safe_is_file(cand):
                     return cand
         return None
 

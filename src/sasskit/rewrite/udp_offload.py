@@ -71,12 +71,12 @@ def _load_dep_tables(arch: str) -> tuple[dict[tuple[str, str], int], dict[tuple[
     candidates = [d / fname for d in _candidate_table_dirs(module=None)]
     raw: dict[str, Any] = {}
     for p in candidates:
-        if p.is_file():
-            try:
+        try:
+            if p.is_file():
                 raw = json.loads(p.read_text(encoding="utf-8"))
                 break
-            except Exception:
-                pass
+        except Exception:
+            pass
     defs = raw.get("defaults", {})
     default_uniform = int(defs.get("uniform", 13))
     cells: dict[tuple[str, str], int] = {}

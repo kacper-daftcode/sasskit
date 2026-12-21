@@ -65,21 +65,30 @@ def _find_mercury_so(explicit: str | Path | None = None) -> Path | None:
         Path("/root/mercury/mercury.so"),
     ]
     for cand in candidates:
-        if cand.is_file():
-            return cand
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
     return None
 
 
 def _find_ptxas(explicit: str | Path | None = None) -> Path | None:
     if explicit is not None:
         p = Path(explicit)
-        return p if (p.is_file() and os.access(p, os.X_OK)) else None
+        try:
+            return p if (p.is_file() and os.access(p, os.X_OK)) else None
+        except OSError:
+            return None
 
     env_val = os.environ.get("PTXAS_BIN")
     if env_val:
         p = Path(env_val)
-        if p.is_file() and os.access(p, os.X_OK):
-            return p
+        try:
+            if p.is_file() and os.access(p, os.X_OK):
+                return p
+        except OSError:
+            pass
 
     on_path = shutil.which("ptxas")
     if on_path:
@@ -92,8 +101,11 @@ def _find_ptxas(explicit: str | Path | None = None) -> Path | None:
         Path("/usr/local/lib/python3.12/dist-packages/torch/bin/ptxas"),
     ]
     for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
+        except OSError:
+            continue
     return None
 
 
@@ -162,16 +174,6 @@ class MercuryBridge:
         if canon in ("auto", "unknown"):
             canon = "sm_120"
 
-        if self.ptxas_bin is None:
-            return MercurySeedResult(
-                name=name,
-                arch=canon,
-                ok=False,
-                knobs=dict(knobs or {}),
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                detail="ptxas binary not found on host",
-            )
-
         if require_mercury and self.mercury_so is None:
             return MercurySeedResult(
                 name=name,
@@ -180,6 +182,16 @@ class MercuryBridge:
                 knobs=dict(knobs or {}),
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                 detail="mercury.so not found (set MERCURY_SO or install sibling mercury repo)",
+            )
+
+        if self.ptxas_bin is None:
+            return MercurySeedResult(
+                name=name,
+                arch=canon,
+                ok=False,
+                knobs=dict(knobs or {}),
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                detail="ptxas binary not found on host",
             )
 
         with tempfile.TemporaryDirectory(prefix="sasskit_mercury_") as tmpdir:

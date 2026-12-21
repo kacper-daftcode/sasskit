@@ -296,8 +296,11 @@ def _find_cubit_cli(bridge: CubitBridge) -> str | None:
         repo_root.parent / "cubit" / "target" / "release" / "cubit",
         Path("/root/workspace/cubit/target/release/cubit"),
     ):
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        except OSError:
+            continue
     return None
 
 
