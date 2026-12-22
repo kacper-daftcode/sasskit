@@ -1,4 +1,4 @@
-"""SM120 (GB202 / RTX 5090 / PRO 6000) silicon-law audit rules S120-001 through S120-007."""
+"""SM120 (GB202 / RTX 5090 / PRO 6000) silicon-law audit rules S120-001 through S120-010 (RD1-RD12)."""
 
 from __future__ import annotations
 
@@ -453,18 +453,24 @@ def rule_s120_004_hmma_yield_polarization(ctx: AuditContext) -> list[AuditFindin
 
 
 def rule_s120_005_icache_cliff(ctx: AuditContext) -> list[AuditFinding]:
-    """S120-005: L1 I-Cache Cliff (hot loop body > 128 KB / 8,192 instructions, #003)."""
+    """S120-005: `L0 I$` (`4,336 B - PC%128`), `PC % 128` (`0x60/0x70`) Crossing & `L1/L1.5` I-Cache Cliff (#003, RD11, RD12)."""
     k = ctx.kernel
     if not k.loops:
         return []
 
     cfg = ctx.laws.get("s120_005", {})
     cliff_bytes = int(cfg.get("icache_cliff_bytes", 131072))
+    l0_base_bytes = int(cfg.get("icache_l0_bytes", 4336))
     insn_bytes = int(cfg.get("insn_size_bytes", 16))
+    crossing_offsets = {int(x) for x in cfg.get("pc128_crossing_offsets", [0x60, 0x70])}
 
     findings: list[AuditFinding] = []
     for lp in k.loops:
         body_bytes = len(lp.body_insns) * insn_bytes
+        header_pc = k.insns[lp.header].addr if 0 <= lp.header < len(k.insns) else lp.header * insn_bytes
+        pc_mod = header_pc % 128
+        l0_limit = max(128, l0_base_bytes - pc_mod)
+
         if body_bytes > cliff_bytes:
             findings.append(
                 AuditFinding(
@@ -474,25 +480,105 @@ def rule_s120_005_icache_cliff(ctx: AuditContext) -> list[AuditFinding]:
                     kernel=k.name,
                     window=(lp.start, lp.end),
                     insn_indices=[lp.header],
-                    title="SM120 L1 I-Cache Cliff (Loop > 128 KB)",
+                    title="SM120 L1/L1.5 I-Cache Cliff (Loop > 128 KB)",
                     detail=(
                         f"Hot loop [{lp.start}, {lp.end}) spans {len(lp.body_insns)} instructions "
-                        f"({body_bytes:,} bytes > {cliff_bytes:,} byte L1 I-cache cliff, Note #003)."
+                        f"({body_bytes:,} bytes > {cliff_bytes:,} byte L1.5 I-cache cliff, Note #003)."
                     ),
                     estimated_impact="-4%..+10% fetch throughput",
                     recommended_pass=None,
                     metadata={
+                        "kind": "l15_icache_cliff",
                         "loop_insns": len(lp.body_insns),
                         "loop_bytes": body_bytes,
                         "cliff_bytes": cliff_bytes,
                     },
                 )
             )
+        elif body_bytes > l0_limit:
+            l1_tpc = int(cfg.get("icache_l1_tpc_bytes", 65536))
+            over_l1 = body_bytes > l1_tpc
+            findings.append(
+                AuditFinding(
+                    rule_id="S120-005",
+                    severity="medium" if over_l1 else "low",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(lp.start, lp.end),
+                    insn_indices=[lp.header],
+                    title=(
+                        "SM120 64 KB/TPC L1 I-Cache Exceeded"
+                        if over_l1
+                        else "SM120 4 KiB L0 I-Cache Spill Boundary Exceeded"
+                    ),
+                    detail=(
+                        f"Hot loop [{lp.start}, {lp.end}) spans {len(lp.body_insns)} instructions "
+                        f"({body_bytes:,} B > SM120 L0+I-Buffer limit {l0_limit:,} B = "
+                        f"{l0_base_bytes} - (PC%128={pc_mod:#x}), RD11 BB-SM120-2.1b; 64 KB/TPC L1)."
+                    ),
+                    estimated_impact="L0 -> L1 I-cache refill overhead",
+                    recommended_pass=None,
+                    metadata={
+                        "kind": "l1_tpc_icache_exceeded" if over_l1 else "l0_icache_spill",
+                        "loop_insns": len(lp.body_insns),
+                        "loop_bytes": body_bytes,
+                        "l0_limit_bytes": l0_limit,
+                        "header_pc_mod_128": pc_mod,
+                    },
+                )
+            )
+
+        # RD11 BB-SM120-2.2 + RD12 GG-P3A: PC % 128 in {0x60, 0x70} crossing loop header
+        # Only flag high-IPC non-RAW-stalled loops (blindly aligning RAW-stalled loops regresses -5.96%!)
+        if pc_mod in crossing_offsets and (pc_mod + body_bytes) > 128 and len(lp.body_insns) >= 2:
+            r_head = (128 - pc_mod) // insn_bytes
+            head_insns = [k.insns[lp.body_insns[j]] for j in range(min(r_head, len(lp.body_insns)))]
+            frozen_body = [
+                k.insns[i]
+                for i in lp.body_insns
+                if k.insns[i].ctrl is not None and k.insns[i].base_op.upper() not in ("BRA", "ISETP")
+            ]
+            if frozen_body and all(x.ctrl is not None for x in head_insns):
+                mean_st = sum(x.ctrl.stall for x in frozen_body if x.ctrl is not None) / len(frozen_body)
+                head_st_sum = sum(x.ctrl.stall for x in head_insns if x.ctrl is not None)
+                w1_pen = max(0, 3 - head_st_sum)
+                # Skip RAW-stalled loops (mean_st > 2.5 -> -5.96% regression if blindly padded, RD12 P3A)
+                if mean_st <= 2.5 and (w1_pen > 0 or len(lp.body_insns) <= 16):
+                    findings.append(
+                        AuditFinding(
+                            rule_id="S120-005",
+                            severity="medium",
+                            arch=ctx.arch,
+                            kernel=k.name,
+                            window=(lp.start, lp.end),
+                            insn_indices=[lp.header],
+                            title=f"SM120 High-IPC Loop Header Crossing at PC % 128 == {pc_mod:#x}",
+                            detail=(
+                                f"High-IPC loop [{lp.start}, {lp.end}) (mean_stall={mean_st:.2f}) starts at "
+                                f"PC % 128 == {pc_mod:#x} and crosses a 128 B fetch line after {r_head} insn(s) "
+                                f"(W=1 penalty max(0, 3 - sum(S_i)) = +{w1_pen}c/it; W=4 +13%..+50% on short "
+                                "crossing loops). Align high-IPC headers to PC % 128 == 0 or <= 0x50; NEVER "
+                                "pad RAW-stalled loops (-5.96% regression, RD11 BB-2.2, RD12 GG-P3A)."
+                            ),
+                            estimated_impact=f"+{w1_pen}c/it (W=1, up to +9.5%) / +13..50% (W=4 short loops)",
+                            recommended_pass=None,
+                            metadata={
+                                "kind": "pc128_loop_header_crossing",
+                                "header_pc_mod_128": pc_mod,
+                                "head_insns_before_cross": r_head,
+                                "w1_penalty_cy": w1_pen,
+                                "mean_body_stall": round(mean_st, 3),
+                            },
+                        )
+                    )
     return findings
 
 
+_SM120_CGGTY_VICTIM_OPS = frozenset({"SHFL", "MUFU", "HMMA", "LDS"})
+
+
 def rule_s120_006_shfl_ffma_yield_lockin(ctx: AuditContext) -> list[AuditFinding]:
-    """S120-006: Split-warp `SHFL || FFMA` greedy SMSP lock-in (`FFMA` `hi[45]=1` `Y=1`, #023)."""
+    """S120-006: Split-warp `{SHFL, MUFU, HMMA, LDS} || FFMA` greedy CGGTY lock-in (`FFMA` `hi[45]=1` `Y=1`, #023, RD11 CC-3b)."""
     k = ctx.kernel
     if not k.insns:
         return []
@@ -502,13 +588,21 @@ def rule_s120_006_shfl_ffma_yield_lockin(ctx: AuditContext) -> list[AuditFinding
     min_shfl_ops = int(cfg.get("min_shfl_ops", 1))
 
     shfl_idxs = [ins.idx for ins in k.insns if ins.base_op.upper() == "SHFL"]
-    if len(shfl_idxs) < min_shfl_ops:
+    victim_idxs = shfl_idxs or [
+        ins.idx for ins in k.insns if ins.base_op.upper() in _SM120_CGGTY_VICTIM_OPS
+    ]
+    if len(victim_idxs) < min_shfl_ops:
         return []
+    is_shfl_primary = bool(shfl_idxs)
+    victim_ops_present = sorted({k.insns[i].base_op.upper() for i in victim_idxs})
 
-    shfl_loops = {
+    victim_loops = {
         id(lp)
         for lp in k.loops
-        if any(k.insns[i].base_op.upper() == "SHFL" for i in lp.body_insns)
+        if any(
+            k.insns[i].base_op.upper() in ({"SHFL"} if is_shfl_primary else _SM120_CGGTY_VICTIM_OPS)
+            for i in lp.body_insns
+        )
     }
 
     findings: list[AuditFinding] = []
@@ -524,15 +618,23 @@ def rule_s120_006_shfl_ffma_yield_lockin(ctx: AuditContext) -> list[AuditFinding
             ]
             if len(ffma_y1) < min_ffma_y1:
                 continue
-            lp_shfl = [i for i in lp.body_insns if k.insns[i].base_op.upper() == "SHFL"]
-            other_shfl = len(shfl_idxs) - len(lp_shfl)
-            split_warp = other_shfl > 0 or bool(shfl_loops - {id(lp)})
-            if not split_warp and len(lp_shfl) < max(2, min_shfl_ops):
-                continue
-
+            target_set = {"SHFL"} if is_shfl_primary else _SM120_CGGTY_VICTIM_OPS
+            lp_victims = [i for i in lp.body_insns if k.insns[i].base_op.upper() in target_set]
+            other_victims = len(victim_idxs) - len(lp_victims)
+            split_warp = other_victims > 0 or bool(victim_loops - {id(lp)})
             s1_cnt = sum(
                 1 for i in ffma_y1 if k.insns[i].ctrl is not None and k.insns[i].ctrl.stall <= 2
             )
+            if is_shfl_primary:
+                if not split_warp and len(lp_victims) < max(2, min_shfl_ops):
+                    continue
+            else:
+                # For generalized MUFU/HMMA/LDS co-resident CGGTY starvation (RD11 CC-SM120-3b),
+                # require genuine split-warp greedy S<=2 FFMA loops to avoid false positives on fused loops.
+                if not split_warp or s1_cnt < min_ffma_y1:
+                    continue
+
+            co_label = "SHFL" if is_shfl_primary else "/".join(victim_ops_present)
             findings.append(
                 AuditFinding(
                     rule_id="S120-006",
@@ -541,64 +643,67 @@ def rule_s120_006_shfl_ffma_yield_lockin(ctx: AuditContext) -> list[AuditFinding
                     kernel=k.name,
                     window=(lp.start, lp.end),
                     insn_indices=ffma_y1,
-                    title="SM120 SHFL || FFMA Greedy Lock-In (FFMA hi[45]=1 NO-YIELD)",
+                    title=f"SM120 {co_label} || FFMA Greedy CGGTY Lock-In (FFMA hi[45]=1 NO-YIELD)",
                     detail=(
                         f"{len(ffma_y1)} vector FFMA instruction(s) ({s1_cnt} at stall<=2) in loop "
                         f"[{lp.start}, {lp.end}) carry hi[45]=1 (Y=1 / NO-YIELD) alongside "
-                        f"{len(shfl_idxs)} co-resident SHFL collective op(s). On SM120, greedy "
-                        "NO-YIELD FFMA warps monopolize the SMSP issue slot and starve SHFL warps "
-                        "(16w eta=1.00); clearing bit 45 (yield=0) recovers eta=1.86-1.92 "
-                        "(-45.9%..-47.8% wall time in W>=8 split-warp context; note RD8 Front T C9 "
-                        "[Y=0, S01] enforces a 2.000c per-warp floor that regresses solo FFMA -50% "
-                        "at W<=4 and interleaved FFMA||UDP -15..-35%, Notes #023, #028)."
+                        f"{len(victim_idxs)} co-resident {co_label} op(s). On SM120 (Notes #023, #028, "
+                        "RD11 CC-SM120-3b), greedy NO-YIELD FFMA warps (CGGTY bit 109=1, stall=1) "
+                        "monopolize the SMSP issue slot and 100%-starve co-resident SHFL/MUFU/HMMA/LDS "
+                        "warps; clearing bit 45 (yield=0) recovers eta=1.86-1.92 / 96.1% MUFU rate "
+                        "(-45.9%..-47.8% wall time in W>=8 split-warp context; note [Y=0, S01] enforces "
+                        "a 2.000c floor that regresses solo FFMA -50% at W<=4 and FFMA||UDP -15..-35%)."
                     ),
-                    estimated_impact="-45.9%..-47.8% wall time (eta 1.00 -> 1.86-1.92)",
+                    estimated_impact="-45.9%..-47.8% wall time (eta 1.00 -> 1.86-1.92; 96.1% MUFU rate)",
                     recommended_pass="rewrite:sm120-shfl-ffma-y0",
                     metadata={
                         "ffma_y1_count": len(ffma_y1),
                         "ffma_y1_low_stall_count": s1_cnt,
                         "shfl_count": len(shfl_idxs),
+                        "victim_ops": victim_ops_present,
+                        "victim_count": len(victim_idxs),
                         "split_warp": split_warp,
                     },
                 )
             )
     else:
         # Loop-free split-warp CTA with separate SHFL and FFMA blocks
-        ffma_y1 = [
-            ins.idx
-            for ins in k.insns
-            if ins.base_op.upper() == "FFMA"
-            and ins.ctrl is not None
-            and ins.ctrl.yield_flag
-        ]
-        if len(ffma_y1) >= min_ffma_y1:
-            shfl_blks = {b.id for i in shfl_idxs if (b := k.block_of(i)) is not None}
-            ffma_blks = {b.id for i in ffma_y1 if (b := k.block_of(i)) is not None}
-            split_warp = bool(shfl_blks - ffma_blks) or bool(ffma_blks - shfl_blks)
-            if split_warp:
-                findings.append(
-                    AuditFinding(
-                        rule_id="S120-006",
-                        severity="medium",
-                        arch=ctx.arch,
-                        kernel=k.name,
-                        window=(ffma_y1[0], ffma_y1[-1] + 1),
-                        insn_indices=ffma_y1,
-                        title="SM120 SHFL || FFMA Greedy Lock-In (FFMA hi[45]=1 NO-YIELD)",
-                        detail=(
-                            f"{len(ffma_y1)} vector FFMA instruction(s) carry hi[45]=1 (Y=1 / NO-YIELD) "
-                            f"alongside {len(shfl_idxs)} co-resident SHFL op(s) in separate block(s). "
-                            "Clearing bit 45 (yield=0) eliminates SM120 SMSP lock-in (-45.9% wall, Note #023)."
-                        ),
-                        estimated_impact="-45.9%..-47.8% wall time (eta 1.00 -> 1.86-1.92)",
-                        recommended_pass="rewrite:sm120-shfl-ffma-y0",
-                        metadata={
-                            "ffma_y1_count": len(ffma_y1),
-                            "shfl_count": len(shfl_idxs),
-                            "split_warp": True,
-                        },
+        if is_shfl_primary:
+            ffma_y1 = [
+                ins.idx
+                for ins in k.insns
+                if ins.base_op.upper() == "FFMA"
+                and ins.ctrl is not None
+                and ins.ctrl.yield_flag
+            ]
+            if len(ffma_y1) >= min_ffma_y1:
+                shfl_blks = {b.id for i in shfl_idxs if (b := k.block_of(i)) is not None}
+                ffma_blks = {b.id for i in ffma_y1 if (b := k.block_of(i)) is not None}
+                split_warp = bool(shfl_blks - ffma_blks) or bool(ffma_blks - shfl_blks)
+                if split_warp:
+                    findings.append(
+                        AuditFinding(
+                            rule_id="S120-006",
+                            severity="medium",
+                            arch=ctx.arch,
+                            kernel=k.name,
+                            window=(ffma_y1[0], ffma_y1[-1] + 1),
+                            insn_indices=ffma_y1,
+                            title="SM120 SHFL || FFMA Greedy Lock-In (FFMA hi[45]=1 NO-YIELD)",
+                            detail=(
+                                f"{len(ffma_y1)} vector FFMA instruction(s) carry hi[45]=1 (Y=1 / NO-YIELD) "
+                                f"alongside {len(shfl_idxs)} co-resident SHFL op(s) in separate block(s). "
+                                "Clearing bit 45 (yield=0) eliminates SM120 SMSP lock-in (-45.9% wall, Note #023)."
+                            ),
+                            estimated_impact="-45.9%..-47.8% wall time (eta 1.00 -> 1.86-1.92)",
+                            recommended_pass="rewrite:sm120-shfl-ffma-y0",
+                            metadata={
+                                "ffma_y1_count": len(ffma_y1),
+                                "shfl_count": len(shfl_idxs),
+                                "split_warp": True,
+                            },
+                        )
                     )
-                )
 
     return findings
 
@@ -662,6 +767,432 @@ def rule_s120_007_stg_cs_ef_gddr7_spill(ctx: AuditContext) -> list[AuditFinding]
     ]
 
 
+_SM120_TRAP715_OPS = frozenset({
+    "UTCATOMSWS", "CREDUX", "VIADDMNMX", "FMNMX3", "FFMA2",
+})
+_SMEM_IMM_OFFSET_RE = re.compile(r"\[\s*[^\]]*?(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))\s*\]")
+_SMEM_ABS_OFFSET_RE = re.compile(r"\[\s*(0x[0-9a-fA-F]+|\d+)\s*\]")
+_SMEM_REG_RE = re.compile(r"\b(U?R\d+)\b")
+
+
+def _extract_static_smem_offsets(
+    k: Any,
+    insns_list: list[SassInsn],
+) -> list[int]:
+    """Resolve static byte offsets for SMEM operands (from `[base+imm]`, `[imm]`, or `MOV`/`UMOV` consts)."""
+    consts: dict[str, int] = {}
+    for ins in k.insns:
+        if ins.guard == "@!PT":
+            continue
+        op = ins.base_op.upper()
+        if op in ("MOV", "UMOV") and len(ins.operands) >= 2:
+            dst = ins.operands[0].strip().upper()
+            src = ins.operands[1].strip()
+            if src.upper() in ("RZ", "URZ"):
+                consts[dst] = 0
+            else:
+                try:
+                    consts[dst] = int(src, 0) & 0xFFFFFFFF
+                except ValueError:
+                    consts.pop(dst, None)
+        else:
+            for r in ins.dst_gprs():
+                consts.pop(f"R{r}", None)
+            for u in ins.dst_ugprs():
+                consts.pop(f"UR{u}", None)
+
+    offsets: list[int] = []
+    for ins in insns_list:
+        for op in ins.operands:
+            s = op.strip()
+            if "[" not in s or s.lower().startswith(("c[", "desc[", "gdesc[", "idesc[", "tmem[")):
+                continue
+            m_abs = _SMEM_ABS_OFFSET_RE.search(s)
+            if m_abs:
+                offsets.append(int(m_abs.group(1), 0))
+                break
+            imm = 0
+            m_off = _SMEM_IMM_OFFSET_RE.search(s)
+            if m_off:
+                v = int(m_off.group(2), 0)
+                imm = -v if m_off.group(1) == "-" else v
+            regs = _SMEM_REG_RE.findall(s)
+            if regs and all(r.upper() in consts for r in regs):
+                base_v = sum(consts[r.upper()] for r in regs)
+                offsets.append(max(0, base_v + imm))
+                break
+            if m_off and imm >= 0:
+                offsets.append(imm)
+                break
+    return offsets
+
+
+def rule_s120_008_isa_trap715_guards(ctx: AuditContext) -> list[AuditFinding]:
+    """S120-008: P0 SM120 ISA Trap 715 & `MUFU.*.BF16x2` Silent-Alias Guards (RD10 Y1/X5, RD11 CC2b)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    ufh_ftz_idxs: list[int] = []
+    uf2fp_bad_sites: list[dict[str, Any]] = []
+    ufmul_inv0_idxs: list[int] = []
+    unsupported_op_sites: list[dict[str, Any]] = []
+    mufu_f16x2_idxs: list[int] = []
+    mufu_bf16x2_idxs: list[int] = []
+
+    for ins in k.insns:
+        if ins.guard == "@!PT":
+            continue
+        op = ins.base_op.upper()
+
+        # 1. UFHADD / UFHFMA with .FTZ (bit 80) or .FMZ (bit 76) -> live Trap 715!
+        if op in ("UFHADD", "UFHFMA") and (ins.has_modifier("FTZ") or ins.has_modifier("FMZ")):
+            ufh_ftz_idxs.append(ins.idx)
+
+        # 2. UF2FP unused operand non-URZ or .TF32 -> Trap 715 (F16/BF16/E4M3/E5M2 with URZ are LIVE!)
+        elif op == "UF2FP":
+            if ins.has_modifier("TF32"):
+                uf2fp_bad_sites.append({"idx": ins.idx, "opcode": ins.opcode_full, "reason": "tf32_trap715"})
+            elif ins.has_modifier("PACK_AB") and len(ins.operands) >= 4:
+                if ins.operands[3].strip().upper() != "URZ":
+                    uf2fp_bad_sites.append({
+                        "idx": ins.idx,
+                        "opcode": ins.opcode_full,
+                        "reason": f"pack_ab_urc_non_urz ({ins.operands[3].strip()})",
+                    })
+            elif ins.has_modifier("MERGE_C") and len(ins.operands) >= 2:
+                if ins.operands[1].strip().upper() != "URZ":
+                    uf2fp_bad_sites.append({
+                        "idx": ins.idx,
+                        "opcode": ins.opcode_full,
+                        "reason": f"merge_c_ura_non_urz ({ins.operands[1].strip()})",
+                    })
+
+        # 3. UFMUL with scale=0 (.INVALID0) -> Trap 715
+        elif op == "UFMUL" and (ins.has_modifier("INVALID0") or ins.has_modifier("SCALE0")):
+            ufmul_inv0_idxs.append(ins.idx)
+
+        # 4. Cross-arch unsupported opcodes on SM120 -> Trap 715 (UVIMNMX & MOV64IUR are LIVE!)
+        elif op in _SM120_TRAP715_OPS:
+            unsupported_op_sites.append({"idx": ins.idx, "opcode": ins.opcode_full})
+
+        # 5 & 6. Packed MUFU.*.F16x2 -> Trap 715; packed MUFU.*.BF16x2 -> silent FP32-scalar alias!
+        elif op == "MUFU":
+            if ins.has_modifier("F16X2"):
+                mufu_f16x2_idxs.append(ins.idx)
+            elif ins.has_modifier("BF16X2"):
+                mufu_bf16x2_idxs.append(ins.idx)
+
+    findings: list[AuditFinding] = []
+    if ufh_ftz_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="S120-008",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(ufh_ftz_idxs[0], ufh_ftz_idxs[-1] + 1),
+                insn_indices=ufh_ftz_idxs,
+                title="P0 SM120 UFHADD/UFHFMA .FTZ/.FMZ Unconditional Trap 715",
+                detail=(
+                    f"{len(ufh_ftz_idxs)} UFHADD/UFHFMA instruction(s) set .FTZ (bit 80) or .FMZ "
+                    "(bit 76). Even though nvdisasm 13.4 decodes them, live SM120 silicon throws "
+                    "CUDA_ERROR_ILLEGAL_INSTRUCTION (715); clear both bits (RD10 Y-SM120-1a)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "ufh_ftz_fmz_trap715", "count": len(ufh_ftz_idxs)},
+            )
+        )
+
+    if uf2fp_bad_sites:
+        idxs = [int(s["idx"]) for s in uf2fp_bad_sites]
+        findings.append(
+            AuditFinding(
+                rule_id="S120-008",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 SM120 UF2FP Unused-Operand Non-URZ or .TF32 Trap 715",
+                detail=(
+                    f"{len(uf2fp_bad_sites)} UF2FP instruction(s) violate SM120 decode legality "
+                    f"({uf2fp_bad_sites[0]['reason']}). On SM120, UF2FP.{{F16,BF16,E4M3,E5M2}} are live "
+                    "and bit-exact ONLY when URc==URZ on PACK_AB and URa==URZ on MERGE_C; .TF32 and "
+                    "non-URZ unused operands throw Trap 715 (RD10 Y-SM120-1c)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "uf2fp_illegal_trap715", "count": len(idxs), "sites": uf2fp_bad_sites[:32]},
+            )
+        )
+
+    if ufmul_inv0_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="S120-008",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(ufmul_inv0_idxs[0], ufmul_inv0_idxs[-1] + 1),
+                insn_indices=ufmul_inv0_idxs,
+                title="P0 SM120 UFMUL scale=0 (.INVALID0) Trap 715",
+                detail=(
+                    f"{len(ufmul_inv0_idxs)} UFMUL instruction(s) encode scale=0 (.INVALID0), "
+                    "which triggers Trap 715 on SM120 (valid scales are sc=1..7: .D8..M8, RD10 Y-SM120-1b)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "ufmul_invalid0_trap715", "count": len(ufmul_inv0_idxs)},
+            )
+        )
+
+    if unsupported_op_sites:
+        idxs = [int(s["idx"]) for s in unsupported_op_sites]
+        ops = sorted({str(s["opcode"]) for s in unsupported_op_sites})[:6]
+        findings.append(
+            AuditFinding(
+                rule_id="S120-008",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 SM120 Unsupported B300/Data-Center Opcode Trap 715",
+                detail=(
+                    f"{len(idxs)} instruction(s) ({', '.join(ops)}) are unsupported on SM120 "
+                    "(UTCATOMSWS, CREDUX, VIADDMNMX, FMNMX3, FFMA2 [0x249]) and unconditionally "
+                    "trigger Trap 715 (RD10 X5/Y1c, RD11 CC2b; note UVIMNMX & MOV64IUR ARE live)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "sm120_unsupported_opcode_trap715",
+                    "count": len(idxs),
+                    "opcodes": ops,
+                },
+            )
+        )
+
+    if mufu_f16x2_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="S120-008",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(mufu_f16x2_idxs[0], mufu_f16x2_idxs[-1] + 1),
+                insn_indices=mufu_f16x2_idxs,
+                title="P0 SM120 Packed MUFU.*.F16x2 Unconditional Trap 715",
+                detail=(
+                    f"{len(mufu_f16x2_idxs)} packed MUFU.*.F16x2 instruction(s) detected on SM120. "
+                    "All 8 packed MUFU.*.F16x2 encodings trap rc=715 on SM120 silicon (use scalar "
+                    "MUFU.*.F32 or live scalar MUFU.*.F16, RD11 CC-SM120-2b)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "mufu_f16x2_trap715", "count": len(mufu_f16x2_idxs)},
+            )
+        )
+
+    if mufu_bf16x2_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="S120-008",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(mufu_bf16x2_idxs[0], mufu_bf16x2_idxs[-1] + 1),
+                insn_indices=mufu_bf16x2_idxs,
+                title="SM120 Packed MUFU.*.BF16x2 Silent FP32-Scalar Alias Hazard",
+                detail=(
+                    f"{len(mufu_bf16x2_idxs)} packed MUFU.*.BF16x2 instruction(s) detected on SM120. "
+                    "All 8 MUFU.*.BF16x2 encodings silently alias FP32 scalar execution on SM120 "
+                    "(and FlashAttention EX2.BF16x2 regresses -3.81% TDP / +7.11% energy; use "
+                    "FP32 MUFU.EX2 or live scalar MUFU.*.BF16, RD11 CC-SM120-2b/3d)."
+                ),
+                estimated_impact="Silent numerical corruption (FP32 alias) / -3.81% FA TDP regression",
+                recommended_pass=None,
+                metadata={"kind": "mufu_bf16x2_fp32_alias", "count": len(mufu_bf16x2_idxs)},
+            )
+        )
+
+    return findings
+
+
+def rule_s120_009_bifurcated_l2_128b(ctx: AuditContext) -> list[AuditFinding]:
+    """S120-009: SM120 Bifurcated `L2::128B` Policy (`32 B` Default vs Sparse Random Gather Trap, RD11 AA-4B, RD12 GG-P4)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    ltc128_loads = [
+        ins
+        for ins in k.insns
+        if ins.guard != "@!PT"
+        and ins.base_op.upper() == "LDG"
+        and ins.has_modifier("LTC128B")
+    ]
+    if not ltc128_loads:
+        return []
+
+    # Detect indirect/sparse gather pattern: address GPR of LDG.*.LTC128B is fed by a prior LDG/LDS/ATOM
+    # in the same block or loop (MoE / sparse KV gather where L2::128B loses -17.3..-24.0% BW & +20.7..+32.5% pJ/B!)
+    indirect_idxs: list[int] = []
+    for ins in ltc128_loads:
+        addr_gprs = set(ins.src_gprs())
+        if not addr_gprs:
+            continue
+        blk = k.block_of(ins.idx)
+        lo = blk.start if blk is not None else max(0, ins.idx - 16)
+        tainted: set[int] = set()
+        for p in range(lo, ins.idx):
+            pi = k.insns[p]
+            pop = pi.base_op.upper()
+            if pop in ("LDG", "LDS", "LDSM", "LDL", "ATOMG", "ATOMS"):
+                tainted.update(pi.dst_gprs())
+            elif set(pi.src_gprs()) & tainted:
+                tainted.update(pi.dst_gprs())
+            else:
+                tainted.difference_update(pi.dst_gprs())
+        if addr_gprs & tainted:
+            indirect_idxs.append(ins.idx)
+
+    if not indirect_idxs:
+        return []
+
+    in_loop = any(k.loop_of(i) is not None for i in indirect_idxs)
+    return [
+        AuditFinding(
+            rule_id="S120-009",
+            severity="high" if in_loop else "medium",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(indirect_idxs[0], indirect_idxs[-1] + 1),
+            insn_indices=sorted(indirect_idxs),
+            title="SM120 LDG.*.LTC128B on Sparse/Indirect Gather (-17.3..-24.0% BW Trap)",
+            detail=(
+                f"{len(indirect_idxs)} indirect/sparse LDG.*.LTC128B gather(s) detected on SM120. "
+                "SM120 defaults to 32 B L2 fetches: while LTC128B accelerates regular strided/transposed "
+                "cold streams 2.10-3.00x (+180.7%), on sparse zero-reuse random MoE/KV gathers "
+                "(TrueRand32) it over-fetches 4x sectors, regressing -17.3%..-24.0% BW and "
+                "+20.7%..+32.5% pJ/B (MemU 33% -> 97.6%, RD11 AA-SM120-4B, RD12 GG-P4). Drop .LTC128B "
+                "on sparse gathers (and prefer LDG.E.NA over LDG.E.STRONG.GPU for +12.7% BW)."
+            ),
+            estimated_impact="+17.3..24.0% BW / -20.7..32.5% pJ/B by dropping LTC128B on sparse gathers",
+            recommended_pass=None,
+            metadata={
+                "kind": "sm120_sparse_ltc128b_trap",
+                "count": len(indirect_idxs),
+                "in_loop": in_loop,
+            },
+        )
+    ]
+
+
+def rule_s120_010_tma_smem_64k_partition(ctx: AuditContext) -> list[AuditFinding]:
+    """S120-010: SM120 Dual-Half Async TMA SMEM Partition (`bit 16 / 64 KiB`, `0x10000`, RD12 EE-SM120-3A, GG-P1)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("s120_010", {})
+    part_bytes = int(cfg.get("smem_partition_bytes", 65536))  # 0x10000 (bit 16)
+
+    async_w = [
+        ins
+        for ins in k.insns
+        if ins.guard != "@!PT"
+        and (
+            ins.base_op.upper() in ("UTMALDG", "LDGSTS")
+            or (ins.base_op.upper() == "UBLKCP" and ".S.G" in ins.opcode_full.upper())
+        )
+    ]
+    async_r = [
+        ins
+        for ins in k.insns
+        if ins.guard != "@!PT"
+        and (
+            ins.base_op.upper() == "UTMASTG"
+            or (ins.base_op.upper() == "UBLKCP" and ".G.S" in ins.opcode_full.upper())
+        )
+    ]
+    warp_w = [ins for ins in k.insns if ins.guard != "@!PT" and ins.base_op.upper() in ("STS", "STSM")]
+    warp_r = [ins for ins in k.insns if ins.guard != "@!PT" and ins.base_op.upper() in ("LDS", "LDSM")]
+
+    # Check async overlap (must NOT be purely separated by BAR.SYNC in a single sequential block)
+    def _has_async_overlap(a_ops: list[SassInsn], w_ops: list[SassInsn]) -> bool:
+        if not (a_ops and w_ops):
+            return False
+        a_blks = {b.id for x in a_ops if (b := k.block_of(x.idx)) is not None}
+        w_blks = {b.id for x in w_ops if (b := k.block_of(x.idx)) is not None}
+        # Separate warp-specialized blocks/loops OR same block without BAR.SYNC between them
+        if a_blks != w_blks:
+            return True
+        a_idxs = [x.idx for x in a_ops]
+        w_idxs = [x.idx for x in w_ops]
+        lo = min(min(a_idxs), min(w_idxs))
+        hi = max(max(a_idxs), max(w_idxs))
+        has_bar = any(
+            k.insns[j].base_op.upper() == "BAR" and k.insns[j].has_modifier("SYNC")
+            for j in range(lo + 1, hi)
+        )
+        return not has_bar
+
+    findings: list[AuditFinding] = []
+    for direction, a_ops, w_ops, gain_str in (
+        ("W+W", async_w, warp_w, "+47.1% BW / -31.6% pJ/B (146.7 B/cy cross-half)"),
+        ("R+R", async_r, warp_r, "+7.9..11.1% BW / -5.2..-6.3% fJ/FLOP (156.6 B/cy cross-half)"),
+    ):
+        if not _has_async_overlap(a_ops, w_ops):
+            continue
+        a_offs = _extract_static_smem_offsets(k, a_ops)
+        w_offs = _extract_static_smem_offsets(k, w_ops)
+        same_half_conflict = False
+        if a_offs and w_offs:
+            a_halves = {(o // part_bytes) & 1 for o in a_offs}
+            w_halves = {(o // part_bytes) & 1 for o in w_offs}
+            same_half_conflict = bool(a_halves & w_halves)
+        elif k.shared_bytes > part_bytes:
+            # > 64 KiB warp-specialized kernel with same-direction overlap and no static cross-half proof
+            same_half_conflict = True
+
+        if same_half_conflict:
+            idxs = sorted({x.idx for x in a_ops[:4]} | {x.idx for x in w_ops[:4]})
+            findings.append(
+                AuditFinding(
+                    rule_id="S120-010",
+                    severity="high" if direction == "W+W" else "medium",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(idxs[0], idxs[-1] + 1),
+                    insn_indices=idxs,
+                    title=f"SM120 Same-Half Async TMA+Warp {direction} SMEM Arbiter Contention (Split at bit 16 / 64 KiB)",
+                    detail=(
+                        f"Detected async {direction} overlap ({len(a_ops)} TMA/LDGSTS + {len(w_ops)} "
+                        "warp SMEM op(s)) colliding in the same 64 KiB SMEM half on SM120. SM120 "
+                        "splits SMEM physically at bit 16 / 64 KiB (0x10000) into two independent "
+                        f"TMA/LDGSTS arbiters: stage TMA and warp tiles on opposite sides of 0x10000 "
+                        f"for {gain_str} (opposite-direction W+R needs no split; async warp-spec "
+                        "required — sync __syncthreads() is -0.01% NULL, RD12 EE-SM120-3A / GG-P1)."
+                    ),
+                    estimated_impact=gain_str,
+                    recommended_pass=None,
+                    metadata={
+                        "kind": "sm120_tma_smem_64k_same_half",
+                        "direction": direction,
+                        "partition_bit": 16,
+                        "partition_bytes": part_bytes,
+                        "async_offsets": a_offs[:16],
+                        "warp_offsets": w_offs[:16],
+                    },
+                )
+            )
+
+    return findings
+
+
 SM120_RULES = (
     ("S120-001", rule_s120_001_port_b_overload),
     ("S120-002", rule_s120_002_missing_enl2),
@@ -670,4 +1201,7 @@ SM120_RULES = (
     ("S120-005", rule_s120_005_icache_cliff),
     ("S120-006", rule_s120_006_shfl_ffma_yield_lockin),
     ("S120-007", rule_s120_007_stg_cs_ef_gddr7_spill),
+    ("S120-008", rule_s120_008_isa_trap715_guards),
+    ("S120-009", rule_s120_009_bifurcated_l2_128b),
+    ("S120-010", rule_s120_010_tma_smem_64k_partition),
 )

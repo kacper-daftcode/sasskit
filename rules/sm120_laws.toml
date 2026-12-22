@@ -19,14 +19,21 @@ tdp_watts = 600
 reg_granule = 8
 reg_headroom = 2                 # peak_live_r + 2 rounded to granule of 8
 
-# COM-002: L1/SMEM Unified Spill Cliff (#014)
+# COM-002: L1/SMEM Unified Spill Cliff (#014) + RD10/RD11 Carveout & STL L2 Wall
 spill_cliff_multiplier = 3.25
-spill_cliff_smem_bytes = 65536   # >= 64 KB SMEM leaves minimal L1 on 128 KB GB202
+spill_cliff_smem_bytes = 65536   # >= 64 KB SMEM leaves minimal L1 on 128 KB GB202 (MaxL1 63->64 KiB; Default >= 8 KiB)
 spill_cliff_regs = 64
 spill_density_threshold = 0.03
 spill_high_density_threshold = 0.10
 min_spill_ops = 4
 setmaxnreg_min_spills = 4
+l1d_carveout_spill_cliff_kb = 24 # RD10 Y-SM120-4c: exact 24 KiB/SM carveout spill cliff (26.1x @ 99 KiB SMEM)
+carveout_default_mshr_trap_kb = 8
+carveout_maxl1_mshr_cliff_kb = 64
+stl_l2_wall_tb_s = 4.11          # RD10 Y-SM120-4a: 3-tier STL L2 write-through wall (32 -> 16 -> 4.11 TB/s)
+bar_defer_blocking_min_stall = 1 # SM120 cured by MEMBAR.SC.CTA (S06 standard; B300 requires >= S08)
+match_any_base_cy = 17.75        # RD10 Y-SM120-3b: L_net(U) = 17.75 + 11.00 * U (U64: +13.00 * U)
+match_any_per_u_cy = 11.0        # RD10 Y-SM120-3b: Tput(U) = 1 / (8 * U), 15.0x-21.25x energy cliff
 
 # COM-003: Over-stalled ALU / Guard vs Silicon Floor
 overstall_excess_threshold = 4
@@ -100,14 +107,16 @@ quadrant_skew_pct = 26.0
 polarized_skew_pct = 0.02
 
 [s120_005]
-# L1/L1.5 I-Cache Cliff (#003, #020: 64 KB/TPC L1, 128 KB/GPC L1.5)
+# L0 / L1 / L1.5 I-Cache Cliff (#003, #020, RD11 BB-SM120: 4 KiB L0 [4,336 - PC%128], 64 KB/TPC L1, 128 KB/GPC L1.5)
 icache_cliff_bytes = 131072      # 128 KB (GPC L1.5)
 icache_l1_tpc_bytes = 65536      # 64 KB (TPC L1)
+icache_l0_bytes = 4336           # RD11 BB-SM120-2.1b: exact 4,336 B - (PC % 128) L0 + I-Buffer spill boundary
 insn_size_bytes = 16
 icache_cliff_insns = 8192
+pc128_crossing_offsets = [96, 112]  # 0x60, 0x70 loop-header crossing slots (high-IPC loops only; never pad RAW-stalled)
 
 [s120_006]
-# Split-warp SHFL || FFMA Greedy Lock-In (hi[45]=1 NO-YIELD -> yield=0 cure, #023, RD8 Front T C9)
+# Split-warp {SHFL, MUFU, HMMA, LDS} || FFMA Greedy Lock-In (hi[45]=1 NO-YIELD -> yield=0 cure, #023, RD8, RD11 CC-SM120-3b)
 min_ffma_y1 = 4
 min_shfl_ops = 1
 eta_before = 1.00
@@ -121,3 +130,29 @@ wall_reduction_pct = 45.9
 energy_multiplier = 2.35
 gddr7_memutil_pct = 39.0
 min_stores = 1
+
+[s120_008]
+# SM120 P0 ISA Trap 715 Guards (RD10 Y-SM120, X-SM120, RD11 CC-SM120)
+# UFHADD/UFHFMA .FTZ/.FMZ, UF2FP non-URZ/.TF32, UFMUL scale=0, UTCATOMSWS/CREDUX/VIADDMNMX/FMNMX3/FFMA2,
+# 8x MUFU.*.F16x2 Trap 715, and 8x MUFU.*.BF16x2 silent FP32-scalar alias.
+forbid_ufh_ftz_fmz = true
+forbid_mufu_f16x2 = true
+warn_mufu_bf16x2_fp32_alias = true
+
+[s120_009]
+# SM120 Bifurcated L2::128B Policy (RD11 AA-SM120-4B, RD12 GG-P4)
+# Default fetch = 32 B; L2::128B wins +180.7%..+200% on regular strided/transposed streams
+# but regresses -17.3%..-24.0% BW (+20.7%..+32.5% pJ/B, MemU -> 97.6%) on sparse random MoE/KV gathers.
+default_l2_fetch_bytes = 32
+sparse_bw_regression_pct = -24.0
+sparse_pj_penalty_pct = 32.5
+regular_gain_min_x = 2.10
+regular_gain_max_x = 3.00
+
+[s120_010]
+# SM120 Dual-Half Async TMA SMEM Partition (RD12 EE-SM120-3A, GG-P1)
+# Physical split strictly at bit 16 / 64 KiB (0x10000); async warp-spec required (sync = NULL).
+smem_partition_bytes = 65536
+smem_partition_bit = 16
+ww_gain_pct = 47.1
+rr_gain_pct = 11.1

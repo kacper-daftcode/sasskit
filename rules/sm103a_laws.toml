@@ -18,8 +18,8 @@ tdp_watts = 1100
 reg_granule = 8
 reg_headroom = 2                 # peak_live_r + 2 rounded to granule of 8
 
-# COM-002: L1/SMEM Unified Spill Cliff (#014)
-# B300: 5.04x spill latency cliff at >= 224 KB SMEM & > 56 regs/thr
+# COM-002: L1/SMEM Unified Spill Cliff (#014) + RD10/RD11 Carveout & STL L2 Wall
+# B300: 5.04x spill latency cliff at >= 224 KB SMEM & > 56 regs/thr; exact 24 KiB/SM cliff (28.9x @ 227 KiB)
 spill_cliff_multiplier = 5.04
 spill_cliff_smem_bytes = 229376  # 224 KB (224 * 1024)
 spill_cliff_regs = 56
@@ -27,6 +27,16 @@ spill_density_threshold = 0.03
 spill_high_density_threshold = 0.10
 min_spill_ops = 4
 setmaxnreg_min_spills = 4
+l1d_carveout_spill_cliff_kb = 24 # RD10 Y-B300-4c: exact 24 KiB/SM carveout cliff (28.9x @ 227 KiB SMEM)
+carveout_default_mshr_trap_low_kb = 98   # RD11 AA-B300-8: non-monotonic Default (-1) trap [98..113] KiB (Occ=2)
+carveout_default_mshr_trap_high_kb = 113
+carveout_maxl1_mshr_cliff_kb = 196       # RD11 AA-B300-8: MaxL1 holds full L1D MSHRs through 195 KiB
+stl_l2_wall_tb_s = 8.71                  # RD10 Y-B300-4b: 8.71 TB/s steady-state STL L2 write-through wall
+bar_defer_blocking_min_stall = 8         # RD11 BB-B300-6: [Y:S01]+MEMBAR.SC.CTA STILL bypasses 8,101c; requires >= S08!
+credux_ur_floor = 8                      # RD10 Y-B300-3a: exact 8c UR / 10c R (ptxas 13.3 S13 over-stalls +3..+5c)
+credux_r_floor = 10
+match_any_base_cy = 27.38                # RD10 Y-B300-3b: L_net(U) = 27.38 + 11.00 * U (U64: +13.00 * U)
+match_any_per_u_cy = 11.0                # RD10 Y-B300-3b: Tput(U) = 1 / (8 * U), 22.66x energy cliff
 
 # COM-003: Over-stalled ALU / Guard vs Silicon Floor (dep_latency_sm103a.json)
 overstall_excess_threshold = 4
@@ -44,10 +54,10 @@ reuse_window_insns = 6
 reuse_min_opportunities = 3
 rfc_bypass_close_cycles = 6
 
-# COM-009..COM-018: RD7/RD8/RD9 Fence, Reduction, IMAD.WIDE, 128b Quad URF, Scoreboard, PDL & EX2 Laws (#024, #025, #028, RD9)
+# COM-009..COM-023: RD7-RD12 Fence, Reduction, IMAD.WIDE, 128b Quad URF, Scoreboard, PDL, EX2 & UMEMSETS Laws
 fence_proxy_alias_max_gap = 2
 imad_wide_min_conflicts = 1
-urf_quad_min_quads = 2
+urf_quad_min_quads = 3           # RD10 Y-B300-2: T_B300 = max(2, #q) (<=2Q hits 0.466 wops/cy; 3Q drops to 0.320; UMOV=1c)
 depbar_min_stall = 4             # RD8 Front T C8: unconditional S>=4 for BOTH Y=0 and Y=1 (W=32)
 sb_max_consecutive_writes = 54   # RD8 Front T C4: 6 x 54 (0x36) HW scoreboard capacity
 r2ur_udp_floor = 8               # RD8 Front U C11: Tier-1 UDP >= 8c
@@ -84,20 +94,29 @@ rf_wall_gain_ur_pct = 50.5
 min_sites = 1
 
 [s103_003]
-# Softmax MUFU.EX2 Pacing (#007)
+# Softmax MUFU.EX2 Pacing (#007) + RD11 CC-B300-2e B300 MUFU.EX2.BF16x2 Flip (+11.12% FA Serial, -40.5..-55.5% pJ_dyn)
 gold_hw_cy_per_ex2 = 5.46
 warn_hw_cy_per_ex2 = 6.20
 back_to_back_stall_min = 6
 min_ex2_ops = 4
-bf16x2_regression_pct = -9.86
+bf16x2_fa_serial_gain_pct = 11.12
+bf16x2_pj_dyn_reduction_pct = -40.5
+bf16x2_pj_dyn_unit_reduction_pct = -55.5
+ex2_scalar_rate_cy = 4.0
+ex2_scalar_lat_cy = 14.0
+ex2_packed_rate_cy = 8.0
+ex2_packed_lat_cy = 18.0
 
 [s103_004]
-# TMEM Cliffs (#007, #011) with STSM_T transpose awareness
+# TMEM Cliffs (#007, #011) + RD10 X9 UTCCP overlap & energy
 ldtm_16x256b_cliff = 2.78  # RD3 #011 equal-16KB cliff (updated from RD1 initial 2.25x)
 sttm_16x256b_cliff = 3.24
 ldtm_16x256b_bw_b_per_cy_sm = 187.7
 ldtm_32x32b_bw_b_per_cy_sm = 435.6
 utccp_mma_overhead_pct = 37.2
+utccp_mma_overlap_n256_pct = 50.0  # RD10 X9: 0% @ N=64,128; 50.0% (-32.0c) @ N=256
+utccp_wx4_cy = 8.01                # 76.87 TB/s, 6.00 pJ/B (2.84x cheaper than 128x256b @ 64.02c / 17.01 pJ/B)
+utcshift_down_cy = 11.96           # 102.52 TB/s, 0.950 pJ_dyn/B
 fmnmx3_min_without_max_stat = 6
 stsm_transpose_widened_min_x = 4
 
@@ -114,31 +133,44 @@ high_regcount_threshold = 128
 speedup = 1.78
 
 [s103_007]
-# B300 7/8 (112 B/cy) STS.128 / STSM.*.4 SMEM store throttle -> 2x STS.64 / STSM.*.2 (#023)
+# B300 7/8 (112 B/cy) STS.128 / STSM.*.4 SMEM store throttle -> 2x STS.64 / STSM.*.2 (#023, RD12 EE-B300-3)
 min_consecutive_stores = 3
 max_intervening_insns = 1
 throttled_bw_b_per_cy = 112.0
 full_bw_b_per_cy = 128.0
 epilogue_gain_min_pct = 13.93
 epilogue_gain_max_pct = 15.67
+full_bw_gain_pct = 14.28         # RD12 EE-B300-3.2: 38.43 vs 33.63 TB/s
+stsm_x2_pj_tot_savings_pct = -5.63
+sts64_pj_tot_savings_pct = -4.68
+mio_store_q_hw = 14              # RD12 EE-B300-3.3: exact Q_hw = 14 (STS.64/STSM.x2 stay +4c through M=24)
+exempt_lds_sts_interleave = true # RD12 EE-B300-3.2: 1:1 LDS+STS completely hides 7/8 throttle (127.99 B/cy)
 
 [s103_008]
-# B300 Halved 32 KB/TPC L1 I-Cache Cliff (#020; SM120 is 64 KB/TPC)
+# B300 6 KiB L0 I$ (5,888 B - PC%128) & Halved 32 KB/TPC L1 I-Cache Cliff (#020, RD11 BB-B300-1/2/4)
+icache_l0_bytes = 5888           # 46 * 128 B - (PC % 128) under legal BRA [>=S04]; flat +11.02c to 30 KiB
 icache_l1_bytes = 32768          # 32 KB/TPC (2,048 insns)
 icache_high_cliff_bytes = 49152  # 48 KB (2.46x W=1 cliff)
 icache_l15_bytes = 131072        # 128 KB/GPC L1.5
 insn_size_bytes = 16
+pc128_crossing_offsets = [96, 112]  # 0x60, 0x70 loop-header crossing slots (high-IPC loops only)
 
 [s103_009]
-# B300 LDG.*.LTC256B over-fetch (-37% BW, prefer LTC64B -154 W) & bare LDG.E.{NA,LU,CS} (#021, RD8 #028)
+# B300 L2 Promotion Inversion (128 B default, LTC128B NULL, LTC64B shrinks to 64 B), LTC256B, bare .NA/.CS, & 32 B ECC RMW
 bare_widths = ["64", "128"]
+default_l2_fetch_bytes = 128
 ltc256b_bw_penalty_pct = -37.0
 ltc64b_power_savings_w = 153.6
+ltc64b_open_row_gain_pct = 47.39
+ltc64b_open_row_pj_reduction_pct = -33.27
+ltc64b_sparse_pj_reduction_pct = -17.27
 na_energy_multiplier = 3.44
 na_memutil_pct = 63.7
 cs_energy_multiplier = 2.28
 cs_memutil_pct = 41.1
 desc_16f_energy_reduction_pct = -68.1
+ecc_rmw_cliff_bytes = 32         # RD10 Z-B300-5A: sub-32 B global stores trigger 2x-33.15x BW / 20.52x pJ/B RMW cliff
+l2_miss_greq_cap = 50.9          # RD10 Z-B300-3C: 50.9 Greq/s L2-miss cap + HBM3e row-miss penalty
 
 [s103_010]
 # 2-MUFU SiLU/GELU (MUFU.EX2 + MUFU.RCP -> single-op MUFU.TANH, 1.33-1.73x, #019)
@@ -148,12 +180,14 @@ rcp_rate_ops_per_cy = 15.99
 tanh_rate_ops_per_cy = 15.99
 
 [s103_011]
-# B300 R2UR fixed-latency floor (ignores W0/B0, #020, RD8 #028) & REDUX.SUM.S32 vs CREDUX.MAX.S32 (#023)
+# B300 R2UR fixed-latency floor (ignores W0/B0, #020, RD8 #028) & REDUX.SUM vs CREDUX (RD10 Y-B300-3a: 8c UR / 10c R)
 r2ur_udp_floor = 8
 r2ur_vec_floor = 10
 r2ur_stage0_floor = 12
-redux_sum_latency_cy = 44.10
-credux_max_s32_latency_cy = 17.98
+redux_sum_latency_cy = 44.20
+credux_max_s32_latency_cy = 8.0
+credux_ur_latency_cy = 8.0
+credux_r_latency_cy = 10.0
 
 [s103_012]
 # ptxas 13.3 hoisted SYNCS.ARRIVE / BAR.SYNC above trailing STTM stores when
@@ -168,3 +202,35 @@ udp_alu_to_gdesc_floor = 8
 uisetp_to_acc_floor = 9
 uisetp_to_guard_floor = 10
 y0_required_stall_min = 12
+
+[s103_014]
+# B300 P0 UTCCP -> LDTM RAW hazard without UTCBAR (tcgen05.commit) + SYNCS wait (RD10 X-B300-X9: 200/200 corrupt)
+require_utcbar_before_ldtm = true
+
+[s103_015]
+# B300 P0 cta_group::2 sB WAR Heisenbug (200/200 bare-metal, 0/200 memcheck!) & multi-warp UTCATOMSWS.2CTA Trap 719 (RD10 X6/X10)
+require_multicast_utcbar_2cta = true
+require_single_warp_utcatomsws_2cta = true
+
+[s103_016]
+# B300 P0 Cross-Arch Trap 715 Guards: 17 SM120 consumer UFPU/SIMD opcodes + 14 non-EX2 packed MUFU + UF2FP non-URZ (RD10 Y1a/1b, RD11 CC2b)
+forbid_sm120_consumer_ufpu = true
+forbid_non_ex2_packed_mufu = true
+uf2fp_fp16_only = true
+
+[s103_017]
+# B300 P0 NVFP4 cvt.rs.e2m1x4 0x00ff00ff PRNG bias bug ((r16<<16)|r16 -> +1.938e-3), odd-lane rho(k), & zero-PRMT .RN fusion (RD11 CC1a-1c)
+flag_e2m1_dup16_rbits = true
+rn_fusion_lookahead = 12
+
+[s103_018]
+# B300 P0 BRA / @P BRA / BRA.U stall >= S04 wrong-path speculative fetch guard (RD11 BB-B300-3/9: +3.00c diag cliff & +141.3% pJ_dyn)
+bra_min_stall = 4
+
+[s103_019]
+# B300 Dual-Half Async TMA SMEM Partition (RD12 EE-B300-1.1..1.4)
+# Physical split strictly at bit 17 / 128 KiB (0x20000); SM120's 64 KiB cure FAILS completely (0.00 B/cy)!
+smem_partition_bytes = 131072
+smem_partition_bit = 17
+same_g2s_sts_peak_b_cy = 191.6
+opp_g2s_lds_peak_b_cy = 217.4

@@ -35,13 +35,20 @@ _NO_GPR_DST_OPS = frozenset({
     "ST",
     "STSM",
     "STTM",
+    "STAS",
+    "UMEMSETS",
     "UTMASTG",
     "UTMALDG",
     "UTMACCTL",
     "UTMACMDFLUSH",
     "UBLKCP",
+    "UBLKPF",
+    "UBLKRED",
     "UTCCP",
+    "UTCSHIFT",
     "UTCBAR",
+    "UCGABAR_ARV",
+    "UCGABAR_WAIT",
     "UTCHMMA",
     "UTCQMMA",
     "UTCOMMA",
@@ -347,6 +354,17 @@ class SassInsn:
                         return (r1,)
             return ()
         if self.base_op in _PRED_THEN_GPR_DST_OPS:
+            if (
+                self.operands
+                and self.base_op in ("ATOM", "ATOMG", "ATOMS")
+                and _extract_leading_pred(self.operands[0]) is None
+                and self.operands[0].strip().lstrip("!").upper() != "PT"
+            ):
+                r0 = _extract_leading_gpr(self.operands[0])
+                if r0 is not None:
+                    w = _gpr_width(self.base_op, self.modifiers, self.operands[0], is_dst=True)
+                    return tuple(_expand_reg_span(r0, w))
+                return ()
             if len(self.operands) >= 2:
                 r1 = _extract_leading_gpr(self.operands[1])
                 if r1 is not None:
@@ -382,7 +400,14 @@ class SassInsn:
         dst_op_indices: set[int] = set()
         if self.base_op not in _NO_GPR_DST_OPS:
             if self.base_op in _PRED_THEN_GPR_DST_OPS:
-                dst_op_indices.update({0, 1})
+                if (
+                    self.base_op in ("ATOM", "ATOMG", "ATOMS")
+                    and _extract_leading_pred(self.operands[0]) is None
+                    and self.operands[0].strip().lstrip("!").upper() != "PT"
+                ):
+                    dst_op_indices.add(0)
+                else:
+                    dst_op_indices.update({0, 1})
             elif self.base_op == "LOP3" and len(self.operands) >= 2 and self.operands[0].strip().lstrip("!").startswith("P"):
                 dst_op_indices.update({0, 1})
             elif self.base_op == "LDTM" and self.has_modifier("STAT"):

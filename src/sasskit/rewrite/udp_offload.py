@@ -460,11 +460,15 @@ def _run_udp_32(
         const_map: dict[int, int] = {}
         acc_map: dict[int, int] = {}
 
-        q_const = find_free_ur_quad(kernel, bridge, min_ur=0, max_ur=56, exclude=alloc_u)
+        # RD10 Exact 128-Bit Aligned-Quad URF Law:
+        # SM120 T = max(1, #q) -> co-pack const_map + acc_map into ONE single 128b quad whenever <= 4 URs!
+        # B300  T = max(2, #q) -> keeps <= 2 quads (0.466 wops/cy, +45.6% over 3Q).
+        q_shared = find_free_ur_quad(kernel, bridge, min_ur=0, max_ur=56, exclude=alloc_u)
+        shared_quad_idx = (q_shared // 4) if q_shared is not None else None
         for cr in sorted(used_unif_regs):
             u = find_free_ur(
                 kernel, bridge, min_ur=0, max_ur=60, exclude=alloc_u,
-                prefer_quad=(q_const // 4 if q_const is not None else None),
+                prefer_quad=shared_quad_idx,
             )
             if u is None:
                 const_map.clear()
@@ -474,11 +478,17 @@ def _run_udp_32(
         if len(const_map) != len(used_unif_regs):
             continue
 
-        q_acc = find_free_ur_quad(kernel, bridge, min_ur=0, max_ur=56, exclude=alloc_u)
+        # Try to keep acc_map inside the SAME shared quad first (unlocking 1Q SM120 1.86x pJ_tot!)
+        # falling back cleanly to a second quad only when > 4 total URs are needed.
+        if shared_quad_idx is not None and (len(used_unif_regs) + len(candidate_accs)) <= 4:
+            acc_quad_idx: int | None = shared_quad_idx
+        else:
+            q_acc = find_free_ur_quad(kernel, bridge, min_ur=0, max_ur=56, exclude=alloc_u)
+            acc_quad_idx = (q_acc // 4) if q_acc is not None else shared_quad_idx
         for ar in sorted(candidate_accs):
             u = find_free_ur(
                 kernel, bridge, min_ur=0, max_ur=60, exclude=alloc_u,
-                prefer_quad=(q_acc // 4 if q_acc is not None else None),
+                prefer_quad=acc_quad_idx,
             )
             if u is None:
                 acc_map.clear()

@@ -1120,6 +1120,7 @@ def _ensure_builtin_passes_registered() -> None:
     from sasskit.rewrite.pred_to_bra import PredToBraPass
     from sasskit.rewrite.reg_rescue import RegRescuePass
     from sasskit.rewrite.reuse_inject import ReuseInjectPass
+    from sasskit.rewrite.sb_balance import SbBalancePass
     from sasskit.rewrite.sm120_port_balance import Sm120PortBalancePass
     from sasskit.rewrite.sm120_shfl_ffma_y0 import Sm120ShflFfmaY0Pass
     from sasskit.rewrite.udp_offload import UdpOffloadPass
@@ -1144,6 +1145,13 @@ def _ensure_builtin_passes_registered() -> None:
     register_pass("udp-offload", lambda arg, b: UdpOffloadPass(mode=(arg or "32"), bridge=b))
     register_pass("ldcu-offload", lambda arg, b: LdcuOffloadPass(mode=(arg or "32"), bridge=b))
     register_pass("bank-parity", lambda _arg, b: BankParityPass(bridge=b))
+    register_pass(
+        "sb-balance",
+        lambda arg, b: SbBalancePass(
+            limit=(int(arg) if (arg and arg.isdigit()) else 54),
+            bridge=b,
+        ),
+    )
     register_pass(
         "pred-to-bra",
         lambda arg, b: PredToBraPass(

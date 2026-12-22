@@ -165,7 +165,7 @@ class AuditContext:
 
 
 class AuditEngine:
-    """Orchestrates all 38 Blackwell silicon-law rules (RD1-RD9) and builds per-kernel `AuditPlan`s."""
+    """Orchestrates all 52 Blackwell silicon-law rules (RD1-RD12) and builds per-kernel `AuditPlan`s."""
 
     def __init__(
         self,

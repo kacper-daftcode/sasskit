@@ -74,8 +74,11 @@ def _src_reg_ports(ins: SassInsn) -> list[tuple[int, bool]]:
     return out
 
 
+_THREE_SRC_RF_OPS = frozenset({"FFMA", "IMAD", "LOP3", "IADD3", "HFMA2"})
+
+
 class BankParityPass:
-    """Recolor loop-invariant `IMAD.WIDE` same-parity sources (`EE/OO -> EO`) within `.regcount`."""
+    """Recolor loop-invariant 2-bank RF parity conflicts (`IMAD.WIDE` & 3-src `FFMA/IMAD/LOP3/IADD3/HFMA2`, #024, RD11 BB)."""
 
     name: str = "bank-parity"
     supported_archs: frozenset[str] = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
@@ -107,7 +110,8 @@ class BankParityPass:
 
             conflict_targets: dict[int, list[tuple[SassInsn, int]]] = {}
             for x in body:
-                if x.base_op.upper() == "IMAD" and ".WIDE" in x.opcode_full.upper():
+                op_u = x.base_op.upper()
+                if op_u == "IMAD" and ".WIDE" in x.opcode_full.upper():
                     ports = _src_reg_ports(x)
                     if len(ports) >= 2:
                         (r0, ru0), (r1, ru1) = ports[0], ports[1]
@@ -116,6 +120,21 @@ class BankParityPass:
                                 conflict_targets.setdefault(r1, []).append((x, 1))
                             elif r0 not in written_in_loop:
                                 conflict_targets.setdefault(r0, []).append((x, 0))
+                elif op_u in _THREE_SRC_RF_OPS:
+                    # RD11 BB-SM120/B300: general 3-source Vector RF R%2 2-bank conflict (EEE/OOO -> EEO/OOE)
+                    ports = _src_reg_ports(x)
+                    if len(ports) >= 3:
+                        p3 = ports[:3]
+                        regs3 = [r for r, ru in p3 if not ru]
+                        if len(regs3) == 3 and len(set(regs3)) == 3:
+                            parities = [r & 1 for r in regs3]
+                            if parities[0] == parities[1] == parities[2]:
+                                # All 3 sources hit the same bank (3.0c wall!) -> recolor one loop-invariant src
+                                for slot_i in (1, 0, 2):
+                                    cand_r = p3[slot_i][0]
+                                    if cand_r not in written_in_loop:
+                                        conflict_targets.setdefault(cand_r, []).append((x, slot_i))
+                                        break
 
             if not conflict_targets:
                 continue

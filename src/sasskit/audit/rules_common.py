@@ -1,4 +1,4 @@
-"""Common silicon-law audit rules COM-001 through COM-018 (all Blackwell targets)."""
+"""Common silicon-law audit rules COM-001 through COM-023 (all Blackwell targets, RD1-RD12)."""
 
 from __future__ import annotations
 
@@ -6,20 +6,21 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any
 
-from sasskit.audit.engine import SM103A_FAMILY, AuditContext, AuditFinding
+from sasskit.audit.engine import SM103A_FAMILY, SM120_FAMILY, AuditContext, AuditFinding
 from sasskit.backend.cubit_bridge import canonical_arch
 from sasskit.ir.model import ControlWord, KernelIR, SassInsn, compute_gpr_liveness
 
 # Default variable-latency / non-fixed-ALU ops skipped by COM-003 stall floor check
 _DEFAULT_VAR_LAT_OPS = frozenset({
     "LDG", "LDS", "LDSM", "LDL", "LDC", "LDCU", "LD", "LDGSTS",
-    "STG", "STS", "STL", "ST", "STSM", "STTM",
+    "STG", "STS", "STL", "ST", "STSM", "STTM", "STAS", "UMEMSETS",
     "S2R", "S2UR", "MUFU", "SHFL", "ATOM", "ATOMG", "ATOMS",
     "RED", "REDG", "REDS", "REDUX", "CREDUX",
     "I2F", "F2I", "F2F", "FLO", "POPC", "B2R", "TEX", "TLD", "TXQ",
     "GETLMEMBASE", "LDTM", "UTCATOMSWS", "SYNCS", "ACQBULK", "PREEXIT", "GRIDDEPCONTROL",
     "HMMA", "QMMA", "IMMA", "DMMA", "OMMA",
-    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCCP", "UTCBAR", "UTMALDG", "UTMASTG", "UBLKCP",
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCCP", "UTCSHIFT", "UTCBAR",
+    "UTMALDG", "UTMASTG", "UBLKCP", "UBLKPF", "UBLKRED", "UCGABAR_ARV", "UCGABAR_WAIT",
     "BAR", "BSYNC", "BSSY", "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU",
     "CALL", "EXIT", "RET", "TRAP", "NOP", "WARPSYNC", "MEMBAR", "FENCE", "ERRBAR",
     "CGAERRBAR", "DEPBAR", "CCTL", "ENDCOLLECTIVE", "NANOSLEEP",
@@ -32,9 +33,12 @@ _BAR_DEFER_BLOCKING_FENCE_OPS = frozenset({
     # mio_pipe fences & memory/LSU/TMEM/TMA/TMU ops
     "MEMBAR", "FENCE", "ERRBAR", "CGAERRBAR", "DEPBAR", "CCTL",
     "LDS", "STS", "LDSM", "STSM", "LDG", "STG", "LDL", "STL", "LD", "ST", "LDGSTS",
+    "STAS", "UMEMSETS",
     "ATOM", "ATOMG", "ATOMS", "RED", "REDG", "REDS",
     "LDTM", "STTM", "UTMALDG", "UTMASTG", "UTMACCTL", "UTMACMDFLUSH",
-    "UBLKCP", "UTCCP", "UTCBAR", "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCATOMSWS",
+    "UBLKCP", "UBLKPF", "UBLKRED", "UTCCP", "UTCSHIFT", "UTCBAR",
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCATOMSWS",
+    "UCGABAR_ARV", "UCGABAR_WAIT",
     "TEX", "TLD", "TLD4", "TXQ",
     # cbu_pipe control-flow, sync, sleep & warp collectives
     "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU", "CALL", "RET", "EXIT", "TRAP",
@@ -97,15 +101,18 @@ _MEM_STORE_SLOT_OPS = frozenset({"STG", "STS", "STL", "STSM", "ST"})
 _ASYNC_PROXY_CONSUMER_OPS = frozenset({"UTMASTG", "UTCHMMA", "UTCQMMA", "UTCOMMA"})
 _UNIFORM_ALU_QUAD_OPS = frozenset({
     "UIADD3", "UIMAD", "ULOP3", "USHF", "ULEA", "UISETP", "UFSETP",
-    "USEL", "UPRMT", "UFFMA", "UFMUL", "UFADD", "UIMNMX", "UVIMNMX",
-    "UFMNMX", "UVIADD", "UIADD", "UMOV", "USGXT", "UFLO", "UPOPC",
-    "UBREV", "UF2FP", "UFSEL", "UPLOP3",
+    "USEL", "UPRMT", "UFFMA", "UFMUL", "UFADD", "UFHADD", "UFHFMA",
+    "UIMNMX", "UVIMNMX", "UFMNMX", "UVIADD", "UIADD", "UMOV", "USGXT",
+    "UFLO", "UPOPC", "UBREV", "UF2FP", "UFSEL", "UFSET", "UFRND",
+    "UF2I", "UF2IP", "UI2F", "UI2FP", "UPLOP3",
 })
 _UNIFORM_64B_SRC_PAIR_OPS = frozenset({"UMOV", "USEL", "UIADD3", "UISETP", "UIMNMX"})
 _NO_DST_SLOT_OPS = frozenset({
-    "STG", "STS", "STL", "ST", "STSM", "STTM",
+    "STG", "STS", "STL", "ST", "STSM", "STTM", "STAS", "UMEMSETS",
     "UTMASTG", "UTMALDG", "UTMACCTL", "UTMACMDFLUSH",
-    "UBLKCP", "UTCCP", "UTCBAR", "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA",
+    "UBLKCP", "UBLKPF", "UBLKRED", "UTCCP", "UTCSHIFT", "UTCBAR",
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA",
+    "UCGABAR_ARV", "UCGABAR_WAIT",
     "LDGSTS", "BAR", "BSYNC", "BSSY", "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU",
     "CALL", "EXIT", "PREEXIT", "GRIDDEPCONTROL", "RET", "TRAP", "NOP", "WARPSYNC", "MEMBAR", "FENCE",
     "ERRBAR", "CGAERRBAR", "DEPBAR", "CCTL", "SYNCS", "RED", "REDG", "REDS",
@@ -279,6 +286,20 @@ def rule_com_002_spill_cliff(ctx: AuditContext) -> list[AuditFinding]:
         if not triggered:
             continue
         severity = "critical" if in_cliff_zone else "high"
+        ldl_count = sum(1 for i in loop_spills if k.insns[i].base_op.upper() == "LDL")
+        stl_count = sum(1 for i in loop_spills if k.insns[i].base_op.upper() == "STL")
+        is_b300 = canonical_arch(ctx.arch) in SM103A_FAMILY
+        stl_wall = float(cfg.get("stl_l2_wall_tb_s", 8.71 if is_b300 else 4.11))
+        carve_cliff_kb = int(cfg.get("l1d_carveout_spill_cliff_kb", 24))
+        arch_spill_note = (
+            f"B300: {carve_cliff_kb} KiB/SM carveout cliff (28.9x @ 227 KiB; MaxL1 holds to 195 KiB, "
+            f"Default [98..113] KiB trap), STL L2 write-through wall {stl_wall:.2f} TB/s "
+            "(9.12x pJ_dyn vs LDL, STG.128 > STL.128; true k*: HBM3e>16, HMMA=3, FFMA=0..1, serFFMA=4)"
+            if is_b300
+            else f"SM120: {carve_cliff_kb} KiB/SM carveout cliff (26.1x @ 99 KiB; MaxL1 holds to 63 KiB, "
+            f"Default >=8 KiB trap), STL L2 write-through wall {stl_wall:.2f} TB/s "
+            "(11.15x STL/LDL energy, STG.128 > STL.128; true k*: LDG>=12, HMMA=1, FFMA=0)"
+        )
         findings.append(
             AuditFinding(
                 rule_id="COM-002",
@@ -289,22 +310,26 @@ def rule_com_002_spill_cliff(ctx: AuditContext) -> list[AuditFinding]:
                 insn_indices=loop_spills,
                 title="L1/SMEM Unified Spill Cliff",
                 detail=(
-                    f"{len(loop_spills)} LDL/STL spills in {len(idxs)}-op region "
+                    f"{len(loop_spills)} local spills (LDL={ldl_count}, STL={stl_count}) in {len(idxs)}-op region "
                     f"(density={density:.1%}, shared={k.shared_bytes // 1024} KB, "
                     f"regcount={k.regcount}); unified L1/SMEM eviction triggers "
-                    f"{cliff_mult:.2f}x spill latency cliff (Note #014)."
+                    f"{cliff_mult:.2f}x spill latency cliff. {arch_spill_note} (Note #014, RD10/RD11)."
                 ),
-                estimated_impact=f"2-{cliff_mult:.2f}x spill latency",
+                estimated_impact=f"2-{cliff_mult:.2f}x spill latency + {stl_wall:.2f} TB/s STL L2 write-through wall",
                 recommended_pass="rewrite:reg-rescue",
                 metadata={
                     "kind": "unified_l1_smem_spill_cliff",
                     "spill_count": len(loop_spills),
+                    "ldl_count": ldl_count,
+                    "stl_count": stl_count,
                     "region_insns": len(idxs),
                     "spill_density": round(density, 4),
                     "shared_bytes": k.shared_bytes,
                     "regcount": k.regcount,
                     "in_cliff_zone": in_cliff_zone,
                     "cliff_multiplier": cliff_mult,
+                    "stl_l2_wall_tb_s": stl_wall,
+                    "l1d_carveout_spill_cliff_kb": carve_cliff_kb,
                 },
             )
         )
@@ -533,6 +558,74 @@ def rule_com_003_overstalled_alu(ctx: AuditContext) -> list[AuditFinding]:
                         "hazards": mov_hazards[:32],
                         "mov_to_ffma_floor": mov_flip.get("FFMA"),
                         "mov_to_iadd3_floor": mov_flip.get("IADD3"),
+                    },
+                )
+            )
+
+    # (a.5) RD10 Y-B300-3a: B300 CREDUX over-stall check (exact silicon latency 8c UR / 10c R;
+    #       ptxas 13.3 S13 over-stalls +3c..+5c)
+    if canonical_arch(ctx.arch) in SM103A_FAMILY:
+        credux_ur_floor = int(cfg.get("credux_ur_floor", 8))
+        credux_r_floor = int(cfg.get("credux_r_floor", 10))
+        credux_overstalls: list[dict[str, Any]] = []
+        credux_idxs: list[int] = []
+        for blk in k.blocks:
+            for i in range(blk.start, blk.end):
+                ins = k.insns[i]
+                if ins.ctrl is None or ins.guard == "@!PT" or ins.base_op.upper() != "CREDUX":
+                    continue
+                if ins.ctrl.stall <= credux_ur_floor:
+                    continue
+                dst_u = set(ins.dst_ugprs())
+                dst_r = set(ins.dst_gprs())
+                if not (dst_u or dst_r):
+                    continue
+                acc_st = 0
+                for j in range(i + 1, min(blk.end, i + 7)):
+                    prev_ins = k.insns[j - 1]
+                    acc_st += prev_ins.ctrl.stall if prev_ins.ctrl is not None else 1
+                    cons = k.insns[j]
+                    if cons.guard == "@!PT":
+                        continue
+                    reads_u = bool(dst_u & set(cons.src_ugprs()))
+                    reads_r = bool(dst_r & set(cons.src_gprs()))
+                    if reads_u or reads_r:
+                        floor_c = credux_ur_floor if reads_u else credux_r_floor
+                        if acc_st > floor_c and ins.ctrl.stall > floor_c:
+                            credux_overstalls.append({
+                                "producer_idx": i,
+                                "consumer_idx": j,
+                                "dst_kind": "UR" if reads_u else "R",
+                                "have_cycles": acc_st,
+                                "stall": ins.ctrl.stall,
+                                "silicon_floor": floor_c,
+                                "excess": acc_st - floor_c,
+                            })
+                            credux_idxs.append(i)
+                        break
+        if credux_overstalls:
+            tot_c_ex = sum(int(x["excess"]) for x in credux_overstalls)
+            findings.append(
+                AuditFinding(
+                    rule_id="COM-003",
+                    severity="medium",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(credux_idxs[0], credux_idxs[-1] + 1),
+                    insn_indices=sorted(set(credux_idxs)),
+                    title="B300 CREDUX Over-Stalled Above Exact 8c UR / 10c R Silicon Floor",
+                    detail=(
+                        f"{len(credux_overstalls)} CREDUX instruction(s) over-stall by +{tot_c_ex}c "
+                        f"above B300's certified {credux_ur_floor}c UR / {credux_r_floor}c R silicon "
+                        "floor (ptxas 13.3 S13 wastes +3..+5c; 0.491 wops/cy, zero Q_hw=4 knee, "
+                        "8.13x pJ_dyn / 6.66x pJ_tot vs SHFL_FMAX5, RD10 Y-B300-3a)."
+                    ),
+                    estimated_impact="-3..-5 cycles per CREDUX reduction",
+                    recommended_pass="tune",
+                    metadata={
+                        "kind": "credux_overstall",
+                        "total_excess_cycles": tot_c_ex,
+                        "sites": credux_overstalls[:32],
                     },
                 )
             )
@@ -1178,14 +1271,20 @@ def rule_com_004_reuse(ctx: AuditContext) -> list[AuditFinding]:
                 insn_indices=dead_idxs,
                 title="Dead .reuse Flag with Y=0",
                 detail=(
-                    f"{len(dead_idxs)} instruction(s) carry .reuse with yield_flag=0 (Y=-). "
-                    "On Blackwell silicon, Y=0 disables the operand reuse cache 100% (Note #011)."
+                    f"{len(dead_idxs)} instruction(s) carry .reuse with yield_flag=0 (Y=- / bit 109=0). "
+                    "On Blackwell silicon (Notes #011, #024, RD11 BB-SM120/B300), yield (Y=0) "
+                    "unconditionally flushes the 6-entry (Slot in {Ra,Rb,Rc}, Bank in {E,O}) RFC "
+                    "across S01..S05 even at W=1 (+65..+132 pJ_dyn SM120 / +98.8 pJ_dyn B300), "
+                    "and for W>=2 shared-SMSP warps non-.reuse reads to (s, b) evict (s, b) while "
+                    "opposite-bank / Slot-C reads preserve 100%."
                 ),
-                estimated_impact="+10%..+41% RF BW",
+                estimated_impact="+10%..+41% RF BW (-113..-115 pJ_dyn/wop for 3x .reuse)",
                 recommended_pass="rewrite:reuse-inject",
                 metadata={
                     "kind": "dead_reuse",
                     "dead_count": len(dead_idxs),
+                    "rfc_indexing": "slot_bank",
+                    "unconditional_flush_stalls": "S01..S05",
                 },
             )
         )
@@ -1844,10 +1943,67 @@ def _timer_sr_operand(ins: SassInsn) -> str | None:
 
 
 def rule_com_008_bar_defer_blocking_slip_past(ctx: AuditContext) -> list[AuditFinding]:
-    """COM-008: `BAR.SYNC.DEFER_BLOCKING` Timer Slip-Past (`CS2R`/`CS2UR` without `mio`/`cbu` fence, #017)."""
+    """COM-008: `BAR.SYNC.DEFER_BLOCKING` Timer Slip-Past (#017) & B300 `>= S08` P0 Floor (RD11 BB-B300-6)."""
     k = ctx.kernel
     if not k.insns:
         return []
+
+    cfg = ctx.laws.get("common", {})
+    is_b300 = canonical_arch(ctx.arch) in SM103A_FAMILY
+    min_bar_stall = int(cfg.get("bar_defer_blocking_min_stall", 8 if is_b300 else 1))
+
+    findings: list[AuditFinding] = []
+
+    # (a) RD11 BB-B300-6 P0: On B300 sm_103a, BAR.SYNC.DEFER_BLOCKING with stall < 8
+    #     ([Y:S01]..[S07]) STILL BYPASSES by 8,101 cycles EVEN WHEN followed by MEMBAR.SC.CTA!
+    if min_bar_stall > 1:
+        low_stall_sites: list[dict[str, Any]] = []
+        low_stall_idxs: list[int] = []
+        for ins in k.insns:
+            if ins.guard == "@!PT" or ins.ctrl is None:
+                continue
+            if (
+                ins.base_op.upper() == "BAR"
+                and ins.has_modifier("SYNC")
+                and ins.has_modifier("DEFER_BLOCKING")
+                and ins.ctrl.stall < min_bar_stall
+            ):
+                low_stall_idxs.append(ins.idx)
+                low_stall_sites.append({
+                    "bar_idx": ins.idx,
+                    "opcode": ins.opcode_full,
+                    "stall": ins.ctrl.stall,
+                    "yield_flag": ins.ctrl.yield_flag,
+                    "required_stall": min_bar_stall,
+                })
+        if low_stall_idxs:
+            findings.append(
+                AuditFinding(
+                    rule_id="COM-008",
+                    severity="critical",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(low_stall_idxs[0], low_stall_idxs[-1] + 1),
+                    insn_indices=low_stall_idxs,
+                    title=f"B300 BAR.SYNC.DEFER_BLOCKING Stall Below S{min_bar_stall:02d} (8,101c Bypass Trap)",
+                    detail=(
+                        f"{len(low_stall_idxs)} BAR.SYNC.DEFER_BLOCKING instruction(s) on {ctx.arch} "
+                        f"carry stall < S{min_bar_stall:02d}. On live B300 silicon (RD11 BB-B300-6), "
+                        "even `BAR.SYNC.DEFER_BLOCKING [Y:S01] + MEMBAR.SC.CTA` STILL bypasses the "
+                        f"barrier by 8,101 cycles; enforce stall >= S{min_bar_stall:02d} ([Y:S08]) "
+                        "before MEMBAR.SC.CTA."
+                    ),
+                    estimated_impact="Correctness / 8,101c barrier bypass corruption on B300",
+                    recommended_pass="tune",
+                    metadata={
+                        "trap": "b300_bar_defer_blocking_stall_lt8",
+                        "min_required_stall": min_bar_stall,
+                        "count": len(low_stall_idxs),
+                        "bar_indices": low_stall_idxs,
+                        "sites": low_stall_sites[:32],
+                    },
+                )
+            )
 
     sites: list[dict[str, Any]] = []
     bar_indices: list[int] = []
@@ -1917,36 +2073,36 @@ def rule_com_008_bar_defer_blocking_slip_past(ctx: AuditContext) -> list[AuditFi
                         "intervening_alu_ops": n_alu,
                     })
 
-    if not sites:
-        return []
-
-    all_idxs = sorted(set(bar_indices + timer_indices))
-    return [
-        AuditFinding(
-            rule_id="COM-008",
-            severity="high",
-            arch=ctx.arch,
-            kernel=k.name,
-            window=(all_idxs[0], all_idxs[-1] + 1),
-            insn_indices=all_idxs,
-            title="BAR.SYNC.DEFER_BLOCKING Timer Slip-Past (CS2R/CS2UR Before Fence)",
-            detail=(
-                f"{len(sites)} clock/timer read(s) (CS2R/CS2UR on SR_CLOCKLO/SR_GLOBALTIMERLO) follow "
-                f"BAR.SYNC.DEFER_BLOCKING with only coupled-pipe ALU in between (no MEMBAR, LDS/STS/LDG/STG, "
-                "BRA, WARPSYNC, or NANOSLEEP). On Blackwell, coupled-pipe ops slip straight past "
-                "BAR.SYNC.DEFER_BLOCKING by the full barrier skew (-50 us); insert MEMBAR.SC.CTA "
-                "(__threadfence_block()) or WARPSYNC (__syncwarp()) before reading timers (Note #017)."
-            ),
-            estimated_impact="Correctness / corrupted barrier timing (-50 us slip-past)",
-            recommended_pass=None,
-            metadata={
-                "trap": "bar_defer_blocking_timer_slip_past",
-                "bar_indices": sorted(set(bar_indices)),
-                "timer_indices": sorted(set(timer_indices)),
-                "sites": sites,
-            },
+    if sites:
+        all_idxs = sorted(set(bar_indices + timer_indices))
+        findings.append(
+            AuditFinding(
+                rule_id="COM-008",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(all_idxs[0], all_idxs[-1] + 1),
+                insn_indices=all_idxs,
+                title="BAR.SYNC.DEFER_BLOCKING Timer Slip-Past (CS2R/CS2UR Before Fence)",
+                detail=(
+                    f"{len(sites)} clock/timer read(s) (CS2R/CS2UR on SR_CLOCKLO/SR_GLOBALTIMERLO) follow "
+                    f"BAR.SYNC.DEFER_BLOCKING with only coupled-pipe ALU in between (no MEMBAR, LDS/STS/LDG/STG, "
+                    "BRA, WARPSYNC, or NANOSLEEP). On Blackwell, coupled-pipe ops slip straight past "
+                    "BAR.SYNC.DEFER_BLOCKING by the full barrier skew (-50 us); insert MEMBAR.SC.CTA "
+                    "(__threadfence_block(), with >= S08 on B300) or WARPSYNC (__syncwarp()) before reading timers (Note #017, RD11)."
+                ),
+                estimated_impact="Correctness / corrupted barrier timing (-50 us slip-past)",
+                recommended_pass=None,
+                metadata={
+                    "trap": "bar_defer_blocking_timer_slip_past",
+                    "bar_indices": sorted(set(bar_indices)),
+                    "timer_indices": sorted(set(timer_indices)),
+                    "sites": sites,
+                },
+            )
         )
-    ]
+
+    return findings
 
 
 def _is_fence_view_async_s(ins: SassInsn) -> bool:
@@ -2476,13 +2632,14 @@ def rule_com_012_imad_wide_bank_conflict(ctx: AuditContext) -> list[AuditFinding
 
 
 def rule_com_013_urf_128b_quad_conflict(ctx: AuditContext) -> list[AuditFinding]:
-    """COM-013: 128-Bit Aligned Quad URF (`UR[4k:4k+3]`, `UR >> 2`) Multi-Quad Uniform Reads (#024)."""
+    """COM-013: 128-Bit Aligned Quad URF (`UR[4k:4k+3]`, `T_SM120=max(1,#q)`, `T_B300=max(2,#q)`, `UMOV=1c`, RD10)."""
     k = ctx.kernel
     if not k.insns:
         return []
 
     cfg = ctx.laws.get("common", {})
-    min_quads = int(cfg.get("urf_quad_min_quads", 2))
+    is_b300 = canonical_arch(ctx.arch) in SM103A_FAMILY
+    min_quads = int(cfg.get("urf_quad_min_quads", 3 if is_b300 else 2))
 
     spans: list[tuple[tuple[int, int] | None, list[int]]] = (
         [((lp.start, lp.end), list(lp.body_insns)) for lp in k.loops]
@@ -2562,6 +2719,20 @@ def rule_com_013_urf_128b_quad_conflict(ctx: AuditContext) -> list[AuditFinding]
             continue
 
         severity = "high" if (max_quads >= 3 or (win is not None and len(sites) >= 2)) else "medium"
+        if is_b300:
+            law_str = (
+                "B300 obeys T_B300 = max(2, #q) (<=2Q hits 0.466 wops/cy; 3Q drops to 0.320, "
+                "+45.6% 2Q win; UMOV = 1.0 op/cy; RD10 Y-B300-2); pack operands into <= 2 "
+                "aligned quads UR[4k:4k+3]."
+            )
+            impact = "+45.6% uniform ALU throughput (3c -> 2c on B300)"
+        else:
+            law_str = (
+                "SM120 obeys T_SM120 = max(1, #q) (1Q unlocks 0.851 wops/cy = 2.66x tput, "
+                "7.99x pJ_dyn, 1.86x pJ_tot & +30.3% TDP tput on UFFMA_1Q; RD10 Y-SM120-2a); "
+                "co-allocate simultaneously read UR operands into the same UR[4k:4k+3] quad."
+            )
+            impact = "2x..2.66x uniform ALU throughput (2-3c -> 1c on SM120)"
         findings.append(
             AuditFinding(
                 rule_id="COM-013",
@@ -2570,18 +2741,18 @@ def rule_com_013_urf_128b_quad_conflict(ctx: AuditContext) -> list[AuditFinding]
                 kernel=k.name,
                 window=win or (offending[0], offending[-1] + 1),
                 insn_indices=sorted(offending),
-                title="URF 128-Bit Quad Read-Port Conflict (|{UR >> 2}| >= 2)",
+                title=f"URF 128-Bit Quad Read-Port Conflict (|{{UR >> 2}}| >= {min_quads})",
                 detail=(
                     f"{len(sites)} uniform ALU instruction(s) read operands across >= {min_quads} "
                     f"distinct 128-bit aligned URF quads UR[4k:4k+3] (2-quad={two_q}, >=3-quad={three_q}, "
-                    f"max={max_quads} quads). Blackwell has a single 128-bit quad URF read port "
-                    "with cyc = max(II_ALU, |{UR_i >> 2}|) (no banking, no .reuse); co-allocate "
-                    "simultaneously read UR operands into the same UR[4k:4k+3] quad (Note #024)."
+                    f"max={max_quads} quads). {law_str}"
                 ),
-                estimated_impact="2x..3x uniform ALU throughput (2-3c -> 1c)",
+                estimated_impact=impact,
                 recommended_pass="forge",
                 metadata={
                     "kind": "urf_128b_quad_conflict",
+                    "min_quads": min_quads,
+                    "urf_law": "max(2, #q)" if is_b300 else "max(1, #q)",
                     "site_count": len(sites),
                     "max_quads": max_quads,
                     "two_quad_count": two_q,
@@ -2917,58 +3088,149 @@ def rule_com_014_scoreboard_arm_and_depbar(ctx: AuditContext) -> list[AuditFindi
             )
         )
 
-    # (d) > 54 (0x36) consecutive writes to a single SBx without wait (RD8 Front T C4)
+    # (d) > 54 (0x36) consecutive write_bar / read_bar ops to a single SBx without wait
+    #     (RD8 Front T C4 + RD11 Front AA: razor-sharp 54->55 cliff on SB0..SB5, CFG-aware across acyclic blocks)
     overflow_sites: list[dict[str, Any]] = []
     overflow_idxs: list[int] = []
-    for b_start, b_end, _b_succ in blk_ranges:
-        pending = [0] * 6
-        first_idx: list[int | None] = [None] * 6
-        max_seen = [0] * 6
-        overflow_at: list[int | None] = [None] * 6
-
-        for i in range(b_start, b_end):
-            ins = k.insns[i]
-            if ins.ctrl is None:
+    if k.blocks:
+        num_b = len(k.blocks)
+        in_pend = [[0] * 6 for _ in range(num_b)]
+        out_pend = [[0] * 6 for _ in range(num_b)]
+        cap_v = sb_max_writes + 64
+        # Forward monotone dataflow over non-back-edge CFG edges (avoids FP on small bounded loops
+        # while catching multi-block and diamond-in-loop >54 SBx overflows!)
+        back_edges: set[tuple[int, int]] = set()
+        for lp in k.loops:
+            hdr_blk = k.block_of(lp.header)
+            if hdr_blk is None:
                 continue
-            # Waits drain BEFORE this instruction issues and increments write_bar
-            if ins.ctrl.wait_mask:
-                wm = ins.ctrl.wait_mask
-                for sb in range(6):
-                    if wm & (1 << sb):
-                        pending[sb] = 0
-                        first_idx[sb] = None
-            dep_parsed = _parse_depbar_le(ins)
-            if dep_parsed is not None and ins.guard != "@!PT":
-                dsb, dk = dep_parsed
-                if dk == 0:
-                    pending[dsb] = 0
-                    first_idx[dsb] = None
-                elif dk > 0:
-                    pending[dsb] = min(pending[dsb], dk)
+            for be_idx in lp.backedges:
+                be_blk = k.block_of(be_idx)
+                if be_blk is not None:
+                    back_edges.add((be_blk.id, hdr_blk.id))
 
-            if ins.guard == "@!PT":
-                continue
-            wb = ins.ctrl.write_bar
-            if wb is not None and 0 <= wb < 6:
-                if first_idx[wb] is None:
-                    first_idx[wb] = i
-                pending[wb] += 1
-                if pending[wb] > max_seen[wb]:
-                    max_seen[wb] = pending[wb]
-                if pending[wb] > sb_max_writes and overflow_at[wb] is None:
-                    overflow_at[wb] = i
+        changed_sb = True
+        iters_sb = 0
+        while changed_sb and iters_sb < num_b + 8:
+            changed_sb = False
+            iters_sb += 1
+            for blk in k.blocks:
+                b = blk.id
+                merged = [0] * 6
+                for p_id in blk.pred:
+                    if 0 <= p_id < num_b and (p_id, b) not in back_edges:
+                        for sb in range(6):
+                            if out_pend[p_id][sb] > merged[sb]:
+                                merged[sb] = out_pend[p_id][sb]
+                if merged != in_pend[b]:
+                    in_pend[b] = merged
+                    changed_sb = True
+                pend = list(merged)
+                for i in range(blk.start, blk.end):
+                    ins = k.insns[i]
+                    if ins.ctrl is None:
+                        continue
+                    if ins.ctrl.wait_mask:
+                        wm = ins.ctrl.wait_mask
+                        for sb in range(6):
+                            if wm & (1 << sb):
+                                pend[sb] = 0
+                    dep_parsed = _parse_depbar_le(ins)
+                    if dep_parsed is not None and ins.guard != "@!PT":
+                        dsb, dk = dep_parsed
+                        pend[dsb] = 0 if dk == 0 else min(pend[dsb], dk)
+                    if ins.guard == "@!PT":
+                        continue
+                    wb = ins.ctrl.write_bar
+                    rb = ins.ctrl.read_bar
+                    if wb is not None and 0 <= wb < 6:
+                        pend[wb] = min(cap_v, pend[wb] + 1)
+                    if rb is not None and 0 <= rb < 6 and rb != wb:
+                        pend[rb] = min(cap_v, pend[rb] + 1)
+                if pend != out_pend[b]:
+                    out_pend[b] = pend
+                    changed_sb = True
 
-        for sb in range(6):
-            if max_seen[sb] > sb_max_writes:
-                ov_i = overflow_at[sb] if overflow_at[sb] is not None else b_start
-                overflow_sites.append({
-                    "scoreboard": sb,
-                    "max_consecutive_writes": max_seen[sb],
-                    "limit": sb_max_writes,
-                    "first_overflow_idx": ov_i,
-                    "block_range": [b_start, b_end],
-                })
-                overflow_idxs.append(ov_i)
+        for blk in k.blocks:
+            b = blk.id
+            pend = list(in_pend[b])
+            max_seen = [0] * 6
+            overflow_at: list[int | None] = [None] * 6
+            for i in range(blk.start, blk.end):
+                ins = k.insns[i]
+                if ins.ctrl is None:
+                    continue
+                if ins.ctrl.wait_mask:
+                    wm = ins.ctrl.wait_mask
+                    for sb in range(6):
+                        if wm & (1 << sb):
+                            pend[sb] = 0
+                dep_parsed = _parse_depbar_le(ins)
+                if dep_parsed is not None and ins.guard != "@!PT":
+                    dsb, dk = dep_parsed
+                    pend[dsb] = 0 if dk == 0 else min(pend[dsb], dk)
+                if ins.guard == "@!PT":
+                    continue
+                wb = ins.ctrl.write_bar
+                rb = ins.ctrl.read_bar
+                bars_here = [sb for sb in (wb, rb) if sb is not None and 0 <= sb < 6]
+                for sb in dict.fromkeys(bars_here):
+                    pend[sb] += 1
+                    if pend[sb] > max_seen[sb]:
+                        max_seen[sb] = pend[sb]
+                    if pend[sb] > sb_max_writes and overflow_at[sb] is None:
+                        overflow_at[sb] = i
+            for sb in range(6):
+                if max_seen[sb] > sb_max_writes:
+                    ov_i = overflow_at[sb] if overflow_at[sb] is not None else blk.start
+                    overflow_sites.append({
+                        "scoreboard": sb,
+                        "max_consecutive_writes": max_seen[sb],
+                        "limit": sb_max_writes,
+                        "first_overflow_idx": ov_i,
+                        "block_range": [blk.start, blk.end],
+                    })
+                    overflow_idxs.append(ov_i)
+    else:
+        for b_start, b_end, _b_succ in blk_ranges:
+            pending = [0] * 6
+            max_seen = [0] * 6
+            overflow_at = [None] * 6
+            for i in range(b_start, b_end):
+                ins = k.insns[i]
+                if ins.ctrl is None:
+                    continue
+                if ins.ctrl.wait_mask:
+                    wm = ins.ctrl.wait_mask
+                    for sb in range(6):
+                        if wm & (1 << sb):
+                            pending[sb] = 0
+                dep_parsed = _parse_depbar_le(ins)
+                if dep_parsed is not None and ins.guard != "@!PT":
+                    dsb, dk = dep_parsed
+                    pending[dsb] = 0 if dk == 0 else min(pending[dsb], dk)
+                if ins.guard == "@!PT":
+                    continue
+                wb = ins.ctrl.write_bar
+                rb = ins.ctrl.read_bar
+                bars_here = [sb for sb in (wb, rb) if sb is not None and 0 <= sb < 6]
+                for sb in dict.fromkeys(bars_here):
+                    pending[sb] += 1
+                    if pending[sb] > max_seen[sb]:
+                        max_seen[sb] = pending[sb]
+                    if pending[sb] > sb_max_writes and overflow_at[sb] is None:
+                        overflow_at[sb] = i
+            for sb in range(6):
+                if max_seen[sb] > sb_max_writes:
+                    ov_i = overflow_at[sb] if overflow_at[sb] is not None else b_start
+                    overflow_sites.append({
+                        "scoreboard": sb,
+                        "max_consecutive_writes": max_seen[sb],
+                        "limit": sb_max_writes,
+                        "first_overflow_idx": ov_i,
+                        "block_range": [b_start, b_end],
+                    })
+                    overflow_idxs.append(ov_i)
 
     if overflow_sites:
         idxs = sorted(set(overflow_idxs))
@@ -2981,16 +3243,17 @@ def rule_com_014_scoreboard_arm_and_depbar(ctx: AuditContext) -> list[AuditFindi
                 kernel=k.name,
                 window=(idxs[0], idxs[-1] + 1),
                 insn_indices=idxs,
-                title=f"Scoreboard Saturation (> {sb_max_writes} / 0x36 Consecutive Writes to Single SBx)",
+                title=f"Scoreboard Saturation (> {sb_max_writes} / 0x36 Consecutive Ops on Single SBx)",
                 detail=(
                     f"{len(overflow_sites)} scoreboard saturation event(s) exceed Blackwell's "
                     f"6 x {sb_max_writes} (0x36) outstanding-op capacity (worst: SB{worst['scoreboard']} "
-                    f"accumulated {worst['max_consecutive_writes']} consecutive writes without wait). "
-                    "Exceeding 54 writes on a single SBx hits the hardware saturation cliff on BOTH "
-                    "SM120 and B300; stripe writes across W0..W5 or insert a barrier wait (RD8 Front T C4)."
+                    f"accumulated {worst['max_consecutive_writes']} consecutive write_bar/read_bar ops "
+                    "without wait). Exceeding 54 ops on any SB0..SB5 triggers a razor-sharp issue cliff "
+                    "on BOTH SM120 (+683..723c) and B300 (+813..853c); stripe ops across free scoreboards "
+                    "(e.g. W4=32, W5=32 -> 3.68x SM120 / 4.09x B300 issue rescue, RD8/RD11 AA)."
                 ),
-                estimated_impact="Hardware scoreboard saturation stall cliff",
-                recommended_pass="tune",
+                estimated_impact="3.68x (SM120) / 4.09x (B300) issue-time rescue via W4/W5 striping",
+                recommended_pass="rewrite:sb-balance",
                 metadata={
                     "kind": "scoreboard_capacity_overflow",
                     "limit": sb_max_writes,
@@ -3782,45 +4045,889 @@ def rule_com_018_non_ftz_ex2_wrapper(ctx: AuditContext) -> list[AuditFinding]:
     ]
 
 
+_DIRTY_GLOBAL_WRITE_OPS = frozenset({
+    "STG", "ATOMG", "REDG", "ATOM", "RED", "UTMASTG", "UBLKRED",
+})
+_UMEMSETS_CONSUMER_OPS = frozenset({
+    "LDS", "LDSM", "STS", "STSM", "UTMASTG", "UBLKCP",
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA",
+})
+_HEX_LIT_RE = re.compile(r"\b(0x[0-9a-fA-F]+|\d+)\b")
+
+
+def _is_dirty_global_write(ins: SassInsn) -> bool:
+    op = ins.base_op.upper()
+    if op in _DIRTY_GLOBAL_WRITE_OPS:
+        return True
+    if op == "UBLKCP" and ".G.S" in ins.opcode_full.upper():
+        return True
+    return False
+
+
+def rule_com_019_cctl_rml2_dirty_discard(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-019: P0 `CCTL.E.RML2` (`discard.global.L2`) Silent Dirty-Write Data Obliteration Guard (RD10 Z1, RD12 GG-P5)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    rml2_idxs = [
+        ins.idx
+        for ins in k.insns
+        if ins.guard != "@!PT" and ins.base_op.upper() == "CCTL" and ins.has_modifier("RML2")
+    ]
+    if not rml2_idxs:
+        return []
+
+    # Forward CFG dataflow: can ANY dirty global write reach each CCTL.E.RML2?
+    dirty_reachable_sites: list[dict[str, Any]] = []
+    standalone_idxs: list[int] = []
+
+    if k.blocks:
+        num_b = len(k.blocks)
+        dirty_in = [False] * num_b
+        dirty_out = [False] * num_b
+        src_in: list[int | None] = [None] * num_b
+        src_out: list[int | None] = [None] * num_b
+        changed = True
+        while changed:
+            changed = False
+            for blk in k.blocks:
+                b = blk.id
+                d = dirty_in[b]
+                s_idx = src_in[b]
+                for i in range(blk.start, blk.end):
+                    ins = k.insns[i]
+                    if ins.guard == "@!PT":
+                        continue
+                    if _is_dirty_global_write(ins):
+                        d = True
+                        s_idx = i
+                if d != dirty_out[b] or (src_out[b] is None and s_idx is not None):
+                    dirty_out[b] = d
+                    if s_idx is not None:
+                        src_out[b] = s_idx
+                    changed = True
+                if d:
+                    for succ in blk.succ:
+                        if 0 <= succ < num_b:
+                            if not dirty_in[succ]:
+                                dirty_in[succ] = True
+                                changed = True
+                            if src_in[succ] is None and src_out[b] is not None:
+                                src_in[succ] = src_out[b]
+                                changed = True
+
+        for blk in k.blocks:
+            b = blk.id
+            d = dirty_in[b]
+            s_idx = src_in[b]
+            for i in range(blk.start, blk.end):
+                ins = k.insns[i]
+                if ins.guard == "@!PT":
+                    continue
+                if _is_dirty_global_write(ins):
+                    d = True
+                    s_idx = i
+                elif ins.base_op.upper() == "CCTL" and ins.has_modifier("RML2"):
+                    if d:
+                        dirty_reachable_sites.append({
+                            "cctl_idx": i,
+                            "dirty_write_idx": s_idx,
+                            "opcode": ins.opcode_full,
+                        })
+                    else:
+                        standalone_idxs.append(i)
+    else:
+        d = False
+        s_idx = None
+        for ins in k.insns:
+            if ins.guard == "@!PT":
+                continue
+            if _is_dirty_global_write(ins):
+                d = True
+                s_idx = ins.idx
+            elif ins.base_op.upper() == "CCTL" and ins.has_modifier("RML2"):
+                if d:
+                    dirty_reachable_sites.append({
+                        "cctl_idx": ins.idx,
+                        "dirty_write_idx": s_idx,
+                        "opcode": ins.opcode_full,
+                    })
+                else:
+                    standalone_idxs.append(ins.idx)
+
+    findings: list[AuditFinding] = []
+    if dirty_reachable_sites:
+        c_idxs = sorted({
+            idx
+            for s in dirty_reachable_sites
+            for idx in ([s["cctl_idx"]] + ([s["dirty_write_idx"]] if s["dirty_write_idx"] is not None else []))
+        })
+        findings.append(
+            AuditFinding(
+                rule_id="COM-019",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(c_idxs[0], c_idxs[-1] + 1),
+                insn_indices=c_idxs,
+                title="P0 CCTL.E.RML2 (discard.global.L2) Reachable From Dirty Global Writes",
+                detail=(
+                    f"{len(dirty_reachable_sites)} CCTL.E.RML2 instruction(s) are reachable from "
+                    "global write/atomic/TMA-store ops (STG/ATOMG/REDG/UTMASTG/UBLKCP.G.S/UBLKRED). "
+                    "On BOTH SM120 and B300 (RD10 Z-SM120-1B / Z-B300-1A, b8=0 & b8=1, local & remote die), "
+                    "CCTL.E.RML2 silently discards 100.0% of dirty L2 cache lines without DRAM writeback "
+                    "across st.wb/cg/cs/wt, st.release.sys+membar.sys, atomicAdd, partial-line writes, "
+                    "and prior completed kernels, reverting silently to stale DRAM bits. Use strictly on "
+                    "128 B-aligned, bounds-clamped, guaranteed-dead scratch buffers only."
+                ),
+                estimated_impact="Correctness / 100.0% silent dirty-write data obliteration",
+                recommended_pass=None,
+                metadata={
+                    "kind": "cctl_rml2_dirty_discard",
+                    "dirty_write_reachable": True,
+                    "count": len(dirty_reachable_sites),
+                    "sites": dirty_reachable_sites[:32],
+                },
+            )
+        )
+
+    if standalone_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="COM-019",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(standalone_idxs[0], standalone_idxs[-1] + 1),
+                insn_indices=sorted(standalone_idxs),
+                title="Standalone CCTL.E.RML2 (discard.global.L2) Silent Data-Loss Warning",
+                detail=(
+                    f"{len(standalone_idxs)} standalone CCTL.E.RML2 instruction(s) detected. Even "
+                    "without an in-kernel dirty write, CCTL.E.RML2 silently obliterates dirty L2 lines "
+                    "committed by PRIOR completed kernels across cudaDeviceSynchronize() on BOTH SM120 "
+                    "& B300, and unpredicated/unaligned calls corrupt up to 130,944 B past-buffer + "
+                    "64 B pre-buffer (RD10 Z1, RD12 GG-P5). Verify strict 128 B ptr/size alignment and "
+                    "dead-line-only bounds clamping."
+                ),
+                estimated_impact="Silent data loss on dirty or unaligned neighbor cache lines",
+                recommended_pass=None,
+                metadata={
+                    "kind": "cctl_rml2_standalone_discard",
+                    "dirty_write_reachable": False,
+                    "count": len(standalone_idxs),
+                },
+            )
+        )
+
+    return findings
+
+
+def _collect_static_reg_consts(k: KernelIR) -> tuple[dict[int, int], dict[int, int]]:
+    """Best-effort static map of constant immediates loaded into URn / Rn via UMOV / MOV."""
+    ur_const: dict[int, int] = {}
+    r_const: dict[int, int] = {}
+    for ins in k.insns:
+        if ins.guard == "@!PT":
+            continue
+        op = ins.base_op.upper()
+        if op == "UMOV" and len(ins.operands) >= 2:
+            dsts = ins.dst_ugprs()
+            if len(dsts) == 1:
+                src = ins.operands[1].strip()
+                if src.upper() == "URZ":
+                    ur_const[dsts[0]] = 0
+                else:
+                    try:
+                        ur_const[dsts[0]] = int(src, 0) & 0xFFFFFFFF
+                    except ValueError:
+                        ur_const.pop(dsts[0], None)
+        elif op == "MOV" and len(ins.operands) >= 2:
+            dsts = ins.dst_gprs()
+            if len(dsts) == 1:
+                src = ins.operands[1].strip()
+                if src.upper() == "RZ":
+                    r_const[dsts[0]] = 0
+                else:
+                    try:
+                        r_const[dsts[0]] = int(src, 0) & 0xFFFFFFFF
+                    except ValueError:
+                        r_const.pop(dsts[0], None)
+        else:
+            for u in ins.dst_ugprs():
+                ur_const.pop(u, None)
+            for r in ins.dst_gprs():
+                r_const.pop(r, None)
+    return ur_const, r_const
+
+
+def rule_com_020_umemsets_hazards(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-020: P0 `UMEMSETS.64` (`0x3cb`) `URZ`-Only Trap 715, Remote-CTA Trap 715 & Missing `FENCE.VIEW.ASYNC.S` (RD10 X7B/X2D)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    umemsets_insns = [
+        ins for ins in k.insns if ins.guard != "@!PT" and ins.base_op.upper() == "UMEMSETS"
+    ]
+    if not umemsets_insns:
+        return []
+
+    findings: list[AuditFinding] = []
+    ur_const, r_const = _collect_static_reg_consts(k)
+
+    non_urz_sites: list[dict[str, Any]] = []
+    remote_cta_sites: list[dict[str, Any]] = []
+
+    for ins in umemsets_insns:
+        # 1. Operand 1 (bits[39:32]) MUST be URZ (0xff); any UR0..UR63 traps 715 even when UR == 0!
+        if len(ins.operands) >= 2:
+            op1 = ins.operands[1].strip().upper()
+            if op1 != "URZ":
+                non_urz_sites.append({
+                    "idx": ins.idx,
+                    "opcode": ins.opcode_full,
+                    "operand1": ins.operands[1].strip(),
+                })
+
+        # 2. Remote-CTA DSMEM address (>= 0x1000000 / .CLUSTER / .DSMEM) triggers Trap 715
+        is_remote = ins.has_modifier("CLUSTER") or ins.has_modifier("DSMEM")
+        remote_reason = "cluster/dsmem modifier" if is_remote else ""
+        if not is_remote and ins.operands:
+            addr_op = ins.operands[0]
+            for m_lit in _HEX_LIT_RE.finditer(addr_op):
+                try:
+                    val = int(m_lit.group(1), 0)
+                except ValueError:
+                    continue
+                if val >= 0x1000000:
+                    is_remote = True
+                    remote_reason = f"literal address 0x{val:x} >= 0x1000000"
+                    break
+            if not is_remote:
+                for m_u in _UGPR_TOKEN_RE.finditer(addr_op):
+                    u = int(m_u.group(1))
+                    if u in ur_const and ur_const[u] >= 0x1000000:
+                        is_remote = True
+                        remote_reason = f"UR{u}=0x{ur_const[u]:x} >= 0x1000000"
+                        break
+            if not is_remote:
+                for m_r in _GPR_TOKEN_RE.finditer(addr_op):
+                    r = int(m_r.group(1))
+                    if r in r_const and r_const[r] >= 0x1000000:
+                        is_remote = True
+                        remote_reason = f"R{r}=0x{r_const[r]:x} >= 0x1000000"
+                        break
+        if is_remote:
+            remote_cta_sites.append({
+                "idx": ins.idx,
+                "opcode": ins.opcode_full,
+                "addr": ins.operands[0] if ins.operands else "",
+                "reason": remote_reason,
+            })
+
+    if non_urz_sites:
+        idxs = [int(s["idx"]) for s in non_urz_sites]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-020",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 UMEMSETS.64 Non-URZ Operand 1 Unconditional Trap 715",
+                detail=(
+                    f"{len(non_urz_sites)} UMEMSETS instruction(s) encode operand 1 != URZ "
+                    f"(e.g. {non_urz_sites[0]['operand1']} at insn {non_urz_sites[0]['idx']}). "
+                    "On BOTH SM120 and B300 (RD10 X-SM120-2D / X-B300-X7B), UMEMSETS.64 (0x3cb) "
+                    "requires bits[39:32] == 0xff (URZ) unconditionally at decode time; passing ANY "
+                    "UR0..UR63 (even when register value == 0x0!) triggers CUDA_ERROR_ILLEGAL_INSTRUCTION (715)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "umemsets_non_urz_trap715",
+                    "trap": "umemsets_illegal_trap715",
+                    "count": len(non_urz_sites),
+                    "sites": non_urz_sites[:32],
+                },
+            )
+        )
+
+    if remote_cta_sites:
+        idxs = [int(s["idx"]) for s in remote_cta_sites]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-020",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 UMEMSETS.64 Remote-CTA DSMEM Target Trap 715",
+                detail=(
+                    f"{len(remote_cta_sites)} UMEMSETS instruction(s) target a remote-CTA DSMEM "
+                    f"address ({remote_cta_sites[0]['reason']} at insn {remote_cta_sites[0]['idx']}). "
+                    "On BOTH SM120 and B300 (RD10 X-SM120-2D / X-B300-X7B), UMEMSETS.64 is CTA-local "
+                    "only and triggers Trap 715 on remote-CTA DSMEM aliases."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "umemsets_remote_cta_trap715",
+                    "trap": "umemsets_illegal_trap715",
+                    "count": len(remote_cta_sites),
+                    "sites": remote_cta_sites[:32],
+                },
+            )
+        )
+
+    # 3. Forward CFG dataflow: UMEMSETS -> SMEM / async consumer without FENCE.VIEW.ASYNC.S
+    fence_sites: list[dict[str, Any]] = []
+    offending: list[int] = []
+
+    if k.blocks:
+        num_b = len(k.blocks)
+        dirty_in = [False] * num_b
+        dirty_out = [False] * num_b
+        insuff_in = [False] * num_b
+        insuff_out = [False] * num_b
+        src_in: list[int | None] = [None] * num_b
+        src_out: list[int | None] = [None] * num_b
+
+        changed = True
+        while changed:
+            changed = False
+            for blk in k.blocks:
+                b = blk.id
+                d = dirty_in[b]
+                insuff = insuff_in[b]
+                s_idx = src_in[b]
+                for i in range(blk.start, blk.end):
+                    ins = k.insns[i]
+                    if ins.guard == "@!PT":
+                        continue
+                    op = ins.base_op.upper()
+                    if op == "UMEMSETS":
+                        d = True
+                        s_idx = i
+                        insuff = False
+                    elif _is_fence_view_async_s(ins):
+                        d = False
+                        s_idx = None
+                        insuff = False
+                    elif op in ("BAR", "MEMBAR") and d:
+                        insuff = True
+                if d != dirty_out[b] or insuff != insuff_out[b] or (src_out[b] is None and s_idx is not None):
+                    dirty_out[b] = d
+                    insuff_out[b] = insuff
+                    if s_idx is not None:
+                        src_out[b] = s_idx
+                    changed = True
+                if d:
+                    for succ in blk.succ:
+                        if 0 <= succ < num_b:
+                            if not dirty_in[succ]:
+                                dirty_in[succ] = True
+                                changed = True
+                            if insuff and not insuff_in[succ]:
+                                insuff_in[succ] = True
+                                changed = True
+                            if src_in[succ] is None and src_out[b] is not None:
+                                src_in[succ] = src_out[b]
+                                changed = True
+
+        for blk in k.blocks:
+            b = blk.id
+            d = dirty_in[b]
+            insuff = insuff_in[b]
+            s_idx = src_in[b]
+            for i in range(blk.start, blk.end):
+                ins = k.insns[i]
+                if ins.guard == "@!PT":
+                    continue
+                op = ins.base_op.upper()
+                if op == "UMEMSETS":
+                    d = True
+                    s_idx = i
+                    insuff = False
+                elif _is_fence_view_async_s(ins):
+                    d = False
+                    s_idx = None
+                    insuff = False
+                elif op in ("BAR", "MEMBAR") and d:
+                    insuff = True
+                elif op in _UMEMSETS_CONSUMER_OPS and d:
+                    fence_sites.append({
+                        "umemsets_idx": s_idx,
+                        "consumer_idx": i,
+                        "consumer_op": ins.opcode_full,
+                        "had_insufficient_bar_or_membar": insuff,
+                    })
+                    if s_idx is not None:
+                        offending.append(s_idx)
+                    offending.append(i)
+    else:
+        d = False
+        insuff = False
+        s_idx = None
+        for ins in k.insns:
+            if ins.guard == "@!PT":
+                continue
+            op = ins.base_op.upper()
+            if op == "UMEMSETS":
+                d = True
+                s_idx = ins.idx
+                insuff = False
+            elif _is_fence_view_async_s(ins):
+                d = False
+                s_idx = None
+                insuff = False
+            elif op in ("BAR", "MEMBAR") and d:
+                insuff = True
+            elif op in _UMEMSETS_CONSUMER_OPS and d:
+                fence_sites.append({
+                    "umemsets_idx": s_idx,
+                    "consumer_idx": ins.idx,
+                    "consumer_op": ins.opcode_full,
+                    "had_insufficient_bar_or_membar": insuff,
+                })
+                if s_idx is not None:
+                    offending.append(s_idx)
+                offending.append(ins.idx)
+
+    if fence_sites:
+        idxs = sorted(set(offending))
+        insuff_cnt = sum(1 for s in fence_sites if s["had_insufficient_bar_or_membar"])
+        ops_seen = sorted({str(s["consumer_op"]) for s in fence_sites})[:6]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-020",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 UMEMSETS.64 Consumer Missing FENCE.VIEW.ASYNC.S (Torn-Read Hazard)",
+                detail=(
+                    f"{len(fence_sites)} SMEM/async consumer(s) ({', '.join(ops_seen)}) are reachable "
+                    f"from UMEMSETS without an intervening FENCE.VIEW.ASYNC.S ({insuff_cnt} site(s) "
+                    "had only BAR/MEMBAR in between). On B300 (100/100 torn reads across full 1,024c "
+                    "sweep, zero LDS stall) and SM120 (99/100 unsync torn reads; BAR.SYNC does NOT "
+                    "drain DMA), `fence.proxy.async.shared::cta` (`FENCE.VIEW.ASYNC.S`) is mandatory "
+                    "(RD10 X-SM120-2B / X-B300-X7B)."
+                ),
+                estimated_impact="Correctness / 99-100% deterministic torn SMEM reads",
+                recommended_pass=None,
+                metadata={
+                    "kind": "umemsets_missing_fence_view",
+                    "count": len(fence_sites),
+                    "insufficient_bar_or_membar_count": insuff_cnt,
+                    "sites": fence_sites[:32],
+                },
+            )
+        )
+
+    return findings
+
+
+def rule_com_021_match_any_cliff(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-021: `MATCH.ANY(U)` `11c/U` (`U64: +13c/U`) Microcode Sequencer Cost & Energy Cliff (RD10 Y3b)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("common", {})
+    is_b300 = canonical_arch(ctx.arch) in SM103A_FAMILY
+    base_cy = float(cfg.get("match_any_base_cy", 27.38 if is_b300 else 17.75))
+    per_u_cy = float(cfg.get("match_any_per_u_cy", 11.0))
+
+    match_any_insns = [
+        ins
+        for ins in k.insns
+        if ins.guard != "@!PT" and ins.base_op.upper() == "MATCH" and ins.has_modifier("ANY")
+    ]
+    if not match_any_insns:
+        return []
+
+    idxs = [ins.idx for ins in match_any_insns]
+    in_loop = any(k.loop_of(i) is not None for i in idxs)
+    has_u64 = any(ins.has_modifier("U64") or ins.has_modifier("64") for ins in match_any_insns)
+    eff_per_u = 13.0 if has_u64 else per_u_cy
+    worst_lat_u32 = base_cy + eff_per_u * 32.0
+    energy_span = "22.66x (750 pJ_dyn -> 58.9 nJ_tot)" if is_b300 else "15.0x-21.25x (792 pJ_dyn -> 23.7 nJ_tot)"
+    lp = next((k.loop_of(i) for i in idxs if k.loop_of(i) is not None), None)
+    win = (lp.start, lp.end) if lp is not None else (idxs[0], idxs[-1] + 1)
+    return [
+        AuditFinding(
+            rule_id="COM-021",
+            severity="high" if in_loop else "medium",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=win,
+            insn_indices=idxs,
+            title="MATCH.ANY(U) Data-Dependent Microcode Sequencer Cliff (11c/U, 1/(8U) Rate)",
+            detail=(
+                f"{len(idxs)} MATCH.ANY instruction(s) detected (in_loop={in_loop}, u64={has_u64}). "
+                f"On {ctx.arch} (RD10 Y-SM120-3b / Y-B300-3b), MATCH.ANY scales linearly with unique "
+                f"values U in [1..32]: L_net(U) = {base_cy:.2f} + {eff_per_u:.1f}*U cycles "
+                f"(up to {worst_lat_u32:.0f}c at U=32!), Tput(U) = 1/(8*U) wops/cy/SMSP (32x span), "
+                f"and {energy_span} energy cliff (MATCH.ALL.U32 is constant 55.8c SM120 / 38.4c B300). "
+                "For all-distinct or high-U (>8) MoE routing, prefer SMEM bitmaps or pre-sorting."
+            ),
+            estimated_impact=f"up to {worst_lat_u32:.0f}c stall & {energy_span} energy at U=32",
+            recommended_pass=None,
+            metadata={
+                "kind": "match_any_microcode_cliff",
+                "count": len(idxs),
+                "in_loop": in_loop,
+                "has_u64": has_u64,
+                "base_cy": base_cy,
+                "per_u_cy": eff_per_u,
+                "worst_lat_u32_cy": round(worst_lat_u32, 2),
+            },
+        )
+    ]
+
+
+def _parse_atoms_dst_and_src(ins: SassInsn) -> tuple[str, bool, str | None]:
+    """Parse ``ATOMS`` operands -> ``(dst_token, dst_is_rz, last_non_bracket_src_token)``."""
+    if not ins.operands:
+        return ("", False, None)
+    op0 = ins.operands[0].strip()
+    if _is_pred_token(op0) and len(ins.operands) >= 2:
+        dst_tok = ins.operands[1].strip()
+        rest = ins.operands[2:]
+    else:
+        dst_tok = op0
+        rest = ins.operands[1:]
+    dst_is_rz = dst_tok.upper() == "RZ"
+    src_tok: str | None = None
+    for tok in reversed(rest):
+        t = tok.strip()
+        if "[" not in t:
+            src_tok = t
+            break
+    return (dst_tok, dst_is_rz, src_tok)
+
+
+def rule_com_022_atoms_popc_cliff_and_cast_spin(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-022: `ATOMS.POPC.INC.32` `16x`/`32x` Trigger-Cliff & `ATOMS.CAST.SPIN` (`F32`/`U64`) Linter (RD12 EE)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    atoms_insns = [ins for ins in k.insns if ins.guard != "@!PT" and ins.base_op.upper() == "ATOMS"]
+    if not atoms_insns:
+        return []
+
+    is_b300 = canonical_arch(ctx.arch) in SM103A_FAMILY
+    findings: list[AuditFinding] = []
+
+    # (a) ATOMS.CAST.SPIN (F32) / ATOMS.CAST.SPIN.64 (U64) software CAS spin-loop storm
+    cast_spin_insns = [
+        ins for ins in atoms_insns if ins.has_modifier("CAST") and ins.has_modifier("SPIN")
+    ]
+    if cast_spin_insns:
+        cs_idxs = [ins.idx for ins in cast_spin_insns]
+        in_loop = any(k.loop_of(i) is not None for i in cs_idxs)
+        has_64 = any(ins.has_modifier("64") for ins in cast_spin_insns)
+        lp = next((k.loop_of(i) for i in cs_idxs if k.loop_of(i) is not None), None)
+        win = (lp.start, lp.end) if lp is not None else (cs_idxs[0], cs_idxs[-1] + 1)
+        findings.append(
+            AuditFinding(
+                rule_id="COM-022",
+                severity="high" if in_loop else "medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=win,
+                insn_indices=cs_idxs,
+                title="ATOMS.CAST.SPIN Software CAS Spin Storm (No Native F32/U64 SMEM Atomic ALU)",
+                detail=(
+                    f"{len(cs_idxs)} ATOMS.CAST.SPIN{'.64' if has_64 else ''} instruction(s) detected "
+                    f"(in_loop={in_loop}, u64={has_64}). Neither SM120 nor B300 has native F32 or U64 "
+                    "SMEM atomic ALUs (96c SBDA / 3,145-3,433c SA lat / 1,709-2,239c CTA spin storm, "
+                    "RD12 EE). For F32 hotspots use SHFL.BFLY + ELECT + 1-lane ATOMS (10.9-18.1x warp / "
+                    "35.7-46.0x CTA speedup, 9.4-16.9x lower pJ_dyn); for U64 counters that fit in 32b "
+                    "narrow to uint32_t to unlock native ATOMS.POPC.INC.32 (1.0-2.0c)."
+                ),
+                estimated_impact="10.9-46.0x speedup / 9.4-16.9x lower pJ_dyn via SHFL+ELECT or u32",
+                recommended_pass=None,
+                metadata={
+                    "kind": "atoms_cast_spin_smem",
+                    "count": len(cs_idxs),
+                    "in_loop": in_loop,
+                    "has_64": has_64,
+                },
+            )
+        )
+
+    # (b) ATOMS.POPC.INC.32 trigger cliffs (explicitly exempting ATOMS.POPC.INC.32 RZ and
+    #     ATOMS.INC RZ, [...], 0xffffffff per RD12 EE-B300-2.3!)
+    _li, live_out, _peak = compute_gpr_liveness(k)
+    cliff_sites: list[dict[str, Any]] = []
+    cliff_idxs: list[int] = []
+
+    for ins in atoms_insns:
+        if ins.has_modifier("CAST") and ins.has_modifier("SPIN"):
+            continue
+        dst_tok, dst_is_rz, src_tok = _parse_atoms_dst_and_src(ins)
+
+        if ins.has_modifier("POPC"):
+            # ATOMS.POPC.INC.32 RZ is the golden 1.0c (B300) / 2.0c (SM120) coalescer!
+            if not dst_is_rz:
+                cliff_idxs.append(ins.idx)
+                cliff_sites.append({
+                    "idx": ins.idx,
+                    "opcode": ins.opcode_full,
+                    "reason": "live_rd_on_popc_inc",
+                    "dst": dst_tok,
+                })
+            continue
+
+        if ins.has_modifier("INC"):
+            wrap_val: int | None = None
+            if src_tok is not None:
+                try:
+                    wrap_val = int(src_tok, 0) & 0xFFFFFFFF
+                except ValueError:
+                    wrap_val = None
+            # RD12 EE-B300-2.3: red.shared.inc.u32 [a], 0xffffffff lowers to ATOMS.POPC.INC.32 RZ -> NO cliff!
+            if dst_is_rz and wrap_val == 0xFFFFFFFF:
+                continue
+            reason = (
+                "live_rd_on_atoms_inc"
+                if not dst_is_rz
+                else (
+                    f"wrap_lt_uint_max (0x{wrap_val:x})"
+                    if wrap_val is not None
+                    else f"runtime_wrap ({src_tok})"
+                )
+            )
+            cliff_idxs.append(ins.idx)
+            cliff_sites.append({
+                "idx": ins.idx,
+                "opcode": ins.opcode_full,
+                "reason": reason,
+                "dst": dst_tok,
+                "src": src_tok,
+            })
+            continue
+
+        if ins.has_modifier("ADD"):
+            if dst_is_rz:
+                # Discarded-return ATOMS.ADD RZ misses POPC.INC.32 coalescer (16x SM120 / 32x B300 cliff)
+                cliff_idxs.append(ins.idx)
+                cliff_sites.append({
+                    "idx": ins.idx,
+                    "opcode": ins.opcode_full,
+                    "reason": f"atoms_add_rz_misses_popc ({src_tok})",
+                    "dst": dst_tok,
+                    "src": src_tok,
+                })
+            else:
+                # Only flag live-Rd ATOMS.ADD when Rd is DEAD after insn (never regress live count+rank!)
+                dst_gprs = ins.dst_gprs()
+                if dst_gprs and all(r not in live_out[ins.idx] for r in dst_gprs):
+                    cliff_idxs.append(ins.idx)
+                    cliff_sites.append({
+                        "idx": ins.idx,
+                        "opcode": ins.opcode_full,
+                        "reason": "dead_rd_prevents_popc_coalescer",
+                        "dst": dst_tok,
+                        "src": src_tok,
+                    })
+
+    if cliff_sites:
+        in_loop = any(k.loop_of(i) is not None for i in cliff_idxs)
+        speed_x = "32x" if is_b300 else "16x"
+        energy_x = "11.9-33.2x" if is_b300 else "9.1-17.1x"
+        lp = next((k.loop_of(i) for i in cliff_idxs if k.loop_of(i) is not None), None)
+        win = (lp.start, lp.end) if lp is not None else (cliff_idxs[0], cliff_idxs[-1] + 1)
+        findings.append(
+            AuditFinding(
+                rule_id="COM-022",
+                severity="high" if in_loop else "medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=win,
+                insn_indices=sorted(cliff_idxs),
+                title=f"ATOMS.POPC.INC.32 Trigger Cliff ({speed_x} Speed / {energy_x} pJ_dyn Drop)",
+                detail=(
+                    f"{len(cliff_sites)} SMEM atomic(s) fall off Blackwell's ATOMS.POPC.INC.32 "
+                    f"hardware coalescer (e.g. insn {cliff_sites[0]['idx']} {cliff_sites[0]['opcode']}: "
+                    f"{cliff_sites[0]['reason']}), dropping {speed_x} in throughput and {energy_x} in "
+                    "pJ_dyn (RD12 EE). For +1 histograms, emit compile-time `+1` with discarded return "
+                    "(`red.shared.add.u32 [a], 1` or `red.shared.inc.u32 [a], 0xffffffff` -> "
+                    "ATOMS.POPC.INC.32 RZ at 1.0c B300 / 2.0c SM120); for arbitrary U32 values use "
+                    "REDUX.SUM + ELECT + 1-lane ATOMS (2.8x speed / 3.5-4.3x pJ_dyn)."
+                ),
+                estimated_impact=f"up to {speed_x} SMEM atomic throughput / {energy_x} lower pJ_dyn",
+                recommended_pass=None,
+                metadata={
+                    "kind": "atoms_popc_cliff",
+                    "count": len(cliff_sites),
+                    "in_loop": in_loop,
+                    "sites": cliff_sites[:32],
+                },
+            )
+        )
+
+    return findings
+
+
+def rule_com_023_ucgabar_relaxed(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-023: Full `ERRBAR + CGAERRBAR + UCGABAR_ARV` Cluster Arrive -> `.relaxed` Cure (RD10 X4B/X12)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    if not any(ins.base_op.upper() == "UCGABAR_ARV" for ins in k.insns):
+        return []
+
+    sites: list[dict[str, Any]] = []
+    offending: list[int] = []
+    blk_ranges = [(blk.start, blk.end) for blk in k.blocks] if k.blocks else [(0, len(k.insns))]
+
+    for b_start, b_end in blk_ranges:
+        for i in range(b_start, b_end):
+            ins = k.insns[i]
+            if ins.guard == "@!PT" or ins.base_op.upper() != "UCGABAR_ARV":
+                continue
+            err_idxs: list[int] = []
+            for p in range(max(b_start, i - 6), i):
+                pop = k.insns[p].base_op.upper()
+                if pop in ("ERRBAR", "CGAERRBAR"):
+                    err_idxs.append(p)
+                elif pop in ("UCGABAR_ARV", "UCGABAR_WAIT", "EXIT", "RET"):
+                    err_idxs.clear()
+            if err_idxs:
+                sites.append({"ucgabar_arv_idx": i, "errbar_indices": list(err_idxs)})
+                offending.extend(err_idxs)
+                offending.append(i)
+
+    if not sites:
+        return []
+
+    idxs = sorted(set(offending))
+    in_loop = any(k.loop_of(i) is not None for i in idxs)
+    is_b300 = canonical_arch(ctx.arch) in SM103A_FAMILY
+    save_str = "-264.1c (3.08-3.67x, 363-391c -> 99-127c)" if is_b300 else "-286..-291c (3.31x, 409-418c -> 123-126c)"
+    lp = next((k.loop_of(i) for i in idxs if k.loop_of(i) is not None), None)
+    win = (lp.start, lp.end) if lp is not None else (idxs[0], idxs[-1] + 1)
+    return [
+        AuditFinding(
+            rule_id="COM-023",
+            severity="medium" if in_loop else "low",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=win,
+            insn_indices=idxs,
+            title="Full Cluster Barrier Arrive (ERRBAR+CGAERRBAR+UCGABAR_ARV -> .relaxed)",
+            detail=(
+                f"{len(sites)} full cluster barrier arrive sequence(s) (ERRBAR/CGAERRBAR + UCGABAR_ARV) "
+                f"detected (in_loop={in_loop}). Replacing `barrier.cluster.arrive.aligned` with "
+                f"`barrier.cluster.arrive.relaxed.aligned` skips ERRBAR+CGAERRBAR ONLY and saves "
+                f"{save_str} while hiding ~48-68c split-phase compute (NOTE: CCTL.IVALL is STILL "
+                "emitted unconditionally after UCGABAR_WAIT on both SM120 and B300, RD10 X4B/X12)."
+            ),
+            estimated_impact=f"{save_str} per cluster sync",
+            recommended_pass=None,
+            metadata={
+                "kind": "ucgabar_full_arrive_use_relaxed",
+                "count": len(sites),
+                "in_loop": in_loop,
+                "preserves_cctl_ivall": True,
+                "sites": sites[:32],
+            },
+        )
+    ]
+
+
 def count_rd8_p0_soundness_violations(kernel: KernelIR, arch: str) -> dict[str, int]:
-    """Count critical RD8/RD9 P0 silicon soundness violations on ``kernel``.
+    """Count critical RD8/RD9/RD10/RD11/RD12 P0 silicon soundness violations on ``kernel``.
 
     Used fail-closed by Gate 1 (`CertificationFunnel._check_gate1` & `RewritePipeline`)
-    to block any schedule or rewrite that introduces a new P0 hardware corruption bug:
+    to block any schedule or rewrite that introduces a new P0 hardware corruption bug or Trap 715/719:
       - ``COM-014`` critical: ``[Wx:Y:S01] -> [Bx]`` (0% pass), ``DEPBAR.LE S<4`` (12.5-55% fail),
         ``S2UR`` missing ``write_bar``, ``R2UR`` Tier-3 Stage-0 ``12c(Y=0)``.
-      - ``COM-015`` critical: single-buffered ``LDGSTS.E.BYPASS`` SMEM WAW across ``DEPBAR.LE k>=1`` (100% corruption).
-      - ``COM-006`` critical: ``S2UR`` non-uniform SR (``SR_TID.*``/``SR_LANEID``/``SR_VIRTID``) silent-zero trap,
-        AND ``opex_stall_yield`` (``[Y=1, S12..S15]`` silently collapses to ``<=1c`` / ``<8c`` on B300, RD9 RedTeam-V).
-      - ``S103-013`` critical (``sm_103a`` / ``sm_100a``): B300 ``tcgen05`` 5-tier UR/UP latency floor
-        (``1/2/8/9/10c`` across ``operands`` & ``@UPx`` guard + strict ``Y=0`` at ``S>=12``, RD9 RedTeam-V).
+      - ``COM-015`` critical: single-buffered ``LDGSTS.E.BYPASS`` SMEM WAW across ``DEPBAR.LE k>=1``.
+      - ``COM-006`` critical: ``S2UR`` non-uniform SR silent-zero trap & ``opex_stall_yield`` (``[Y=1, S12..S15]``).
+      - ``COM-008`` critical (B300): ``BAR.SYNC.DEFER_BLOCKING`` ``stall < 8`` (8,101c bypass even with MEMBAR!).
+      - ``COM-019`` critical: ``CCTL.E.RML2`` reachable from dirty global writes (100% silent data loss).
+      - ``COM-020`` critical: ``UMEMSETS.64`` non-``URZ`` / remote-CTA Trap 715 & missing ``FENCE.VIEW.ASYNC.S``.
+      - ``S120-008`` critical (SM120): SM120 ISA Trap 715 guards (``UFHADD/UFHFMA .FTZ/.FMZ``, ``UF2FP`` non-``URZ``,
+        ``UTCATOMSWS``/``CREDUX``/``FFMA2``/``MUFU.*.F16x2``).
+      - ``S103-013`` critical (B300): ``tcgen05`` 5-tier UR/UP latency floor + strict ``Y=0`` at ``S>=12``.
+      - ``S103-014`` critical (B300): ``UTCCP -> LDTM`` RAW without ``UTCBAR``.
+      - ``S103-015`` critical (B300): ``cta_group::2`` ``sB`` WAR & multi-warp ``UTCATOMSWS.2CTA`` Trap 719.
+      - ``S103-016`` critical (B300): 17 SM120 UFPU/SIMD opcodes + 14 non-``EX2`` packed ``MUFU`` + ``UF2FP`` non-``URZ`` Trap 715.
+      - ``S103-017`` critical (B300): NVFP4 ``cvt.rs.e2m1x4`` ``0x00ff00ff`` dup-16 PRNG bias bug.
+      - ``S103-018`` critical (B300): ``BRA`` / ``BRA.U`` ``stall < 4`` wrong-path speculative fetch hazard.
     """
-    ctx = AuditContext(kernel=kernel, arch=arch, laws={})
+    canon = canonical_arch(arch)
+    ctx = AuditContext(kernel=kernel, arch=canon, laws={})
     counts: dict[str, int] = {}
+
+    def _add(key: str, f: AuditFinding) -> None:
+        n = int(f.metadata.get("hazard_count", f.metadata.get("count", len(f.insn_indices) or 1)))
+        counts[key] = counts.get(key, 0) + max(1, n)
+
     for f in rule_com_014_scoreboard_arm_and_depbar(ctx):
         if f.severity == "critical":
-            kind = str(f.metadata.get("kind", "com014"))
-            n = int(f.metadata.get("count", f.metadata.get("hazard_count", len(f.insn_indices) or 1)))
-            counts[f"COM-014:{kind}"] = counts.get(f"COM-014:{kind}", 0) + max(1, n)
+            _add(f"COM-014:{f.metadata.get('kind', 'com014')}", f)
     for f in rule_com_015_ldgsts_bypass_waw(ctx):
         if f.severity == "critical":
-            n = int(f.metadata.get("count", f.metadata.get("hazard_count", len(f.insn_indices) or 1)))
-            counts["COM-015:ldgsts_bypass_waw"] = counts.get("COM-015:ldgsts_bypass_waw", 0) + max(1, n)
+            _add("COM-015:ldgsts_bypass_waw", f)
     for f in rule_com_006_silent_traps(ctx):
         trap = f.metadata.get("trap")
         if f.severity == "critical" and trap in ("s2ur_nonuniform_sr_zero", "opex_stall_yield"):
-            n = int(f.metadata.get("count", len(f.insn_indices) or 1))
-            key = f"COM-006:{trap}"
-            counts[key] = counts.get(key, 0) + max(1, n)
-    if canonical_arch(arch) in SM103A_FAMILY:
-        from sasskit.audit.rules_sm103a import rule_s103_013_tcgen05_ur_up_latency
+            _add(f"COM-006:{trap}", f)
+    if canon in SM103A_FAMILY:
+        for f in rule_com_008_bar_defer_blocking_slip_past(ctx):
+            if f.severity == "critical" and f.metadata.get("trap") == "b300_bar_defer_blocking_stall_lt8":
+                _add("COM-008:b300_bar_defer_blocking_stall_lt8", f)
+    for f in rule_com_019_cctl_rml2_dirty_discard(ctx):
+        if f.severity == "critical":
+            _add(f"COM-019:{f.metadata.get('kind', 'cctl_rml2_dirty_discard')}", f)
+    for f in rule_com_020_umemsets_hazards(ctx):
+        if f.severity == "critical":
+            _add(f"COM-020:{f.metadata.get('kind', 'umemsets')}", f)
 
-        for f in rule_s103_013_tcgen05_ur_up_latency(ctx):
+    if canon in SM120_FAMILY:
+        from sasskit.audit.rules_sm120 import rule_s120_008_isa_trap715_guards
+
+        for f in rule_s120_008_isa_trap715_guards(ctx):
             if f.severity == "critical":
-                n = int(f.metadata.get("hazard_count", f.metadata.get("count", len(f.insn_indices) or 1)))
-                counts["S103-013:tcgen05_ur_up_latency"] = (
-                    counts.get("S103-013:tcgen05_ur_up_latency", 0) + max(1, n)
-                )
+                _add(f"S120-008:{f.metadata.get('kind', 'trap715')}", f)
+
+    if canon in SM103A_FAMILY:
+        from sasskit.audit.rules_sm103a import (
+            rule_s103_013_tcgen05_ur_up_latency,
+            rule_s103_014_utccp_ldtm_raw,
+            rule_s103_015_2cta_sb_war_and_alloc,
+            rule_s103_016_sm103a_trap715_guards,
+            rule_s103_017_cvt_rs_rbits_and_rn_fusion,
+            rule_s103_018_b300_bra_stall_floor,
+        )
+
+        for rule_fn, default_key in (
+            (rule_s103_013_tcgen05_ur_up_latency, "S103-013:tcgen05_ur_up_latency"),
+            (rule_s103_014_utccp_ldtm_raw, "S103-014:utccp_ldtm_raw"),
+            (rule_s103_015_2cta_sb_war_and_alloc, "S103-015"),
+            (rule_s103_016_sm103a_trap715_guards, "S103-016"),
+            (rule_s103_017_cvt_rs_rbits_and_rn_fusion, "S103-017"),
+            (rule_s103_018_b300_bra_stall_floor, "S103-018:b300_bra_stall_below_4"),
+        ):
+            for f in rule_fn(ctx):
+                if f.severity == "critical":
+                    kname = (
+                        default_key
+                        if ":" in default_key
+                        else f"{default_key}:{f.metadata.get('kind', 'p0')}"
+                    )
+                    _add(kname, f)
     return counts
 
 
@@ -3856,4 +4963,9 @@ COMMON_RULES = (
     ("COM-016", rule_com_016_lds_addr_post_fifo_war),
     ("COM-017", rule_com_017_pdl_preexit_redundant_fence),
     ("COM-018", rule_com_018_non_ftz_ex2_wrapper),
+    ("COM-019", rule_com_019_cctl_rml2_dirty_discard),
+    ("COM-020", rule_com_020_umemsets_hazards),
+    ("COM-021", rule_com_021_match_any_cliff),
+    ("COM-022", rule_com_022_atoms_popc_cliff_and_cast_spin),
+    ("COM-023", rule_com_023_ucgabar_relaxed),
 )

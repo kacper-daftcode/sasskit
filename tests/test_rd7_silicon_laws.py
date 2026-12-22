@@ -390,10 +390,11 @@ def test_fence_in_var_lat_and_bar_defer_blocking_sets() -> None:
     assert "FENCE" in _BAR_DEFER_BLOCKING_FENCE_OPS
 
     # Verify COM-008 recognizes FENCE.VIEW.ASYNC.S as stopping BAR.SYNC.DEFER_BLOCKING timer slip-past
+    # (B300 requires >= S08 per RD11 BB-B300-6!)
     engine = _offline_engine(rules={"COM-008"})
     fenced = """
 .entry bar_fenced_with_fence_view
-    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
+    [B------:R-:W-:-:S08] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
     [B------:R-:W-:-:S06] FENCE.VIEW.ASYNC.S ;
     [B------:R-:W-:-:S06] CS2R R2, SR_CLOCKLO ;
     [B------:R-:W-:-:S05] EXIT ;
@@ -889,9 +890,9 @@ L_k:
     assert ws_path in cand_dirs and root_ws_path in cand_dirs
     assert cand_dirs.index(ws_path) < cand_dirs.index(root_ws_path)
 
-    # SK-P2-1: ldtm_16x256b_cliff updated to 2.78x & 38-rule RD1-RD9 engine docstring
-    # (RD8 added COM-014..COM-016 + S120-007; RD9 added COM-017..COM-018 + S103-013)
+    # SK-P2-1: ldtm_16x256b_cliff updated to 2.78x & 52-rule RD1-RD12 engine docstring
+    # (RD8 +4, RD9 +3, RD10+RD11+RD12 +14: COM-019..023, S120-008..010, S103-014..019)
     l103 = load_laws("sm_103a")
     assert l103["s103_004"]["ldtm_16x256b_cliff"] == pytest.approx(2.78)
-    assert "38 Blackwell" in (AuditEngine.__doc__ or "")
-    assert "RD1-RD9" in (AuditEngine.__doc__ or "")
+    assert "52 Blackwell" in (AuditEngine.__doc__ or "")
+    assert "RD1-RD12" in (AuditEngine.__doc__ or "")

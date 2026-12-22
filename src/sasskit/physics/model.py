@@ -166,7 +166,7 @@ class PhysicsDVFSParams:
             tc_hw_cadence_cy=8.0,
             tcgen05_cadence_cy=64.0,
             b300_ldg_na_bypass_penalty=0.055,
-            b300_mufu_bf16x2_penalty=1.30,
+            b300_mufu_bf16x2_penalty=-0.105,  # RD11 CC-B300-2e: +11.12% FA Serial throughput flip (-40.5..-55.5% pJ_dyn)
         )
 
     def p_base_w(self, temp_c: float, f_mhz: float) -> float:
@@ -185,13 +185,14 @@ class PhysicsDVFSParams:
         return (w / (w + wh)) / (w_ref / (w_ref + wh))
 
     def b300_stretcher_factor(self, f_nvml_mhz: float, *, has_tc: bool = False) -> float:
+        """B300 15/16 TC clock-stretcher with RD10 X5 tightened ~1,690-1,790 MHz disengagement knee."""
         if not (self.has_tc_stretcher and has_tc):
             return 1.0
-        if f_nvml_mhz >= 1890.0:
+        if f_nvml_mhz >= 1790.0:
             return 15.0 / 16.0
-        if f_nvml_mhz <= 1563.0:
+        if f_nvml_mhz <= 1690.0:
             return 0.996
-        frac = (f_nvml_mhz - 1563.0) / (1890.0 - 1563.0)
+        frac = (f_nvml_mhz - 1690.0) / (1790.0 - 1690.0)
         return 0.996 - frac * (0.996 - (15.0 / 16.0))
 
     def solve_steady_clock_mhz(
@@ -305,7 +306,7 @@ class PhysicsDVFSPredictor(BasePredictor):
         mufu_bf16x2_frac = feats.get("c_mufu_ex2_bf16x2_frac", 0.0)
         mufu_bf16x2_factor = (
             math.exp(p.b300_mufu_bf16x2_penalty * mufu_bf16x2_frac)
-            if (p.b300_mufu_bf16x2_penalty > 0.0 and mufu_bf16x2_frac > 0.0)
+            if (p.b300_mufu_bf16x2_penalty != 0.0 and mufu_bf16x2_frac > 0.0)
             else 1.0
         )
 

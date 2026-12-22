@@ -22,6 +22,7 @@ from sasskit.rewrite.pipeline import (
 from sasskit.rewrite.pred_to_bra import PredToBraPass
 from sasskit.rewrite.reg_rescue import RegRescuePass
 from sasskit.rewrite.reuse_inject import ReuseInjectPass
+from sasskit.rewrite.sb_balance import SbBalancePass
 from sasskit.rewrite.sm120_port_balance import Sm120PortBalancePass
 from sasskit.rewrite.sm120_shfl_ffma_y0 import Sm120ShflFfmaY0Pass
 from sasskit.rewrite.udp_offload import UdpOffloadPass
@@ -43,6 +44,7 @@ __all__ = [
     "RewritePass",
     "RewritePipeline",
     "RewriteResult",
+    "SbBalancePass",
     "Site",
     "Sm120PortBalancePass",
     "Sm120ShflFfmaY0Pass",
