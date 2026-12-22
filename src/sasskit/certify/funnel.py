@@ -461,11 +461,17 @@ class CertificationFunnel:
             and any(ins.base_op.upper() in _PC_SENSITIVE for ins in _seed_parsed_once.insns)
         )
         from sasskit.audit.rules_common import count_rd8_p0_soundness_violations
+        from sasskit.rewrite.pipeline import compute_sound_reg_liveness
 
         self._seed_rd8_p0_counts: dict[str, int] = (
             count_rd8_p0_soundness_violations(_seed_parsed_once, self.arch)
             if _seed_parsed_once is not None
             else {}
+        )
+        self._seed_sound_liveness = (
+            compute_sound_reg_liveness(_seed_parsed_once, self.bridge)
+            if _seed_parsed_once is not None
+            else None
         )
 
         # Precompute seed legality reports lazily keyed by (use_cubin_frozen, sync_classes)
@@ -900,6 +906,10 @@ class CertificationFunnel:
                 count_rd8_p0_soundness_violations,
                 diff_rd8_p0_soundness,
             )
+            from sasskit.rewrite.pipeline import (
+                compute_sound_reg_liveness,
+                diff_entry_liveness,
+            )
 
             cand_k_rd8 = _pick_parsed_kernel(parse_frozen_sass(report_src, arch=self.arch), self.kernel_name)
             if cand_k_rd8 is not None:
@@ -916,6 +926,30 @@ class CertificationFunnel:
                         detail=f"RD8 P0 silicon soundness REJECTED: {', '.join(rd8_regs)}",
                         metrics=metrics,
                     )
+
+                if self._seed_sound_liveness is not None:
+                    cand_live = compute_sound_reg_liveness(cand_k_rd8, self.bridge)
+                    new_entry_r, new_entry_u = diff_entry_liveness(self._seed_sound_liveness, cand_live)
+                    metrics["entry_liveness_ok"] = not (new_entry_r or new_entry_u)
+                    if new_entry_r or new_entry_u:
+                        bad_parts: list[str] = []
+                        if new_entry_r:
+                            bad_parts.append("GPRs=" + ",".join(f"R{r}" for r in new_entry_r[:8]))
+                        if new_entry_u:
+                            bad_parts.append("UGPRs=" + ",".join(f"UR{u}" for u in new_entry_u[:8]))
+                        metrics["new_entry_live_in_gprs"] = new_entry_r
+                        metrics["new_entry_live_in_ugprs"] = new_entry_u
+                        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                        return GateResult(
+                            gate="gate1_legality",
+                            ok=False,
+                            elapsed_ms=elapsed_ms,
+                            detail=(
+                                "Entry-liveness soundness REJECTED: newly uninitialized "
+                                + " ".join(bad_parts)
+                            ),
+                            metrics=metrics,
+                        )
 
             # Step C: optional nvl-verify V1-V6 check
             if nvl_verify_bin is not None and cand_cubin is not None:

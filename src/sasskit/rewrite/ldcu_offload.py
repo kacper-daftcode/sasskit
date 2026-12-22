@@ -22,15 +22,72 @@ from sasskit.ir.model import KernelIR, SassInsn, parse_frozen_sass
 from sasskit.rewrite.pipeline import (
     RewriteResult,
     Site,
+    SoundRegLiveness,
+    compute_sound_reg_liveness,
+    diff_entry_liveness,
     find_free_ur,
     find_free_ur_pair,
+    insn_reads_gprs_full,
+    is_unconditional_insn,
     locate_insn_lines,
+    try_encode,
     used_ugprs_in_kernel,
 )
 
 _IMM_RE = re.compile(r"^(?:-?0x[0-9a-fA-F]+|-?\d+)$")
 _UR_FRIENDLY_OPS = frozenset({"IADD", "IADD3", "IMAD", "LEA", "MOV", "ISETP", "SEL", "FFMA", "FADD", "FMUL"})
+_CF_STOP_OPS = frozenset({
+    "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU", "CALL", "RET", "PRET", "BSYNC", "KILL",
+})
+_BB_SPLIT_OPS = frozenset({
+    "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU", "CALL", "RET", "PRET", "EXIT", "TRAP", "BSYNC",
+})
 _CTRL_INLINE_RE = re.compile(r"\[B([0-5-]{6}):R([0-5-]):W([0-5-]):([Y-]):S(\d{1,2})\]")
+
+
+def _extract_insn_body(ln: str) -> str:
+    body = ln.strip()
+    m_lbl = re.match(r"^[A-Za-z_.$][A-Za-z0-9_.$]*:\s*", body)
+    if m_lbl:
+        body = body[m_lbl.end() :]
+    m_ctrl = re.match(r"^\[B[0-5-]{6}:R[0-5-]:W[0-5-]:[Y-]:S\d{1,2}\]\s*", body)
+    if m_ctrl:
+        body = body[m_ctrl.end() :]
+    if "//" in body:
+        body = body.split("//", 1)[0]
+    return body.rstrip(" ;\t")
+
+
+def _verify_offload_liveness(
+    orig_kernel: KernelIR,
+    orig_live: SoundRegLiveness,
+    cand_text: str,
+    offloaded_defs: list[tuple[int, tuple[int, ...]]],
+    bridge: CubitBridge | None,
+) -> bool:
+    """Fail-closed CFG backward liveness proof that every offloaded GPR def is completely dead."""
+    cand_kernels = parse_frozen_sass(cand_text, arch=orig_kernel.arch)
+    if not cand_kernels:
+        return False
+    cand_k = cand_kernels[0]
+    for ck in cand_kernels:
+        if ck.name == orig_kernel.name:
+            cand_k = ck
+            break
+    if len(cand_k.insns) != len(orig_kernel.insns):
+        return False
+    cand_live = compute_sound_reg_liveness(cand_k, bridge)
+    new_r, new_u = diff_entry_liveness(orig_live, cand_live)
+    if new_r or new_u:
+        return False
+    for def_idx, regs in offloaded_defs:
+        if def_idx < 0 or def_idx >= len(cand_live.live_out):
+            return False
+        out_mask = cand_live.live_out[def_idx]
+        for r in regs:
+            if out_mask & (1 << r):
+                return False
+    return True
 
 
 def _bump_ctrl_stall(ln: str, min_stall: int) -> str:
@@ -65,13 +122,7 @@ def _replace_ctrl_op(orig_ln: str, new_body: str, min_stall: int | None = None) 
 
 
 def _insn_reads_regs_64(ins: SassInsn) -> set[int]:
-    regs = set(ins.src_gprs())
-    for op in ins.operands:
-        for m in re.finditer(r"\bR(\d+)\.64\b", op):
-            r0 = int(m.group(1))
-            regs.add(r0)
-            regs.add(r0 + 1)
-    return regs
+    return insn_reads_gprs_full(ins)
 
 
 def _run_ldcu_32(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tuple[str | None, int]:
@@ -83,15 +134,22 @@ def _run_ldcu_32(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
     if len(insn_lines) < len(insns):
         return None, 0
     had_nl = kernel.raw_text.endswith("\n")
+    liveness = compute_sound_reg_liveness(kernel, bridge)
     alloc_u = used_ugprs_in_kernel(kernel, bridge)
     rewrites: dict[int, str] = {}
+    rewritten_consumer_lines: set[int] = set()
+    offloaded_defs: list[tuple[int, tuple[int, ...]]] = []
     hits = 0
 
     for idx, x in enumerate(insns):
-        if x.base_op.upper() != "LDC" or x.guard is not None or x.src_gprs() or not x.dst_gprs():
-            continue
-        op_up = x.opcode_full.upper()
-        if ".64" in op_up or ".128" in op_up:
+        if (
+            x.base_op.upper() != "LDC"
+            or x.opcode_full.upper() != "LDC"
+            or x.guard is not None
+            or x.src_gprs()
+            or x.src_ugprs()
+            or len(x.dst_gprs()) != 1
+        ):
             continue
         m_c = re.search(r"c\[0x0\]\[(0x[0-9a-fA-F]+)\]", " ".join(x.operands), re.IGNORECASE)
         if not m_c or m_c.group(1).lower() == "0x37c":
@@ -103,11 +161,20 @@ def _run_ldcu_32(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
         redefined = False
         for y in insns[idx + 1 :]:
             yb = y.base_op.upper()
-            if y.label_before or yb in ("BRA", "BRX", "BRXU", "JMP", "CALL", "RET"):
-                safe = False
+            if y.label_before:
+                if not (liveness.live_in[y.idx] & (1 << r_dst)):
+                    redefined = True
+                else:
+                    safe = False
                 break
-            reads_r = r_dst in y.src_gprs()
-            writes_r = r_dst in y.dst_gprs()
+            reads_r = r_dst in liveness.uses[y.idx]
+            writes_r = r_dst in liveness.defs[y.idx]
+            if yb in _CF_STOP_OPS:
+                if not reads_r and not (liveness.live_in[y.idx] & (1 << r_dst)):
+                    redefined = True
+                else:
+                    safe = False
+                break
             if reads_r:
                 yup = y.opcode_full.upper()
                 has_reuse_r = any(re.search(rf"\bR{r_dst}\.reuse\b", op) for op in y.operands)
@@ -123,9 +190,22 @@ def _run_ldcu_32(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
                     safe = False
                     break
                 uses.append(y)
-            if writes_r or yb == "EXIT":
-                redefined = True
+            if writes_r:
+                if is_unconditional_insn(y):
+                    redefined = True
+                else:
+                    # Predicated write leaves lane-mixed value in r_dst; cannot offload safely.
+                    safe = False
                 break
+            if yb in ("EXIT", "TRAP"):
+                if is_unconditional_insn(y):
+                    redefined = True
+                    break
+                # Guarded `@P EXIT` / `@P TRAP` falls through when guard is false!
+                if not (liveness.live_out[y.idx] & (1 << r_dst)):
+                    redefined = True
+                    break
+                continue
         if not safe or not redefined or not uses:
             continue
 
@@ -134,25 +214,39 @@ def _run_ldcu_32(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
             continue
 
         x_lno = insn_lines[x.idx]
+        if x_lno in rewrites:
+            continue
         ldcu_ln = re.sub(rf"\bLDC\s+R{r_dst}\b", f"LDCU UR{u_free}", lines[x_lno], count=1)
         if ldcu_ln == lines[x_lno]:
+            continue
+        if not try_encode(bridge, _extract_insn_body(ldcu_ln), kernel.arch):
             continue
 
         use_rewrites: dict[int, str] = {}
         ok_all = True
         for y in uses:
             y_lno = insn_lines[y.idx]
+            if y_lno in rewritten_consumer_lines:
+                ok_all = False
+                break
             orig_y = rewrites.get(y_lno, lines[y_lno])
-            parts = orig_y.split(",", 1)
+            no_semi = orig_y.rstrip()
+            if no_semi.endswith(";"):
+                no_semi = no_semi[:-1].rstrip()
+            parts = no_semi.split(",", 1)
             if len(parts) != 2:
                 ok_all = False
                 break
             rhs_toks = [t.strip() for t in parts[1].split(",")]
-            non_pred_idxs = [ti for ti, t in enumerate(rhs_toks) if not re.fullmatch(r"!?(?:UP|P)(?:T|\d+)", t)]
+            non_pred_idxs = [
+                ti
+                for ti, t in enumerate(rhs_toks)
+                if not re.fullmatch(r"!?(?:UP|P)(?:T|\d+)", t)
+            ]
             if not non_pred_idxs:
                 ok_all = False
                 break
-            r_tok_pat = re.compile(rf"^(-?)R{r_dst}\b")
+            r_tok_pat = re.compile(rf"^(-?)R{r_dst}$")
             matched_pos = [ti for ti in non_pred_idxs if r_tok_pat.match(rhs_toks[ti])]
             if len(matched_pos) != 1:
                 ok_all = False
@@ -164,29 +258,39 @@ def _run_ldcu_32(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
                     yb in ("IMAD", "IADD", "IADD3", "FADD", "FMUL", "FFMA")
                     and len(non_pred_idxs) >= 2
                     and re.fullmatch(r"R\d+", rhs_toks[non_pred_idxs[1]])
+                    and not any(".reuse" in t for t in rhs_toks)
                 ):
                     ti_b = non_pred_idxs[1]
-                    rhs_toks[ti], rhs_toks[ti_b] = rhs_toks[ti_b], r_tok_pat.sub(rf"\g<1>UR{u_free}", rhs_toks[ti])
+                    rhs_toks[ti], rhs_toks[ti_b] = (
+                        rhs_toks[ti_b],
+                        r_tok_pat.sub(rf"\g<1>UR{u_free}", rhs_toks[ti]),
+                    )
                 else:
                     ok_all = False
                     break
             else:
                 rhs_toks[ti] = r_tok_pat.sub(rf"\g<1>UR{u_free}", rhs_toks[ti])
-            new_rhs = " " + ", ".join(rhs_toks)
-            if not new_rhs.rstrip().endswith(";"):
-                new_rhs = new_rhs.rstrip() + " ;"
-            use_rewrites[y_lno] = parts[0] + "," + new_rhs
+            new_y_ln = f"{parts[0]}, {', '.join(rhs_toks)} ;"
+            if not try_encode(bridge, _extract_insn_body(new_y_ln), kernel.arch):
+                ok_all = False
+                break
+            use_rewrites[y_lno] = new_y_ln
 
         if ok_all:
             alloc_u.add(u_free)
             rewrites[x_lno] = ldcu_ln
             rewrites.update(use_rewrites)
+            rewritten_consumer_lines.update(use_rewrites.keys())
+            offloaded_defs.append((x.idx, (r_dst,)))
             hits += 1
 
     if hits == 0:
         return None, 0
     out_lines = [rewrites.get(i, ln) for i, ln in enumerate(lines)]
-    return "\n".join(out_lines) + ("\n" if had_nl else ""), hits
+    cand_text = "\n".join(out_lines) + ("\n" if had_nl else "")
+    if not _verify_offload_liveness(kernel, liveness, cand_text, offloaded_defs, bridge):
+        return None, 0
+    return cand_text, hits
 
 
 def _run_ldcu_64(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tuple[str | None, int]:
@@ -198,8 +302,10 @@ def _run_ldcu_64(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
     if len(insn_lines) < len(insns):
         return None, 0
     had_nl = kernel.raw_text.endswith("\n")
+    liveness = compute_sound_reg_liveness(kernel, bridge)
     alloc_u = used_ugprs_in_kernel(kernel, bridge)
     rewrites: dict[int, str] = {}
+    offloaded_defs: list[tuple[int, tuple[int, ...]]] = []
     hits = 0
 
     bb_ranges: list[tuple[int, int]] = []
@@ -208,7 +314,7 @@ def _run_ldcu_64(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
         if i > bb_start and x.label_before:
             bb_ranges.append((bb_start, i))
             bb_start = i
-        if x.base_op.upper() in ("BRA", "BRX", "BRXU", "JMP", "CALL", "RET", "EXIT", "BSYNC"):
+        if x.base_op.upper() in _BB_SPLIT_OPS:
             bb_ranges.append((bb_start, i + 1))
             bb_start = i + 1
     if bb_start < len(insns):
@@ -218,9 +324,14 @@ def _run_ldcu_64(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
         bb_insns = insns[b_lo:b_hi]
         scalar_defs_at: dict[int, tuple[int, list[int], int]] = {}
         for li, x in enumerate(bb_insns):
-            if x.base_op.upper() != "LDC" or x.guard is not None or x.src_gprs() or not x.dst_gprs():
-                continue
-            if ".64" in x.opcode_full.upper() or ".128" in x.opcode_full.upper():
+            if (
+                x.base_op.upper() != "LDC"
+                or x.opcode_full.upper() != "LDC"
+                or x.guard is not None
+                or x.src_gprs()
+                or x.src_ugprs()
+                or len(x.dst_gprs()) != 1
+            ):
                 continue
             m_c = re.search(r"c\[0x0\]\[(0x[0-9a-fA-F]+)\]", " ".join(x.operands), re.IGNORECASE)
             if not m_c or m_c.group(1).lower() == "0x37c":
@@ -231,8 +342,8 @@ def _run_ldcu_64(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
             cur_pos = li
             for lj in range(li + 1, len(bb_insns)):
                 y = bb_insns[lj]
-                r_rd = _insn_reads_regs_64(y)
-                r_wr = set(y.dst_gprs())
+                r_rd = liveness.uses[b_lo + lj]
+                r_wr = liveness.defs[b_lo + lj]
                 if cur_r not in r_rd and cur_r not in r_wr:
                     continue
                 toks = list(y.operands)
@@ -253,17 +364,35 @@ def _run_ldcu_64(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
                     continue
                 break
             kill_j: int | None = None
+            aborted_cond_write = False
             for lj in range(cur_pos + 1, len(bb_insns)):
                 y = bb_insns[lj]
-                if cur_r in y.dst_gprs() or y.base_op.upper() == "EXIT":
+                yb = y.base_op.upper()
+                if cur_r in liveness.defs[b_lo + lj]:
+                    if is_unconditional_insn(y):
+                        kill_j = lj
+                    else:
+                        aborted_cond_write = True
+                    break
+                if yb in ("EXIT", "TRAP") and is_unconditional_insn(y):
                     kill_j = lj
                     break
+            if kill_j is None and not aborted_cond_write:
+                if not (liveness.live_out[b_hi - 1] & (1 << cur_r)):
+                    kill_j = len(bb_insns)
             if kill_j is not None:
                 scalar_defs_at[cur_pos] = (cur_r, chain, kill_j)
 
         consumed_scalar_chains: dict[int, int] = {}
         for li, x in enumerate(bb_insns):
-            if x.base_op.upper() != "LDC" or ".64" not in x.opcode_full.upper() or x.guard is not None or x.src_gprs() or not x.dst_gprs():
+            if (
+                x.base_op.upper() != "LDC"
+                or ".64" not in x.opcode_full.upper()
+                or x.guard is not None
+                or x.src_gprs()
+                or x.src_ugprs()
+                or not x.dst_gprs()
+            ):
                 continue
             rp = x.dst_gprs()[0]
             if rp % 2 != 0:
@@ -280,13 +409,13 @@ def _run_ldcu_64(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
             exited = False
             for lj in range(li + 1, len(bb_insns)):
                 y = bb_insns[lj]
-                r_rd = _insn_reads_regs_64(y)
-                r_wr = set(y.dst_gprs())
+                r_rd = liveness.uses[b_lo + lj]
+                r_wr = liveness.defs[b_lo + lj]
                 touches_rd = r_rd & pair_regs
                 touches_wr = r_wr & pair_regs
 
                 if not touches_rd and not touches_wr:
-                    if y.base_op.upper() == "EXIT":
+                    if y.base_op.upper() in ("EXIT", "TRAP") and is_unconditional_insn(y):
                         exited = True
                         break
                     continue
@@ -397,14 +526,14 @@ def _run_ldcu_64(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
                     break
 
                 if touches_wr:
-                    if y.guard is not None:
+                    if not is_unconditional_insn(y):
                         safe = False
                         break
                     killed_halves.update(touches_wr)
                     if killed_halves == pair_regs:
                         break
 
-            dead_after_bb = not any(pair_regs & _insn_reads_regs_64(z) for z in insns[b_hi:])
+            dead_after_bb = not any(liveness.live_out[b_hi - 1] & (1 << r) for r in pair_regs)
             if not safe or not pair_events or (killed_halves != pair_regs and not exited and not dead_after_bb):
                 continue
 
@@ -414,10 +543,10 @@ def _run_ldcu_64(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
                     continue
                 s_r, _s_chain, s_kill = scalar_defs_at[s_def_li]
                 allowed_readers = {ev[1] for ev in pair_events if ev[0] == "uimad_wide" and ev[2][1] == s_def_li}
-                for lj in range(s_def_li + 1, s_kill):
+                for lj in range(s_def_li + 1, min(s_kill, len(bb_insns))):
                     if lj in allowed_readers:
                         continue
-                    if s_r in _insn_reads_regs_64(bb_insns[lj]):
+                    if s_r in liveness.uses[b_lo + lj]:
                         scalars_ok = False
                         break
                 if not scalars_ok:
@@ -446,6 +575,7 @@ def _run_ldcu_64(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
                 continue
 
             cand_rw: dict[int, str] = {}
+            cand_offloaded: list[tuple[int, tuple[int, ...]]] = []
             for s_def_li, us in new_scalar_urs.items():
                 if s_def_li in consumed_scalar_chains:
                     continue
@@ -462,11 +592,13 @@ def _run_ldcu_64(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
                         cand_rw[sc_lno] = _replace_ctrl_op(
                             orig_ln, f"UIMAD UR{us}, UR{us}, {other}, URZ", min_stall=13
                         )
+                    cand_offloaded.append((sc_ins.idx, (s_r,)))
                 consumed_scalar_chains[s_def_li] = us
 
             x_lno = insn_lines[x.idx]
             orig_x = rewrites.get(x_lno, lines[x_lno])
             cand_rw[x_lno] = re.sub(rf"\bLDC\.64\s+R{rp}\b", f"LDCU.64 UR{up}", orig_x, count=1)
+            cand_offloaded.append((x.idx, (rp, rp + 1)))
 
             for kind, lj, payload in pair_events:
                 y = bb_insns[lj]
@@ -495,12 +627,16 @@ def _run_ldcu_64(kernel: KernelIR, *, bridge: CubitBridge | None = None) -> tupl
 
             alloc_u = temp_alloc
             rewrites.update(cand_rw)
+            offloaded_defs.extend(cand_offloaded)
             hits += 1
 
     if hits == 0:
         return None, 0
     out_lines = [rewrites.get(i, ln) for i, ln in enumerate(lines)]
-    return "\n".join(out_lines) + ("\n" if had_nl else ""), hits
+    cand_text = "\n".join(out_lines) + ("\n" if had_nl else "")
+    if not _verify_offload_liveness(kernel, liveness, cand_text, offloaded_defs, bridge):
+        return None, 0
+    return cand_text, hits
 
 
 class LdcuOffloadPass:

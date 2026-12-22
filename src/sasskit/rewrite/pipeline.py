@@ -476,6 +476,300 @@ def used_ugprs_in_kernel(
     return used
 
 
+def is_unconditional_insn(ins: SassInsn) -> bool:
+    """True iff ``ins`` executes unconditionally for all active warp lanes."""
+    if ins.guard is None:
+        return True
+    gp = ins.guard_pred()
+    return gp is not None and gp[0] in ("PT", "UPT") and not gp[1]
+
+
+def _direct_gpr_num(tok: str) -> int | None:
+    s = tok.strip()
+    if s.startswith(("[", "desc[", "c[", "tmem[")):
+        return None
+    s = s.lstrip("+-|!~")
+    m = re.match(r"^R(\d+)\b", s)
+    if not m:
+        return None
+    r = int(m.group(1))
+    return r if r < 255 else None
+
+
+def insn_reads_gprs_full(ins: SassInsn) -> set[int]:
+    """Conservative GPR read set expanding 64b/128b/IMAD.WIDE/MMA source spans."""
+    regs = {r for r in ins.src_gprs() if 0 <= r < 255}
+    op_up = ins.base_op.upper()
+
+    for op in ins.operands:
+        for m in re.finditer(r"\bR(\d+)\.64\b", op):
+            r0 = int(m.group(1))
+            if r0 < 255:
+                regs.add(r0)
+            if r0 + 1 < 255:
+                regs.add(r0 + 1)
+
+    # IMAD.WIDE Rd, [P,] Ra, Rb, Rc -> Rc is a 64-bit accumulator pair (Rc, Rc+1)
+    if op_up == "IMAD" and ins.has_modifier("WIDE"):
+        c_idx = (
+            4
+            if (len(ins.operands) >= 5 and ins.operands[1].strip().lstrip("!").startswith(("P", "UP")))
+            else 3
+        )
+        if c_idx < len(ins.operands):
+            rc = _direct_gpr_num(ins.operands[c_idx])
+            if rc is not None:
+                regs.add(rc)
+                if rc + 1 < 255:
+                    regs.add(rc + 1)
+
+    # 64-bit / FP64 source pairs (IADD.64, MOV.64, SEL.64, DFMA, DADD, DMUL, etc.)
+    is_64_src = (
+        op_up in ("IADD", "MOV", "SEL", "DFMA", "DADD", "DMUL", "DMNMX", "DSETP", "SHF")
+        and (
+            ins.has_modifier("64")
+            or ins.has_modifier("F64")
+            or ins.has_modifier("U64")
+            or ins.has_modifier("S64")
+            or op_up in ("DFMA", "DADD", "DMUL", "DMNMX", "DSETP")
+        )
+    )
+    if is_64_src:
+        src_start = 0 if op_up == "DSETP" else 1
+        for op in ins.operands[src_start:]:
+            r0 = _direct_gpr_num(op)
+            if r0 is not None:
+                regs.add(r0)
+                if r0 + 1 < 255:
+                    regs.add(r0 + 1)
+
+    # Wide stores / atomics / MMA fragments
+    if op_up in ("STG", "STS", "STL", "ST", "ATOM", "ATOMG", "ATOMS", "RED", "REDG"):
+        width = 4 if ins.has_modifier("128") else (2 if ins.has_modifier("64") else 1)
+        if width > 1:
+            for op in ins.operands[1:]:
+                r0 = _direct_gpr_num(op)
+                if r0 is not None:
+                    for off in range(width):
+                        if r0 + off < 255:
+                            regs.add(r0 + off)
+    elif op_up in ("HMMA", "QMMA", "IMMA", "DMMA", "OMMA"):
+        for op in ins.operands[1:]:
+            r0 = _direct_gpr_num(op)
+            if r0 is not None:
+                for off in range(4):
+                    if r0 + off < 255:
+                        regs.add(r0 + off)
+
+    return regs
+
+
+def insn_writes_gprs_full(ins: SassInsn) -> set[int]:
+    """Conservative GPR write set (expanding wide/vector destination spans)."""
+    return {r for r in ins.dst_gprs() if 0 <= r < 255}
+
+
+@dataclass(frozen=True)
+class SoundRegLiveness:
+    """Predicated-write-safe, guarded-EXIT-safe CFG backward liveness for GPRs and UGPRs."""
+
+    succ: tuple[tuple[int, ...], ...]
+    uses: tuple[frozenset[int], ...]
+    defs: tuple[frozenset[int], ...]
+    uuses: tuple[frozenset[int], ...]
+    udefs: tuple[frozenset[int], ...]
+    live_in: tuple[int, ...]
+    live_out: tuple[int, ...]
+    ulive_in: tuple[int, ...]
+    ulive_out: tuple[int, ...]
+
+    def entry_live_in_gprs(self) -> set[int]:
+        if not self.live_in:
+            return set()
+        m = self.live_in[0]
+        return {r for r in range(255) if (m >> r) & 1}
+
+    def entry_live_in_ugprs(self) -> set[int]:
+        if not self.ulive_in:
+            return set()
+        m = self.ulive_in[0]
+        return {u for u in range(255) if (m >> u) & 1}
+
+
+def _regs_to_mask(regs: set[int] | frozenset[int]) -> int:
+    m = 0
+    for r in regs:
+        if 0 <= r < 255:
+            m |= 1 << r
+    return m
+
+
+def compute_sound_reg_liveness(
+    kernel: KernelIR,
+    bridge: CubitBridge | None = None,
+) -> SoundRegLiveness:
+    """Compute CFG backward GPR & UGPR liveness where predicated writes NEVER kill.
+
+    - Unconditional ``EXIT``/``RET``/``TRAP`` terminate execution (no fallthrough).
+    - Guarded ``@P EXIT``/``@P RET``/``@P TRAP`` fall through to ``i + 1``.
+    - Predicated writes (``@P MOV Rn, ...`` or ``@!PT ...``) NEVER kill ``Rn``/``URn``
+      because false-predicate lanes retain the pre-existing register value.
+    - When ``cubit.reg_liveness`` is available (for kernels <= 6000 insns), merges its
+      exact ISA-decoded ``succ``/``uses``/``defs``/``uuses``/``udefs`` with conservative
+      wide-span expansions.
+    """
+    insns = kernel.insns
+    n = len(insns)
+    if n == 0:
+        return SoundRegLiveness((), (), (), (), (), (), (), (), ())
+
+    cubit_rows: list[dict[str, Any]] | None = None
+    if (
+        n <= 6000
+        and bridge is not None
+        and bridge.has_func("reg_liveness")
+        and kernel.raw_text
+    ):
+        try:
+            reps = bridge.reg_liveness(kernel.raw_text, arch=kernel.arch)
+            for rep in reps:
+                if rep.get("name") == kernel.name or len(reps) == 1:
+                    rows = rep.get("ins", ())
+                    if len(rows) == n:
+                        cubit_rows = list(rows)
+                    break
+        except Exception:
+            cubit_rows = None
+
+    label_pos: dict[str, int] = {}
+    for i, ins in enumerate(insns):
+        for lbl in ins.label_before:
+            label_pos[lbl] = i
+    all_label_targets = sorted(set(label_pos.values()))
+
+    succ_list: list[tuple[int, ...]] = []
+    uses_list: list[frozenset[int]] = []
+    defs_list: list[frozenset[int]] = []
+    uuses_list: list[frozenset[int]] = []
+    udefs_list: list[frozenset[int]] = []
+
+    uses_b = [0] * n
+    kill_b = [0] * n
+    uuses_b = [0] * n
+    ukill_b = [0] * n
+
+    for i, ins in enumerate(insns):
+        uncond = is_unconditional_insn(ins)
+        r_use = insn_reads_gprs_full(ins)
+        r_def = insn_writes_gprs_full(ins)
+        u_use = {u for u in ins.src_ugprs() if 0 <= u < 255}
+        u_def = {u for u in ins.dst_ugprs() if 0 <= u < 255}
+
+        if cubit_rows is not None:
+            row = cubit_rows[i]
+            for r in row.get("uses", ()):
+                rv = int(r)
+                if 0 <= rv < 255:
+                    r_use.add(rv)
+            for r in row.get("defs", ()):
+                rv = int(r)
+                if 0 <= rv < 255:
+                    r_def.add(rv)
+            for u in row.get("uuses", ()):
+                uv = int(u)
+                if 0 <= uv < 255:
+                    u_use.add(uv)
+            for u in row.get("udefs", ()):
+                uv = int(u)
+                if 0 <= uv < 255:
+                    u_def.add(uv)
+            raw_succ = tuple(int(s) for s in row.get("succ", ()) if 0 <= int(s) < n)
+            # Ensure guarded EXIT/RET/TRAP always includes fallthrough i+1
+            if not uncond and ins.base_op.upper() in ("EXIT", "RET", "TRAP") and i + 1 < n and (i + 1) not in raw_succ:
+                raw_succ = (*raw_succ, i + 1)
+            succ_list.append(raw_succ)
+        else:
+            op = ins.base_op.upper()
+            if op in ("EXIT", "RET", "TRAP"):
+                s_tup: tuple[int, ...] = () if uncond else ((i + 1,) if i + 1 < n else ())
+            elif op in ("BRA", "JMP"):
+                tgt = ins.branch_target_label()
+                s_acc: list[int] = []
+                if tgt and tgt in label_pos:
+                    s_acc.append(label_pos[tgt])
+                if (not uncond or ins.is_conditional_branch()) and i + 1 < n:
+                    if (i + 1) not in s_acc:
+                        s_acc.append(i + 1)
+                s_tup = tuple(s_acc)
+            elif op in ("BRX", "BRXU", "JMX", "JMXU"):
+                s_set = set(all_label_targets)
+                if i + 1 < n:
+                    s_set.add(i + 1)
+                s_tup = tuple(sorted(s_set))
+            else:
+                s_tup = (i + 1,) if i + 1 < n else ()
+            succ_list.append(s_tup)
+
+        uses_fs = frozenset(r_use)
+        defs_fs = frozenset(r_def)
+        uuses_fs = frozenset(u_use)
+        udefs_fs = frozenset(u_def)
+        uses_list.append(uses_fs)
+        defs_list.append(defs_fs)
+        uuses_list.append(uuses_fs)
+        udefs_list.append(udefs_fs)
+
+        uses_b[i] = _regs_to_mask(uses_fs)
+        kill_b[i] = _regs_to_mask(defs_fs) if uncond else 0
+        uuses_b[i] = _regs_to_mask(uuses_fs)
+        ukill_b[i] = _regs_to_mask(udefs_fs) if uncond else 0
+
+    live_in = [0] * n
+    live_out = [0] * n
+    ulive_in = [0] * n
+    ulive_out = [0] * n
+
+    changed = True
+    while changed:
+        changed = False
+        for i in range(n - 1, -1, -1):
+            out_r = 0
+            out_u = 0
+            for s in succ_list[i]:
+                out_r |= live_in[s]
+                out_u |= ulive_in[s]
+            in_r = uses_b[i] | (out_r & ~kill_b[i])
+            in_u = uuses_b[i] | (out_u & ~ukill_b[i])
+            if out_r != live_out[i] or in_r != live_in[i] or out_u != ulive_out[i] or in_u != ulive_in[i]:
+                live_out[i] = out_r
+                live_in[i] = in_r
+                ulive_out[i] = out_u
+                ulive_in[i] = in_u
+                changed = True
+
+    return SoundRegLiveness(
+        succ=tuple(succ_list),
+        uses=tuple(uses_list),
+        defs=tuple(defs_list),
+        uuses=tuple(uuses_list),
+        udefs=tuple(udefs_list),
+        live_in=tuple(live_in),
+        live_out=tuple(live_out),
+        ulive_in=tuple(ulive_in),
+        ulive_out=tuple(ulive_out),
+    )
+
+
+def diff_entry_liveness(
+    pre: SoundRegLiveness,
+    cand: SoundRegLiveness,
+) -> tuple[list[int], list[int]]:
+    """Return ``(new_entry_gprs, new_entry_ugprs)`` newly live-in (uninitialized) at entry."""
+    new_r = sorted(cand.entry_live_in_gprs() - pre.entry_live_in_gprs())
+    new_u = sorted(cand.entry_live_in_ugprs() - pre.entry_live_in_ugprs())
+    return new_r, new_u
+
+
 def find_free_ur_pair(
     kernel: KernelIR,
     bridge: CubitBridge | None = None,
@@ -771,6 +1065,7 @@ class RewritePipeline:
         )
         target_kname = init_kernel.name
         cached_kernel: KernelIR | None = init_kernel
+        cached_liveness: SoundRegLiveness | None = None
 
         v2_ready = self.bridge.has_v2_api and verify
         current_legality: list[dict[str, Any]] | None = None
@@ -867,10 +1162,10 @@ class RewritePipeline:
                 continue
 
             if not v2_ready:
-                # Offline fallback: re-parse sanity only when verify=True (skip when caller runs Gate 0+1)
+                # Offline fallback: re-parse + pure-stdlib entry-liveness soundness when verify=True
                 if verify:
                     try:
-                        cached_kernel = self._parse_kernel(cand_sass, resolved_arch, target_kname)
+                        cand_k_off = self._parse_kernel(cand_sass, resolved_arch, target_kname)
                     except Exception as exc:
                         pass_results.append(
                             RewriteResult(
@@ -885,8 +1180,37 @@ class RewritePipeline:
                             )
                         )
                         continue
+                    if cached_liveness is None:
+                        cached_liveness = compute_sound_reg_liveness(cur_kernel, self.bridge)
+                    cand_liveness = compute_sound_reg_liveness(cand_k_off, self.bridge)
+                    new_entry_r, new_entry_u = diff_entry_liveness(cached_liveness, cand_liveness)
+                    if new_entry_r or new_entry_u:
+                        bad_parts: list[str] = []
+                        if new_entry_r:
+                            bad_parts.append("GPRs=" + ",".join(f"R{r}" for r in new_entry_r[:8]))
+                        if new_entry_u:
+                            bad_parts.append("UGPRs=" + ",".join(f"UR{u}" for u in new_entry_u[:8]))
+                        pass_results.append(
+                            RewriteResult(
+                                pass_name=res.pass_name or p.name,
+                                applied=False,
+                                sites_found=res.sites_found,
+                                sites_applied=0,
+                                sass_text=pre_sass,
+                                rolled_back=True,
+                                rollback_reason=(
+                                    "Gate 1 (liveness soundness) failed: newly uninitialized entry live-in "
+                                    + " ".join(bad_parts)
+                                ),
+                                detail=res.detail,
+                            )
+                        )
+                        continue
+                    cached_kernel = cand_k_off
+                    cached_liveness = cand_liveness
                 else:
                     cached_kernel = None
+                    cached_liveness = None
                 current_sass = cand_sass
                 pass_results.append(res)
                 continue
@@ -1053,9 +1377,38 @@ class RewritePipeline:
                 )
                 continue
 
+            # Gate 1 entry-liveness soundness check (blocks newly uninitialized GPR/UGPR reads)
+            if cached_liveness is None:
+                cached_liveness = compute_sound_reg_liveness(cur_kernel, self.bridge)
+            cand_liveness = compute_sound_reg_liveness(cand_k_rd8, self.bridge)
+            new_entry_r, new_entry_u = diff_entry_liveness(cached_liveness, cand_liveness)
+            if new_entry_r or new_entry_u:
+                bad_parts: list[str] = []
+                if new_entry_r:
+                    bad_parts.append("GPRs=" + ",".join(f"R{r}" for r in new_entry_r[:8]))
+                if new_entry_u:
+                    bad_parts.append("UGPRs=" + ",".join(f"UR{u}" for u in new_entry_u[:8]))
+                pass_results.append(
+                    RewriteResult(
+                        pass_name=res.pass_name or p.name,
+                        applied=False,
+                        sites_found=res.sites_found,
+                        sites_applied=0,
+                        sass_text=pre_sass,
+                        rolled_back=True,
+                        rollback_reason=(
+                            "Gate 1 (liveness soundness) failed: newly uninitialized entry live-in "
+                            + " ".join(bad_parts)
+                        ),
+                        detail=res.detail,
+                    )
+                )
+                continue
+
             # Accepted! Commit pass output atomically
             current_sass = cand_sass
             cached_kernel = cand_k_rd8
+            cached_liveness = cand_liveness
             current_cubin = cand_cubin
             current_legality = cand_legality
             pass_results.append(res)

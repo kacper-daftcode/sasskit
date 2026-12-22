@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sasskit.backend.cubit_bridge import CubitBridge
+from sasskit.backend.cubit_bridge import CubitBridge, canonical_arch
 from sasskit.backend.fatbin import (
     EM_CUDA,
     FATBIN_FLAG_COMPRESSED_LZ4,
@@ -699,7 +699,7 @@ def compose_multi_kernel_cubin(
     base_cubin: bytes,
     kernel_replacements: dict[str, str | bytes],
     *,
-    arch: str = "sm_120",
+    arch: str | None = None,
     bridge: CubitBridge | None = None,
     verify_legality: bool = True,
     legality_configs: dict[str, dict[str, Any]] | None = None,
@@ -713,10 +713,22 @@ def compose_multi_kernel_cubin(
     that optimized symbol. Every symbol is spliced sequentially via ``cubit.asm_template``
     with fail-closed ``allow_stale_metadata=False`` and optional Gate 1 ``legality_diff == 0``
     verification against ``base_cubin``.
+
+    When ``arch`` is omitted, ``None``, or ``"auto"``, the SM architecture is auto-detected
+    directly from ``base_cubin``'s ELF ``e_flags`` (falling back to ``"sm_120"`` only if
+    ``base_cubin`` has no recognizable ELF header).
     """
     br = bridge or CubitBridge()
+    if arch is None or canonical_arch(arch) in ("auto", "unknown"):
+        detected = br.cubin_arch(base_cubin)
+        if detected in ("auto", "unknown"):
+            detected = detect_cubin_arch(base_cubin)
+        resolved_arch = detected if detected not in ("auto", "unknown") else "sm_120"
+    else:
+        resolved_arch = canonical_arch(arch)
+
     orig_sha = hashlib.sha256(base_cubin).hexdigest()
-    orig_map = br.disassemble_frozen(base_cubin)
+    orig_map = br.disassemble_frozen(base_cubin, arch=resolved_arch)
     cur_cubin = bytes(base_cubin)
     applied: list[dict[str, Any]] = []
 
@@ -724,7 +736,7 @@ def compose_multi_kernel_cubin(
         if sym not in orig_map:
             raise PatchError(f"Kernel symbol {sym!r} not found in base cubin ({len(orig_map)} symbols)")
         if isinstance(payload, (bytes, bytearray, memoryview)):
-            sub_map = br.disassemble_frozen(bytes(payload), kernel=sym)
+            sub_map = br.disassemble_frozen(bytes(payload), kernel=sym, arch=resolved_arch)
             if sym not in sub_map:
                 raise PatchError(f"Kernel symbol {sym!r} not found in replacement cubin blob")
             opt_sass = sub_map[sym]
@@ -735,8 +747,8 @@ def compose_multi_kernel_cubin(
 
         if verify_legality:
             sym_cfg = (legality_configs or {}).get(sym)
-            seed_leg = br.legality_report(orig_map[sym], arch=arch, config=sym_cfg, flow=True)
-            cand_leg = br.legality_report(opt_sass, arch=arch, config=sym_cfg, flow=True)
+            seed_leg = br.legality_report(orig_map[sym], arch=resolved_arch, config=sym_cfg, flow=True)
+            cand_leg = br.legality_report(opt_sass, arch=resolved_arch, config=sym_cfg, flow=True)
             if seed_leg and cand_leg:
                 diff = br.legality_diff(seed_leg[0], cand_leg[0])
                 diff_ok = bool(diff.get("ok", False))
@@ -758,7 +770,7 @@ def compose_multi_kernel_cubin(
         new_cubin, meta = br.asm_template(
             opt_sass,
             cur_cubin,
-            arch=arch,
+            arch=resolved_arch,
             allow_regcount_change=allow_regcount_change,
             allow_stale_metadata=False,
             relocate_metadata=relocate_metadata,
@@ -771,7 +783,7 @@ def compose_multi_kernel_cubin(
         })
 
     # Verify round-trip disassembly of the final composite cubin
-    final_map = br.disassemble_frozen(cur_cubin)
+    final_map = br.disassemble_frozen(cur_cubin, arch=resolved_arch)
     missing = [s for s in kernel_replacements if s not in final_map]
     if missing:
         raise PatchError(f"Composite cubin lost symbol(s) after round-trip: {missing}")
@@ -779,7 +791,7 @@ def compose_multi_kernel_cubin(
     return cur_cubin, {
         "orig_sha256": orig_sha,
         "new_sha256": hashlib.sha256(cur_cubin).hexdigest(),
-        "arch": arch,
+        "arch": resolved_arch,
         "kernels_composed": len(applied),
         "total_symbols": len(final_map),
         "applied": applied,

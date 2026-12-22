@@ -93,6 +93,40 @@ _DIRECT_GPR_RE = re.compile(r"^[+-|!~]*R(\d+)\b")
 _STRIP_REUSE_RE = re.compile(r"\.reuse\b")
 
 
+def _src_start_index(ins: SassInsn) -> int:
+    op_up = ins.base_op.upper()
+    if op_up == "IADD3" and len(ins.operands) >= 4:
+        # IADD3 Rd, [P0, P1,] Ra, Rb, Rc
+        src_start = 1
+        while src_start < len(ins.operands) and ins.operands[src_start].strip().lstrip("!").startswith(("P", "UP")):
+            src_start += 1
+        return src_start
+    if op_up == "IMAD" and len(ins.operands) >= 2 and ins.operands[1].strip().lstrip("!").startswith(("P", "UP")):
+        return 2
+    if op_up == "LOP3" and len(ins.operands) >= 2 and ins.operands[0].strip().lstrip("!").startswith("P"):
+        return 2
+    return 1
+
+
+def _is_pair_src_operand(ins: SassInsn, slot_pos: int, tok: str) -> bool:
+    """True when source operand at ``slot_pos`` accesses a 64-bit register pair ``(Rn, Rn+1)``."""
+    op_up = ins.base_op.upper()
+    tok_up = tok.upper()
+    return (
+        ".64" in tok
+        or ".F32X2" in tok_up
+        or (
+            op_up in ("FFMA2", "FMUL2", "FADD2")
+            and not (".F32" in tok_up and ".F32X2" not in tok_up)
+        )
+        or (op_up == "IMAD" and ins.has_modifier("WIDE") and slot_pos == 2)
+        or (
+            op_up in ("IADD", "MOV", "SEL", "DFMA", "DADD", "DMUL", "DMNMX", "DSETP")
+            and (ins.has_modifier("64") or ins.has_modifier("F64") or op_up.startswith("D"))
+        )
+    )
+
+
 def _src_gpr_slots(ins: SassInsn) -> list[tuple[int, int, int, tuple[int, ...]]]:
     """Return ``[(slot_idx, operand_idx, base_gpr, reg_span), ...]`` for direct GPR sources.
 
@@ -103,16 +137,7 @@ def _src_gpr_slots(ins: SassInsn) -> list[tuple[int, int, int, tuple[int, ...]]]
     if op_up not in _REUSE_INJECT_OPS or not ins.operands:
         return []
 
-    # Determine first source operand index (skip destination GPR / carry predicates)
-    if op_up == "IADD3" and len(ins.operands) >= 4:
-        # IADD3 Rd, [P0, P1,] Ra, Rb, Rc
-        src_start = 1
-        while src_start < len(ins.operands) and ins.operands[src_start].strip().lstrip("!").startswith(("P", "UP")):
-            src_start += 1
-    elif op_up == "LOP3" and len(ins.operands) >= 2 and ins.operands[0].strip().lstrip("!").startswith("P"):
-        src_start = 2
-    else:
-        src_start = 1
+    src_start = _src_start_index(ins)
 
     slots: list[tuple[int, int, int, tuple[int, ...]]] = []
     slot_pos = 0
@@ -132,10 +157,7 @@ def _src_gpr_slots(ins: SassInsn) -> list[tuple[int, int, int, tuple[int, ...]]]
         if r >= 255:
             slot_pos += 1
             continue
-        tok_up = tok.upper()
-        is_pair = ".64" in tok or ".F32X2" in tok_up or (
-            op_up in ("FFMA2", "FMUL2", "FADD2") and not (".F32" in tok_up and ".F32X2" not in tok_up)
-        )
+        is_pair = _is_pair_src_operand(ins, slot_pos, tok)
         span = (r, r + 1) if (is_pair and r + 1 < 255) else (r,)
         slots.append((slot_pos, op_idx, r, span))
         slot_pos += 1
@@ -185,16 +207,16 @@ def _has_reused_self_clobber(ins: SassInsn) -> bool:
     dst_set = set(ins.dst_gprs())
     if not dst_set:
         return False
-    op_up = ins.base_op.upper()
-    for rop in ins.reuse_operands:
-        m = _DIRECT_GPR_RE.match(rop.strip())
+    src_start = _src_start_index(ins)
+    for op_idx, tok in enumerate(ins.operands):
+        if not _STRIP_REUSE_RE.search(tok):
+            continue
+        m = _DIRECT_GPR_RE.match(tok.strip())
         if not m:
             continue
         r = int(m.group(1))
-        rop_up = rop.upper()
-        is_pair = ".64" in rop or ".F32X2" in rop_up or (
-            op_up in ("FFMA2", "FMUL2", "FADD2") and not (".F32" in rop_up and ".F32X2" not in rop_up)
-        )
+        slot_pos = max(0, op_idx - src_start)
+        is_pair = _is_pair_src_operand(ins, slot_pos, tok)
         if r in dst_set or (is_pair and (r + 1) in dst_set):
             return True
     return False
@@ -241,7 +263,7 @@ class ReuseInjectPass:
                 continue
             strip_ois: list[int] = []
             new_ops = list(ins_c.operands)
-            op_up = ins_c.base_op.upper()
+            src_start_c = _src_start_index(ins_c)
             for oi, tok in enumerate(new_ops):
                 if not _STRIP_REUSE_RE.search(tok):
                     continue
@@ -249,10 +271,8 @@ class ReuseInjectPass:
                 if not m:
                     continue
                 rv = int(m.group(1))
-                tok_up = tok.upper()
-                is_pair = ".64" in tok or ".F32X2" in tok_up or (
-                    op_up in ("FFMA2", "FMUL2", "FADD2") and not (".F32" in tok_up and ".F32X2" not in tok_up)
-                )
+                slot_pos_c = max(0, oi - src_start_c)
+                is_pair = _is_pair_src_operand(ins_c, slot_pos_c, tok)
                 span = {rv, rv + 1} if (is_pair and rv + 1 < 255) else {rv}
                 if span & bad_regs:
                     strip_ois.append(oi)
