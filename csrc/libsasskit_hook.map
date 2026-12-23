@@ -1,0 +1,40 @@
+libcudart.so.13 {
+  global:
+    cudaGetDriverEntryPoint;
+    cudaGetDriverEntryPoint_ptsz;
+    cudaGetDriverEntryPointByVersion;
+    cudaGetDriverEntryPointByVersion_ptsz;
+    cudaLibraryLoadData;
+    cudaLibraryLoadFromFile;
+    __cudaRegisterFatBinary;
+    __cudaRegisterFatBinaryEnd;
+    __cudaRegisterFunction;
+  local:
+    sasskit_*;
+};
+
+libcudart.so.12 {
+  global:
+    cudaGetDriverEntryPoint;
+    cudaGetDriverEntryPoint_ptsz;
+    cudaGetDriverEntryPointByVersion;
+    cudaGetDriverEntryPointByVersion_ptsz;
+    cudaLibraryLoadData;
+    cudaLibraryLoadFromFile;
+    __cudaRegisterFatBinary;
+    __cudaRegisterFatBinaryEnd;
+    __cudaRegisterFunction;
+};
+
+libcudart.so.11.0 {
+  global:
+    cudaGetDriverEntryPoint;
+    cudaGetDriverEntryPoint_ptsz;
+    cudaGetDriverEntryPointByVersion;
+    cudaGetDriverEntryPointByVersion_ptsz;
+    cudaLibraryLoadData;
+    cudaLibraryLoadFromFile;
+    __cudaRegisterFatBinary;
+    __cudaRegisterFatBinaryEnd;
+    __cudaRegisterFunction;
+};

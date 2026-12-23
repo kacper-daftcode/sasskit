@@ -473,8 +473,32 @@ def _sm120_portfolio() -> list[PortfolioEntry]:
     ]
 
 
+_SM103A_WARP_SPEC_RE = re.compile(
+    r"\b(?:SYNCS|UTCHMMA|UTCQMMA|USETMAXREG|SETMAXREG|LDTM|STTM)\b|__raw__",
+    re.IGNORECASE,
+)
+
+
+def is_sm103a_warp_specialized(sass_text: str) -> bool:
+    """Detect Blackwell warp-specialized / TMEM / mbarrier / opaque-``__raw__`` kernels.
+
+    Kernels containing cross-warp ``SYNCS``/``UTCHMMA``/``UTCQMMA``/``USETMAXREG``/
+    ``LDTM``/``STTM`` mbarrier chains or opaque ``__raw__`` words MUST preserve
+    their original ``[B:R:W]`` scoreboards via ``keep_barriers=True`` instead of
+    stripping control words.
+    """
+    return bool(_SM103A_WARP_SPEC_RE.search(sass_text))
+
+
 def _sm103a_portfolio() -> list[PortfolioEntry]:
-    """~20 silicon-grounded SM103a (B300 SXM6) Mode A SchedConfig entries."""
+    """~26 silicon-grounded SM103a (B300 SXM6) Mode A + keep_barriers SchedConfig entries."""
+    keep_sb_base: dict[str, Any] = {
+        "keep_barriers": True,
+        "sync_classes": True,
+        "sched2": True,
+        "sched2_lat": "sm103a",
+        "sched2_memstall": "table",
+    }
     mode_a_base: dict[str, Any] = {
         "sync_classes": True,
         "wait_policy": True,
@@ -485,6 +509,49 @@ def _sm103a_portfolio() -> list[PortfolioEntry]:
     mode_a: dict[str, Any] = {**mode_a_base, "sched2_lower": True}
 
     specs: list[tuple[str, dict[str, Any], str, str, tuple[str, ...]]] = [
+        # Barrier-preserving SM103a arms (safe for warp-specialized SYNCS/UTCHMMA/LDTM/STTM & __raw__ kernels)
+        (
+            "sm103a_keep_sb_mode_a",
+            dict(keep_sb_base),
+            "orig",
+            "B300 Mode A preserving ptxas [B:R:W] scoreboards verbatim (safe for warp-spec / __raw__)",
+            ("baseline", "safe", "keep_barriers"),
+        ),
+        (
+            "sm103a_keep_sb_lower",
+            {**keep_sb_base, "sched2_lower": True},
+            "orig",
+            "B300 Mode A + sched2_lower preserving ptxas [B:R:W] scoreboards verbatim",
+            ("baseline", "attn", "keep_barriers"),
+        ),
+        (
+            "sm103a_keep_sb_yield_tight",
+            {**keep_sb_base, "sched2_lower": True, "flag_rule": "alu"},
+            "orig",
+            "B300 Mode A + sched2_lower + flag_rule=alu preserving ptxas [B:R:W] scoreboards",
+            ("yield", "attn", "keep_barriers"),
+        ),
+        (
+            "sm103a_keep_sb_no_lower",
+            {**keep_sb_base, "sched2_lower": False, "flag_rule": "1"},
+            "orig",
+            "B300 Mode A without stall lowering + flag_rule=1 preserving ptxas [B:R:W] scoreboards",
+            ("yield", "safe", "keep_barriers"),
+        ),
+        (
+            "sm103a_keep_sb_yh_1n_nodiv",
+            {**keep_sb_base, "sched2_lower": True, "yield_hold": "1n:nodiv"},
+            "orig",
+            "B300 Mode A + yield_hold=1n:nodiv preserving ptxas [B:R:W] scoreboards",
+            ("yield", "attn", "keep_barriers"),
+        ),
+        (
+            "sm103a_keep_sb_pace_tensor",
+            {**keep_sb_base, "sched2_lower": True, "sched2_pace": "tensor", "tensor_yield": "auto"},
+            "orig",
+            "B300 Mode A + tensor pacing + tensor_yield=auto preserving ptxas [B:R:W] scoreboards",
+            ("mma", "attn", "keep_barriers"),
+        ),
         (
             "sm103a_mode_a_base",
             dict(mode_a_base),
@@ -877,13 +944,40 @@ def run_portfolio_search(
         if entries is not None
         else build_portfolio(canon, profile=profile, include_ra_variants=include_ra_variants)
     )
+    has_frozen_ctrl = "[B" in seed_sass and ":S" in seed_sass
     has_warp_mma = bool(re.search(r"\b(?:HMMA|QMMA|IMMA|DMMA)\b", seed_sass))
     if entries is None and not has_warp_mma:
         portfolio = [e for e in portfolio if "mma_only" not in e.tags]
-    unfrozen_base = strip_control_codes(
-        seed_sass,
-        keep_indices=keep_indices,
-        keep_opcodes=keep_opcodes,
+    if entries is None and not has_frozen_ctrl:
+        portfolio = [e for e in portfolio if not e.config.get("keep_barriers")]
+
+    # Warp-specialized / TMEM / mbarrier / __raw__ sm_103a guard: NEVER blindly strip
+    # [B:R:W] barriers across cross-warp SYNCS/UTCHMMA/UTCQMMA/USETMAXREG/LDTM/STTM chains!
+    is_ws_sm103a = (
+        canon in SM103A_FAMILY and has_frozen_ctrl and is_sm103a_warp_specialized(seed_sass)
+    )
+    if entries is None and is_ws_sm103a:
+        keep_entries = [e for e in portfolio if e.config.get("keep_barriers")]
+        if keep_entries:
+            logger.info(
+                "Warp-specialized / __raw__ sm_103a kernel detected (%s): restricting Stage 1 "
+                "portfolio to %d keep_barriers=True arm(s) (preserving ptxas [B:R:W] scoreboards).",
+                funnel.kernel_name,
+                len(keep_entries),
+            )
+            portfolio = keep_entries
+
+    needs_unfrozen = any(
+        not (e.config.get("keep_barriers") and e.ra_mode == "orig") for e in portfolio
+    )
+    unfrozen_base = (
+        strip_control_codes(
+            seed_sass,
+            keep_indices=keep_indices,
+            keep_opcodes=keep_opcodes,
+        )
+        if needs_unfrozen
+        else seed_sass
     )
 
     # Pre-compute RA variants once on main thread (deduplicated across entries)

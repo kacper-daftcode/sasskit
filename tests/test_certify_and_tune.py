@@ -1012,3 +1012,235 @@ L_sub:
     g1 = funnel.gate1_legality(shifted_sass, cand_cubin=None)
     assert not g1.ok
     assert g1.metrics.get("pc_sensitive_offset_shift") is True
+
+
+def test_opaque_raw_allows_surgical_barrier_invariant_rewrites_and_rejects_hazards() -> None:
+    """Fix 1: _verify_opaque_raw_barrier_invariance unblocks barrier-invariant in-place surgical
+    rewrites disjoint from __raw__ while still rejecting barrier changes, reordering, __raw__
+    mutation, count shifts, and pre-__raw__ edits/stall drops.
+    """
+    from sasskit.certify.funnel import _verify_opaque_raw_barrier_invariance
+
+    bridge = _require_cubit_v2()
+    bridge.select_table("sm_103a")
+
+    seed_sass = """.entry raw_surgical_b300
+    .reg R0-R15
+    .regcount 32
+    [B------:R-:W3:Y:S02] S2R R0, SR_TID.X ;
+    __raw__0x000fe200000000000000000000007fff ;
+L_body:
+    [B------:R-:W-:Y:S01] NOP ;
+    [B------:R-:W-:Y:S01] UMOV UR16, 0x0 ;
+    [B------:R-:W-:Y:S02] UMOV UR17, 0x10000000 ;
+    [B------:R2:W-:Y:S01] UTMALDG.4D [UR32], [UR14], desc[UR16] ;
+    [B---3--:R-:W-:Y:S02] FFMA R4, R0, R1, R4 ;
+    [B------:R-:W-:Y:S02] FFMA R5, R0, R2, R5 ;
+    [B------:R-:W-:Y:S06] NOP ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    seed_cubin, _ = bridge.asm_standalone(seed_sass, arch="sm_103a")
+    seed_frozen = bridge.disassemble_frozen(seed_cubin, kernel="raw_surgical_b300", arch="sm_103a")[
+        "raw_surgical_b300"
+    ]
+    assert "__raw__0x000fe200000000000000000000007fff" in seed_frozen
+    funnel = CertificationFunnel(bridge, seed_cubin, seed_frozen, "raw_surgical_b300", "sm_103a")
+
+    # 1. ALLOWED: in-place UMOV L2 policy rewrite (disjoint from __raw__, 0 barrier/count change)
+    umov_sass = seed_frozen.replace("UMOV UR17, 0x10000000 ;", "UMOV UR17, 0x12f00000 ;")
+    assert umov_sass != seed_frozen
+    ok, reason, diffs = _verify_opaque_raw_barrier_invariance(
+        seed_frozen, umov_sass, kernel_name="raw_surgical_b300", arch="sm_103a"
+    )
+    assert ok is True and reason == "ok" and diffs == []
+    cert_u, cub_u = funnel.evaluate_cpu_gates(umov_sass, standalone=True, max_regression_pct=15.0)
+    assert cert_u.accepted is True, [g.detail for g in cert_u.gates]
+    assert cub_u is not None
+
+    # 2. ALLOWED: yield polarization outside pre-__raw__ window (Y=1 -> Y=0 on S02 FFMA)
+    yield_sass = seed_frozen.replace(
+        "[B------:R-:W-:Y:S02] FFMA R5, R0, R2, R5 ;",
+        "[B------:R-:W-:-:S02] FFMA R5, R0, R2, R5 ;",
+    )
+    assert yield_sass != seed_frozen
+    cert_y, cub_y = funnel.evaluate_cpu_gates(yield_sass, standalone=True, max_regression_pct=15.0)
+    assert cert_y.accepted is True, [g.detail for g in cert_y.gates]
+    assert cub_y is not None
+
+    # 3. ALLOWED: in-place NOP scavenging (NOP -> UMOV UR6, URZ) outside pre-__raw__ window
+    scav_sass = seed_frozen.replace(
+        "L_20:  [B------:R-:W-:Y:S01] NOP ;",
+        "L_20:  [B------:R-:W-:Y:S01] UMOV UR6, URZ ;",
+    )
+    if scav_sass == seed_frozen:
+        scav_sass = seed_frozen.replace("] NOP ;", "] UMOV UR6, URZ ;", 1)
+    ok_s, reason_s, _ = _verify_opaque_raw_barrier_invariance(
+        seed_frozen, scav_sass, kernel_name="raw_surgical_b300", arch="sm_103a"
+    )
+    assert ok_s is True and reason_s == "ok"
+
+    # 4. REJECTED: reordering two instructions OUTSIDE pre-__raw__ window (even with same barriers!)
+    reordered = seed_frozen.replace(
+        "[B---3--:R-:W-:Y:S02] FFMA R4, R0, R1, R4 ;\n    [B------:R-:W-:Y:S02] FFMA R5, R0, R2, R5 ;",
+        "[B---3--:R-:W-:Y:S02] FFMA R5, R0, R2, R5 ;\n    [B------:R-:W-:Y:S02] FFMA R4, R0, R1, R4 ;",
+    )
+    assert reordered != seed_frozen
+    ok_r, reason_r, _ = _verify_opaque_raw_barrier_invariance(
+        seed_frozen, reordered, kernel_name="raw_surgical_b300", arch="sm_103a"
+    )
+    assert ok_r is False and reason_r == "insn_reordered_or_modified"
+
+    # 5. REJECTED: barrier change anywhere in kernel
+    bad_bar = seed_frozen.replace("[B------:R-:W3:Y:S02]", "[B------:R-:W0:Y:S02]").replace(
+        "[B---3--:R-:W-:Y:S02]", "[B0-----:R-:W-:Y:S02]"
+    )
+    ok_b, reason_b, _ = _verify_opaque_raw_barrier_invariance(
+        seed_frozen, bad_bar, kernel_name="raw_surgical_b300", arch="sm_103a"
+    )
+    assert ok_b is False and reason_b == "barrier_changed"
+
+    # 6. REJECTED: pre-__raw__ stall lowering
+    bad_stall = seed_frozen.replace("[B------:R-:W3:Y:S02] S2R", "[B------:R-:W3:Y:S01] S2R")
+    ok_st, reason_st, _ = _verify_opaque_raw_barrier_invariance(
+        seed_frozen, bad_stall, kernel_name="raw_surgical_b300", arch="sm_103a"
+    )
+    assert ok_st is False and reason_st == "stall_lowered_before_opaque_raw"
+
+    # 7. REJECTED: modifying the __raw__ word itself
+    bad_raw = seed_frozen.replace(
+        "__raw__0x000fe200000000000000000000007fff",
+        "__raw__0x000fe200000000000000000000007ffe",
+    )
+    ok_rw, reason_rw, _ = _verify_opaque_raw_barrier_invariance(
+        seed_frozen, bad_raw, kernel_name="raw_surgical_b300", arch="sm_103a"
+    )
+    assert ok_rw is False and reason_rw == "opaque_raw_modified"
+
+
+def test_sm103a_keep_barriers_portfolio_and_warp_spec_routing() -> None:
+    """Fix 2: _sm103a_portfolio exposes keep_barriers=True arms and routes warp-spec kernels safely."""
+    from sasskit.tune.portfolio import is_sm103a_warp_specialized
+
+    p103 = build_portfolio("sm_103a")
+    by_name = {e.name: e for e in p103}
+    for req_arm in (
+        "sm103a_keep_sb_mode_a",
+        "sm103a_keep_sb_lower",
+        "sm103a_keep_sb_yield_tight",
+        "sm103a_keep_sb_no_lower",
+        "sm103a_keep_sb_yh_1n_nodiv",
+        "sm103a_keep_sb_pace_tensor",
+    ):
+        assert req_arm in by_name, f"Missing keep_barriers arm {req_arm}"
+        cfg = by_name[req_arm].config
+        assert cfg.get("keep_barriers") is True
+        assert not ("tensor_yield" in cfg and "flag_rule" in cfg)
+        assert not ("yield_hold" in cfg and "flag_rule" in cfg)
+
+    # Warp-spec detector checks
+    for token in ("SYNCS.ARRIVE", "UTCHMMA", "UTCQMMA", "USETMAXREG", "LDTM.32x32b", "STTM", "__raw__0x0"):
+        assert is_sm103a_warp_specialized(f"[B------:R-:W-:Y:S01] {token} ;") is True
+    assert is_sm103a_warp_specialized("[B------:R-:W-:Y:S05] IADD3 R1, PT, PT, R0, 0x1, RZ ;") is False
+
+    # Live cubit verification: warp-spec sm_103a kernel routes exclusively to keep_barriers=True arms
+    # and preserves every [B:R:W] barrier bit verbatim!
+    bridge = _require_cubit_v2()
+    bridge.select_table("sm_103a")
+    ws_sass = """.entry ws_sm103a_keep_sb
+    .reg R0-R15
+    .regcount 32
+    [B------:R-:W1:Y:S05] USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x20 ;
+    [B-1----:R-:W3:Y:S02] S2R R0, SR_TID.X ;
+    [B---3--:R-:W-:Y:S10] IADD3 R4, PT, PT, R0, 0x1, RZ ;
+    [B------:R-:W-:Y:S10] IADD3 R5, PT, PT, R4, 0x2, RZ ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    seed_cubin, _ = bridge.asm_standalone(ws_sass, arch="sm_103a")
+    seed_frozen = bridge.disassemble_frozen(seed_cubin, kernel="ws_sm103a_keep_sb", arch="sm_103a")[
+        "ws_sm103a_keep_sb"
+    ]
+    funnel = CertificationFunnel(bridge, seed_cubin, seed_frozen, "ws_sm103a_keep_sb", "sm_103a")
+    cands = run_portfolio_search(
+        funnel,
+        seed_frozen,
+        "sm_103a",
+        max_workers=2,
+        top_k=8,
+        standalone=True,
+        max_regression_pct=15.0,
+    )
+    assert len(cands) >= 1
+    assert all(c.entry.config.get("keep_barriers") is True for c in cands)
+    # Original W3 / B3 barrier assignment MUST be preserved verbatim across all passing candidates
+    for c in cands:
+        frz = c.frozen_sass or ""
+        assert ":W3:" in frz and "[B---3--:" in frz, f"Barrier mutated in {c.entry.name}:\n{frz}"
+
+
+def test_bench_local_cooldown_ms_and_env_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 4: AB/BA executors support cooldown_ms and SASSKIT_BENCH_COOLDOWN_MS env fallback."""
+    from sasskit.certify.bench_local import (
+        DualProcessSoBenchExecutor,
+        PersistentSubprocessBenchExecutor,
+    )
+
+    monkeypatch.delenv("SASSKIT_BENCH_COOLDOWN_MS", raising=False)
+    sleep_calls: list[float] = []
+    monkeypatch.setattr("sasskit.certify.bench_local._sleep_cooldown", lambda ms: sleep_calls.append(float(ms)))
+
+    bench_script = tmp_path / "fast_bench.py"
+    bench_script.write_text(
+        "import json, sys\n"
+        "tag = 'A' if sys.argv[1].endswith('seed.cubin') else 'B'\n"
+        "print(json.dumps({'elapsed_us': 100.0 if tag == 'A' else 80.0, 'output_sha256': 'd' * 64}))\n",
+        encoding="utf-8",
+    )
+
+    # 1. Default cooldown_ms=0.0 -> zero sleeps
+    ex0 = SubprocessBenchExecutor([sys.executable, str(bench_script), "{cubin}"], device=None)
+    assert ex0.cooldown_ms == 0.0
+    res0 = ex0.run_abba(b"S", b"C", "k", reps=4, min_wins=3, determinism_runs=1)
+    assert res0.accepted is True
+    assert sleep_calls == []
+
+    # 2. Explicit cooldown_ms=15.0 -> sleeps reps-1 == 3 times between timed reps
+    ex15 = SubprocessBenchExecutor(
+        [sys.executable, str(bench_script), "{cubin}"], device=None, cooldown_ms=15.0
+    )
+    assert ex15.cooldown_ms == 15.0
+    res15 = ex15.run_abba(b"S", b"C", "k", reps=4, min_wins=3, determinism_runs=1)
+    assert res15.accepted is True
+    assert sleep_calls == [15.0, 15.0, 15.0]
+
+    # 3. PersistentSubprocessBenchExecutor + SASSKIT_BENCH_COOLDOWN_MS env fallback
+    sleep_calls.clear()
+    monkeypatch.setenv("SASSKIT_BENCH_COOLDOWN_MS", "25")
+    daemon_script = tmp_path / "cool_daemon.py"
+    daemon_script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('op') == 'quit':\n"
+        "        print(json.dumps({'ok': True}), flush=True)\n"
+        "        break\n"
+        "    us = 100.0 if req['cubin'].endswith('seed.cubin') else 80.0\n"
+        "    print(json.dumps({'elapsed_us': us, 'output_sha256': 'e' * 64}), flush=True)\n",
+        encoding="utf-8",
+    )
+    with PersistentSubprocessBenchExecutor([sys.executable, str(daemon_script)], device=None) as pex:
+        assert pex.cooldown_ms == 25.0
+        pres = pex.run_abba(b"S", b"C", "k", reps=4, min_wins=3, determinism_runs=1)
+        assert pres.accepted is True
+    assert sleep_calls == [25.0, 25.0, 25.0]
+
+    # 4. CudaDriverBenchExecutor & DualProcessSoBenchExecutor accept cooldown_ms / env fallback
+    cex_env = CudaDriverBenchExecutor(device=0)
+    assert cex_env.cooldown_ms == 25.0
+    cex_explicit = CudaDriverBenchExecutor(device=0, cooldown_ms=40.0)
+    assert cex_explicit.cooldown_ms == 40.0
+    assert "cooldown_ms" in DualProcessSoBenchExecutor.__init__.__code__.co_varnames
+

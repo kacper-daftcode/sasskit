@@ -109,11 +109,22 @@ def _candidate_table_dirs(module: Any | None = None) -> list[Path]:
             cand = parent / "tables"
             if cand not in dirs:
                 dirs.append(cand)
-    # Standard sibling workspace layout (prefer /workspace/cubit ahead of /root/workspace/cubit)
+    cubit_bin = shutil.which("cubit")
+    if cubit_bin:
+        try:
+            bin_root = Path(cubit_bin).resolve().parent.parent
+            for cand in (bin_root / "cubit" / "tables", bin_root / "tables"):
+                if cand not in dirs:
+                    dirs.append(cand)
+        except OSError:
+            pass
+    # Standard sibling workspace and b300-stack layouts
     repo_root = Path(__file__).resolve().parents[3]
     for cand in (
         Path("/workspace/cubit/tables"),
         repo_root.parent / "cubit" / "tables",
+        Path("/b300-stack/cubit/tables"),
+        Path("/models/b300-stack/cubit/tables"),
         Path("/root/workspace/cubit/tables"),
     ):
         if cand not in dirs:
@@ -371,8 +382,19 @@ class CubitBridge:
     ) -> list[dict[str, Any]]:
         """Run cubit's formal legality verifier (VERIFY + VERIFY_FLOW + DEP_VERIFY)."""
         self._auto_select_for_arch(arch)
+        effective_dep = dep_table
+        if effective_dep is None:
+            resolved_arch = (
+                canonical_arch(arch)
+                if arch and canonical_arch(arch) not in ("auto", "unknown")
+                else canonical_arch(self.current_table())
+            )
+            if resolved_arch not in ("auto", "unknown"):
+                found = self.find_table_file("dep_latency", resolved_arch)
+                if found is not None:
+                    effective_dep = str(found)
         fn = self._require("legality_report")
-        return list(fn(sass_text, config=config, flow=flow, dep_table=dep_table))
+        return list(fn(sass_text, config=config, flow=flow, dep_table=effective_dep))
 
     def legality_diff(
         self,

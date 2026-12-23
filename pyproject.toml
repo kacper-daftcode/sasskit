@@ -66,6 +66,11 @@ Repository = "https://github.com/kacper-daftcode/sasskit"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.data-files]
+"share/sasskit/rules" = ["rules/*.toml"]
+"share/sasskit/rules/profiles" = ["rules/profiles/*.toml"]
+"share/sasskit/rules/models" = ["rules/models/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

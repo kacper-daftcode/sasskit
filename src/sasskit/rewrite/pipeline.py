@@ -1110,6 +1110,7 @@ class RewritePipeline:
             )
             sites = p.analyze(cur_kernel, plan)
             if not sites:
+                skip_detail = getattr(p, "last_skip_reason", None) or "No applicable rewrite sites found."
                 pass_results.append(
                     RewriteResult(
                         pass_name=p.name,
@@ -1119,7 +1120,7 @@ class RewritePipeline:
                         sass_text=current_sass,
                         rolled_back=False,
                         rollback_reason="",
-                        detail="No applicable rewrite sites found.",
+                        detail=skip_detail,
                     )
                 )
                 continue

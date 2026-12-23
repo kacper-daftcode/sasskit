@@ -31,14 +31,19 @@ from typing import Any
 from sasskit.backend.cubit_bridge import CubitBridge, canonical_arch
 from sasskit.backend.fatbin import (
     EM_CUDA,
+    FATBIN_FLAG_COMPRESSED_ANY,
     FATBIN_FLAG_COMPRESSED_LZ4,
     FATBIN_FLAG_COMPRESSED_ZLIB,
     FATBIN_FLAG_COMPRESSED_ZSTD,
+    FATBIN_FLAG_COMPRESSED_ZSTD_ANY,
+    FATBIN_FLAG_COMPRESSED_ZSTD_CUDA13,
     FATBIN_KIND_ELF,
     FATBIN_MAGIC,
     FATBIN_MAGIC_BYTES,
     FATBIN_SECTION_NAMES,
+    FatbinDecompressionError,
     _decompress_member,
+    compress_zstd,
     detect_cubin_arch,
     extract_cubins_from_bytes,
     is_elf64,
@@ -217,33 +222,48 @@ def _patch_fatbin_bytes(
                         new_flags = flags
                         new_comp_size = len(stored)
                         new_decomp_size = len(repl_cubin)
+                    elif flags & FATBIN_FLAG_COMPRESSED_ZSTD_ANY:
+                        stored = compress_zstd(repl_cubin, level=3)
+                        if prefer_in_place and _align_up(len(stored), 8) > padded_size:
+                            stored_hi = compress_zstd(repl_cubin, level=9)
+                            if len(stored_hi) < len(stored):
+                                stored = stored_hi
+                        new_flags = flags  # preserves 0x4000 or 0x8000
+                        new_comp_size = len(stored)
+                        new_decomp_size = len(repl_cubin)
                     elif prefer_in_place and len(repl_cubin) > padded_size:
                         z_stored = zlib.compress(repl_cubin, level=6)
                         z_padded_len = _align_up(len(z_stored), 8)
                         if z_padded_len <= padded_size:
                             stored = z_stored
                             new_flags = (
-                                flags
-                                & ~(FATBIN_FLAG_COMPRESSED_LZ4 | FATBIN_FLAG_COMPRESSED_ZSTD)
+                                flags & ~FATBIN_FLAG_COMPRESSED_ANY
                             ) | FATBIN_FLAG_COMPRESSED_ZLIB
                             new_comp_size = len(z_stored)
                             new_decomp_size = len(repl_cubin)
                         else:
-                            stored = repl_cubin
-                            new_flags = flags & ~(
-                                FATBIN_FLAG_COMPRESSED_ZLIB
-                                | FATBIN_FLAG_COMPRESSED_LZ4
-                                | FATBIN_FLAG_COMPRESSED_ZSTD
-                            )
-                            new_comp_size = 0
-                            new_decomp_size = 0
+                            zstd_stored: bytes | None = None
+                            try:
+                                cand = compress_zstd(repl_cubin, level=6)
+                                if _align_up(len(cand), 8) <= padded_size:
+                                    zstd_stored = cand
+                            except FatbinDecompressionError:
+                                zstd_stored = None
+                            if zstd_stored is not None:
+                                stored = zstd_stored
+                                new_flags = (
+                                    flags & ~FATBIN_FLAG_COMPRESSED_ANY
+                                ) | FATBIN_FLAG_COMPRESSED_ZSTD_CUDA13
+                                new_comp_size = len(zstd_stored)
+                                new_decomp_size = len(repl_cubin)
+                            else:
+                                stored = repl_cubin
+                                new_flags = flags & ~FATBIN_FLAG_COMPRESSED_ANY
+                                new_comp_size = 0
+                                new_decomp_size = 0
                     else:
                         stored = repl_cubin
-                        new_flags = flags & ~(
-                            FATBIN_FLAG_COMPRESSED_ZLIB
-                            | FATBIN_FLAG_COMPRESSED_LZ4
-                            | FATBIN_FLAG_COMPRESSED_ZSTD
-                        )
+                        new_flags = flags & ~FATBIN_FLAG_COMPRESSED_ANY
                         new_comp_size = 0
                         new_decomp_size = 0
 

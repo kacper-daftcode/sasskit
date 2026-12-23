@@ -98,7 +98,7 @@ L_inner:  [B0-----:R-:W-:Y:S01] FFMA2 R16, R4.F32x2.HI_LO.reuse, R8.F32x2.HI_LO,
     assert len(k.insns) == 8
     assert k.tail == 7  # trailing NOP trimmed from CFG tail
 
-    # Instruction 0: LDG.E.128
+    # Instruction 0: LDG.E.128 (desc[UR4] expands 64-bit pair (4, 5))
     i0 = k.insns[0]
     assert i0.is_frozen is True
     assert i0.base_op == "LDG"
@@ -106,7 +106,7 @@ L_inner:  [B0-----:R-:W-:Y:S01] FFMA2 R16, R4.F32x2.HI_LO.reuse, R8.F32x2.HI_LO,
     assert i0.operands == ("R4", "desc[UR4][R2.64+0x10]")
     assert i0.dst_gprs() == (4, 5, 6, 7)
     assert i0.src_gprs() == (2, 3)
-    assert i0.src_ugprs() == (4,)
+    assert i0.src_ugprs() == (4, 5)
 
     # Instruction 1: stacked + inline labels + .reuse
     i1 = k.insns[1]
@@ -115,8 +115,8 @@ L_inner:  [B0-----:R-:W-:Y:S01] FFMA2 R16, R4.F32x2.HI_LO.reuse, R8.F32x2.HI_LO,
     assert i1.reuse_operands == ("R4.F32x2.HI_LO.reuse",)
     assert i1.ctrl == ControlWord(wait_mask=1, read_bar=None, write_bar=None, yield_flag=True, stall=1)
 
-    # Instruction 2: tmem[UR6]
-    assert k.insns[2].src_ugprs() == (6,)
+    # Instruction 2: tmem[UR6] (even UR6 expands to 64-bit pair (6, 7))
+    assert k.insns[2].src_ugprs() == (6, 7)
 
     # Guards
     assert k.insns[4].guard == "@P0"
@@ -400,6 +400,7 @@ def test_fatbin_extract_cubin_elf_so_zlib_whl_and_nvlop(tmp_path: Path) -> None:
 
 def test_fatbin_compressed_zstd_and_lz4_clean_error_when_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import importlib
+    from sasskit.backend import fatbin as fatbin_mod
 
     real_import = importlib.import_module
 
@@ -409,6 +410,7 @@ def test_fatbin_compressed_zstd_and_lz4_clean_error_when_missing(tmp_path: Path,
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(importlib, "import_module", fake_import)
+    monkeypatch.setattr(fatbin_mod, "_load_libzstd", lambda: None)
 
     # zstd-flagged member
     fb_zstd = make_fatbin_container([
@@ -427,3 +429,181 @@ def test_fatbin_compressed_zstd_and_lz4_clean_error_when_missing(tmp_path: Path,
     p_lz4.write_bytes(fb_lz4)
     with pytest.raises(FatbinDecompressionError, match="LZ4"):
         extract_cubins(p_lz4)
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression Tests: Operand Predicates, STSM/LDTM/STTM/UR Pairs, CUDA 13
+#    0x8000 ZSTD via ctypes libzstd.so.1, and CubitBridge Table Discovery
+# ---------------------------------------------------------------------------
+
+def test_ir_branch_preds_upreds_stsm_ldtm_sttm_and_ur_pairs() -> None:
+    sass = """
+.target sm_103a
+.entry ir_regressions
+    [B------:R-:W-:Y:S11] LOP3.LUT P0, R8, R8, 0x1, RZ, 0xc0, !PT ;
+    [B------:R-:W-:Y:S05] BRA !P0, L_target ;
+    [B------:R-:W-:Y:S09] UISETP.LT.U32.AND UP2, UPT, UR9, UR25, UPT ;
+    [B------:R-:W-:Y:S05] BRA.U UP2, L_target ;
+    [B------:R-:W-:Y:S05] BRA.U !UP4, L_diag ;
+    [B------:R-:W-:Y:S01] UPLOP3.LUT UP1, UPT, UP2, UP3, UPT, 0x80, 0x0 ;
+    [B------:R-:W-:Y:S01] VOTEU.ANY UP0, P1 ;
+    [B------:R-:W1:Y:S02] UTCATOMSWS.FIND_AND_SET UP0, UR4, UR4 ;
+    [B------:R-:W1:Y:S02] USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x90 ;
+    [B------:R-:W0:Y:S02] SYNCS.PHASECHK.TRANS64.TRYWAIT P4, [UR33], R7 ;
+    [B------:R0:W-:Y:S01] STSM.16.MT88.4 [R0], R24 ;
+    [B------:R0:W-:Y:S01] STSM.16.M88.2 [R2], R28 ;
+    [B------:R0:W-:Y:S01] STSM.16.M88.1 [R3], R30 ;
+    [B------:R-:W1:Y:S02] LDTM.x32 R108, tmem[UR7] ;
+    [B------:R-:W1:Y:S02] LDTM.F32.MAX.STAT.x32 R108, R140, tmem[UR6] ;
+    [B------:R1:W-:Y:S01] STTM.x32 tmem[UR0], R64 ;
+    [B------:R-:W-:Y:S01] UIADD3.64 UR38, UPT, UPT, UR50, 0x480, URZ ;
+    [B------:R-:W-:Y:S04] UIMAD.WIDE.U32 UR4, UR5, UR6, UR10 ;
+    [B------:R2:W-:Y:S01] UTMALDG.4D [UR32], [UR14], desc[UR16] ;
+    [B------:R1:W-:Y:S01] UTMASTG.4D [UR16], [UR22] ;
+    [B------:R1:W-:Y:S01] UTMAREDG.4D.ADD [UR48], [UR22] ;
+    [B------:R-:W-:Y:S02] UTCQMMA.16832.F8F8.F32 tmem[UR4], gdesc[UR8], gdesc[UR10], idesc[UR12] ;
+L_target:
+L_diag:
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    k = parse_frozen_sass(sass, arch="sm_103a")[0]
+    ins = k.insns
+
+    # BRA !P0 operand 0 captured in src_preds()
+    assert ins[0].dst_preds() == (0,)
+    assert ins[1].src_preds() == (0,)
+
+    # BRA.U UP2 and BRA.U !UP4 captured in src_upreds(); dst UP excluded for upred-def ops
+    assert ins[2].dst_upreds() == (2,)
+    assert ins[2].src_upreds() == ()
+    assert ins[3].src_upreds() == (2,)
+    assert ins[4].src_upreds() == (4,)
+    assert ins[5].dst_upreds() == (1,)
+    assert ins[5].src_upreds() == (2, 3)
+    assert ins[6].dst_upreds() == (0,)
+    assert ins[6].src_upreds() == ()
+    assert ins[6].dst_preds() == ()
+    assert ins[6].src_preds() == (1,)
+    assert ins[7].dst_upreds() == (0,)
+    assert ins[7].src_upreds() == ()
+    assert ins[8].dst_upreds() == (0,)
+    assert ins[8].src_upreds() == ()
+    assert ins[9].dst_preds() == (4,)
+    assert ins[9].src_preds() == ()
+    assert ins[9].src_upreds() == ()
+
+    # STSM vector widths (.4 / .2 / .1)
+    assert ins[10].src_gprs() == (0, 24, 25, 26, 27)
+    assert ins[11].src_gprs() == (2, 28, 29)
+    assert ins[12].src_gprs() == (3, 30)
+
+    # LDTM.x32 (odd UR7 stays single; 2-dest .STAT with even UR6 expands pair + stat dst)
+    assert ins[13].dst_gprs() == tuple(range(108, 140))
+    assert ins[13].src_ugprs() == (7,)
+    assert ins[14].dst_gprs() == tuple(range(108, 140)) + (140,)
+    assert ins[14].src_ugprs() == (6, 7)
+
+    # STTM.x32 (even UR0 expands pair; R64..R95)
+    assert ins[15].src_gprs() == tuple(range(64, 96))
+    assert ins[15].src_ugprs() == (0, 1)
+
+    # 64-bit uniform pairs: UIADD3.64, UIMAD.WIDE addend only, TMA [URk]/desc[URk], gdesc/tmem
+    assert ins[16].src_ugprs() == (50, 51)
+    assert ins[17].src_ugprs() == (5, 6, 10, 11)
+    assert ins[18].src_ugprs() == (32, 33, 14, 15, 16, 17)
+    assert ins[19].src_ugprs() == (16, 17, 22, 23)
+    assert ins[20].src_ugprs() == (48, 49, 22, 23)
+    assert ins[21].src_ugprs() == (4, 5, 8, 9, 10, 11, 12)
+
+
+def test_fatbin_cuda13_0x8000_zstd_extract_and_patch_via_libzstd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import struct
+    from sasskit.backend import fatbin as fatbin_mod
+    from sasskit.backend.fatbin import (
+        FATBIN_FLAG_COMPRESSED_ZSTD_CUDA13,
+        compress_zstd,
+    )
+    from sasskit.backend.patcher import patch_binary
+
+    if fatbin_mod._load_libzstd() is None:
+        pytest.skip("system libzstd.so.1 not installed in this environment")
+
+    # Force pure ctypes libzstd.so.1 path (disable Python zstd modules)
+    real_import = importlib.import_module
+
+    def no_py_zstd(name: str, *args: object, **kwargs: object) -> object:
+        if name in ("compression.zstd", "zstandard", "zstd"):
+            raise ImportError(f"simulated missing {name}")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", no_py_zstd)
+
+    cubin_orig = make_minimal_cubin(0x0600_6702, b"\xaa" * 128)
+    cubin_repl = make_minimal_cubin(0x0600_6702, b"\xbb" * 192)
+    z_orig = compress_zstd(cubin_orig, level=3)
+    assert z_orig.startswith(ZSTD_MAGIC)
+
+    # Build a CUDA 13 0x8000 ZSTD-flagged fatbin inside a host ELF .so
+    cuda13_flags = FATBIN_FLAG_COMPRESSED_ZSTD_CUDA13 | 0x11
+    fb = make_fatbin_container([
+        (FATBIN_KIND_ELF, 103, z_orig, cuda13_flags, len(cubin_orig)),
+    ])
+    so_path = tmp_path / "cuda13_zstd.so"
+    so_path.write_bytes(make_host_elf_with_fatbin(fb, ".nv_fatbin"))
+
+    extracted = extract_cubins(so_path)
+    assert len(extracted) == 1
+    assert extracted[0].arch == "sm_103a"
+    assert extracted[0].data == cubin_orig
+
+    # Round-trip patch_binary preserving the 0x8000 flag and re-extracting cleanly!
+    out_so = tmp_path / "cuda13_zstd_patched.so"
+    report = patch_binary(so_path, {extracted[0].sha256: cubin_repl}, out_so)
+    assert report.replacements_applied == 1
+    assert report.verified_roundtrip is True
+
+    re_extracted = extract_cubins(out_so)
+    assert len(re_extracted) == 1
+    assert re_extracted[0].data == cubin_repl
+
+    # Verify the patched member header preserved the 0x8000 CUDA 13 ZSTD flag
+    patched_bytes = out_so.read_bytes()
+    fb_pos = patched_bytes.index(struct.pack("<I", 0xBA55ED50))
+    _m, _v, hsz, _fsz = struct.unpack_from("<IHHQ", patched_bytes, fb_pos)
+    hdr_fields = struct.unpack_from("<HHIQIIHHIIIQQQ", patched_bytes, fb_pos + hsz)
+    patched_flags = hdr_fields[11]
+    assert patched_flags == cuda13_flags
+
+
+def test_cubit_bridge_table_dirs_and_legality_report_autoload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sasskit.backend.cubit_bridge import _candidate_table_dirs
+
+    # Verify standard b300-stack fallback table dirs are searched
+    cands = _candidate_table_dirs(None)
+    assert Path("/b300-stack/cubit/tables") in cands
+    assert Path("/models/b300-stack/cubit/tables") in cands
+
+    # Verify legality_report auto-resolves dep_latency_<arch>.json when dep_table is None
+    fake_tbl = tmp_path / "dep_latency_sm103a.json"
+    fake_tbl.write_text('{"arch": "sm_103a", "defaults": {"data": 5}, "cells": []}', encoding="utf-8")
+    monkeypatch.setenv("CUBIT_TABLES_DIR", str(tmp_path))
+
+    seen_dep_tables: list[str | None] = []
+    mock = types.SimpleNamespace()
+    mock.select_table = lambda spec: (10, 1)
+    mock.current_table = lambda: "sm103a"
+
+    def fake_legality(text: str, *, config=None, flow=True, dep_table=None):
+        seen_dep_tables.append(dep_table)
+        return [{"kernel": "k", "dep": {"below_cell": 0}}]
+
+    mock.legality_report = fake_legality
+
+    bridge = CubitBridge(module=mock)
+    res = bridge.legality_report(".entry k\n    EXIT ;\n.endentry\n", arch="sm_103a")
+    assert res and seen_dep_tables == [str(fake_tbl)]
+

@@ -527,6 +527,15 @@ class RegRescuePass:
 
     def __init__(self, *, bridge: CubitBridge | None = None) -> None:
         self.bridge = bridge
+        self.last_skip_reason: str | None = None
+
+    @staticmethod
+    def _skip_reason_for(kernel: KernelIR) -> str | None:
+        if "__raw__" in kernel.raw_text.lower():
+            return "Skipped reg-rescue: kernel contains opaque __raw__ instructions."
+        if any(ins.base_op.upper() in ("USETMAXREG", "SETMAXREG") for ins in kernel.insns):
+            return "Skipped reg-rescue: kernel uses dynamic USETMAXREG register pools."
+        return None
 
     def _run_ra(self, sass_text: str, kernel_name: str, arch: str) -> tuple[str, int, int | None] | None:
         if self.bridge is None or not self.bridge.has_func("ra_full"):
@@ -552,10 +561,14 @@ class RegRescuePass:
         return None
 
     def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
+        self.last_skip_reason = None
         if kernel.regcount is None or not kernel.insns:
             return []
-        # Fail closed when opaque __raw__ words exist: RA cannot rename registers inside raw words
-        if "__raw__" in kernel.raw_text:
+        # Fail closed when opaque __raw__ words or dynamic USETMAXREG register pools exist:
+        # RA cannot rename registers inside raw words or safely shrink dynamic warp register pools.
+        skip_reason = self._skip_reason_for(kernel)
+        if skip_reason is not None:
+            self.last_skip_reason = skip_reason
             return []
 
         orig_rc = kernel.regcount
@@ -667,13 +680,18 @@ class RegRescuePass:
 
     def apply(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:
         if not sites or kernel.regcount is None:
+            detail = (
+                self._skip_reason_for(kernel)
+                or self.last_skip_reason
+                or "Kernel already fits its minimum granule; no reg-rescue applied."
+            )
             return RewriteResult(
                 pass_name=self.name,
                 applied=False,
                 sites_found=0,
                 sites_applied=0,
                 sass_text=kernel.raw_text,
-                detail="Kernel already fits its minimum granule; no reg-rescue applied.",
+                detail=detail,
             )
 
         orig_rc = kernel.regcount

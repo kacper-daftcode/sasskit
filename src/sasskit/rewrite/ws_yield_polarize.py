@@ -27,8 +27,9 @@ import re
 from dataclasses import replace
 
 from sasskit.audit.engine import AuditPlan
-from sasskit.backend.cubit_bridge import CubitBridge
-from sasskit.ir.model import KernelIR
+from sasskit.audit.rules_common import analyze_rfc_zero_write_snoop
+from sasskit.backend.cubit_bridge import CubitBridge, canonical_arch
+from sasskit.ir.model import ControlWord, KernelIR, SassInsn
 from sasskit.rewrite.pipeline import (
     RewriteResult,
     Site,
@@ -92,13 +93,130 @@ _UDP_OPS = frozenset({
 })
 
 _STRIP_REUSE_RE = re.compile(r"\.reuse\b")
+_REAL_VPRED_RE = re.compile(r"^!?P[0-6]\b", re.IGNORECASE)
+
+_B300_WS_ANCHOR_OPS = frozenset({
+    "HMMA",
+    "QMMA",
+    "UTCHMMA",
+    "UTCQMMA",
+    "UTCOMMA",
+    "UTCMMA",
+    "UTCIMMA",
+    "LDTM",
+    "STTM",
+    "UTMALDG",
+    "UTMASTG",
+    "UTMAREDG",
+    "SYNCS",
+    "USETMAXREG",
+    "SETMAXREG",
+})
+
+_B300_TIGHT_COMPUTE_OPS = frozenset({
+    "FFMA2",
+    "FMUL2",
+    "FADD2",
+    "FFMA",
+    "FMUL",
+    "FADD",
+    "HFMA2",
+    "HADD2",
+    "HMUL2",
+    "IADD3",
+    "IMAD",
+    "LOP3",
+    "SHF",
+    "PRMT",
+    "LEA",
+    "SGXT",
+    "SEL",
+    "FSEL",
+    "VIADD",
+    "MOV",
+})
+
+_B300_ASYNC_WAIT_OPS = frozenset({
+    "LDTM",
+    "STTM",
+    "UTMALDG",
+    "UTMASTG",
+    "UTMAREDG",
+    "UTCHMMA",
+    "UTCQMMA",
+    "UTCOMMA",
+    "UTCMMA",
+    "UTCIMMA",
+    "LDG",
+    "LDS",
+    "LDSM",
+    "LDC",
+    "LDCU",
+})
+
+_B300_NO_Y1_OPS = frozenset({
+    "R2UR",
+    "EXIT",
+    "RET",
+    "PRET",
+    "TRAP",
+    "BRA",
+    "JMP",
+    "CALL",
+    "BRX",
+    "BRXU",
+    "JMX",
+    "JMXU",
+    "BAR",
+    "BSYNC",
+    "BSSY",
+    "WARPSYNC",
+    "DEPBAR",
+    "LDGDEPBAR",
+    "SYNCS",
+    "MEMBAR",
+    "FENCE",
+    "USETMAXREG",
+    "SETMAXREG",
+    "ISETP",
+    "FSETP",
+    "DSETP",
+    "HSETP2",
+    "PLOP3",
+    "UISETP",
+    "UFSETP",
+    "UPLOP3",
+})
+
+
+def _writes_real_vector_pred(ins: SassInsn) -> bool:
+    """True when ``ins`` writes a real vector predicate ``P0..P6`` (sm_103a carry-yield guard)."""
+    op_up = ins.base_op.upper()
+    if op_up in ("ISETP", "FSETP", "DSETP", "HSETP2", "PLOP3", "VOTE", "P2R"):
+        return True
+    if op_up in ("IADD3", "IMAD", "LOP3") and len(ins.operands) >= 2:
+        for tok in ins.operands[:3]:
+            if _REAL_VPRED_RE.match(tok.strip()):
+                return True
+    return False
+
+
+def _rfc_hz_key(h: dict) -> tuple[str, int, int, int, int, int]:
+    return (
+        str(h["kind"]),
+        int(h["cached_at"]),
+        int(h["dirty_by"]),
+        int(h["consumer_idx"]),
+        int(h["slot"]),
+        int(h["reg_num"]),
+    )
 
 
 class WsYieldPolarizePass:
-    """Set ``Y=1`` on ``HMMA`` (``stall < 12``) and ``Y=0`` on co-resident ALU in SM120 CTA."""
+    """Warp-specialized yield polarization for SM120/SM121a (``Y10``) and B300 SM103a (``Y01`` / RD8-RD9)."""
 
     name: str = "ws-yield-polarize"
-    supported_archs: frozenset[str] = frozenset({"sm_120", "sm_121a"})
+    supported_archs: frozenset[str] = frozenset({"sm_120", "sm_121a", "sm_103a"})
 
     def __init__(
         self,
@@ -114,6 +232,174 @@ class WsYieldPolarizePass:
         self.bridge = bridge
 
     def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
+        if canonical_arch(kernel.arch) in ("sm_103a", "sm_100a"):
+            return self._analyze_sm103a(kernel)
+        return self._analyze_sm120(kernel)
+
+    def _analyze_sm103a(self, kernel: KernelIR) -> list[Site]:
+        """B300 (``sm_103a``) yield polarization matching RD8/RD9 silicon laws.
+
+        - Reversed ``HMMA || UDP`` polarity vs SM120 (``Y01`` wins ``+9.8%`` on B300):
+          ``HMMA -> Y=0``, co-resident ``UDP -> Y=1`` (``2 <= stall < 12``).
+        - Tight non-``.reuse`` compute/ALU/``FFMA2`` producer chains & ``R2UR`` -> ``Y=0``
+          (respecting RD8 C8 ``[Wx:Y:S01]``, RD8 C9 ``S01`` 2.000c floor, RD8 C11 ``R2UR`` Stage-0,
+          and OPEX/RD9 ``S>=12 -> Y=0``).
+        - Wait-carrying / stall-heavy / TMEM / TMA points in hot loops -> ``Y=1``
+          (strictly requiring ``2 <= stall < 12``, non-carry-pred, non-pre-``__raw__``, and
+          zero-write-snoop RFC safety).
+        """
+        if not kernel.insns:
+            return []
+        has_ws_anchor = any(ins.base_op.upper() in _B300_WS_ANCHOR_OPS for ins in kernel.insns)
+        if not has_ws_anchor:
+            return []
+
+        has_hmma = any(ins.base_op.upper() == "HMMA" for ins in kernel.insns)
+        loop_insns: set[int] = {i for lp in kernel.loops for i in lp.body_insns}
+        if not loop_insns:
+            loop_insns = set(range(kernel.tail))
+
+        # Protect the 16-insn pre-__raw__ window (never alter yield/hw_stall immediately before __raw__)
+        pre_raw_guarded: set[int] = set()
+        for ins in kernel.insns:
+            if ins.base_op.lower().startswith("__raw__") or "__raw__0x" in ins.raw_line.lower():
+                r_blk = kernel.block_of(ins.idx)
+                lo = max(0, ins.idx - 16)
+                if r_blk is not None:
+                    lo = max(lo, r_blk.start)
+                pre_raw_guarded.update(range(lo, ins.idx))
+
+        committed_overrides: dict[int, tuple[ControlWord | None, tuple[str, ...]]] = {}
+        sites: list[Site] = []
+        handled: set[int] = set()
+
+        # Pass 1: Polarize tight compute / producer chains, HMMA, R2UR, OPEX, and [Wx:Y:S01] -> Y=0
+        for ins in kernel.insns:
+            if ins.ctrl is None or not ins.ctrl.yield_flag:
+                continue
+            op_up = ins.base_op.upper()
+            if op_up.startswith("__RAW__") or "__raw__0x" in ins.raw_line.lower():
+                continue
+
+            clear_reason: str | None = None
+            if ins.ctrl.stall >= 12:
+                clear_reason = f"OPEX/RD9 S{ins.ctrl.stall:02d}>=12 requires Y=0"
+            elif (
+                ins.ctrl.write_bar is not None
+                and ins.ctrl.stall == 1
+                and op_up != "LDGDEPBAR"
+                and ins.idx + 1 < len(kernel.insns)
+                and kernel.insns[ins.idx + 1].ctrl is not None
+                and bool(kernel.insns[ins.idx + 1].ctrl.wait_mask & (1 << ins.ctrl.write_bar))
+            ):
+                clear_reason = "RD8 C8 [Wx:Y:S01]->[Bx] cure"
+            elif op_up == "R2UR":
+                clear_reason = "RD8 C11 R2UR->Stage-0 requires Y=0"
+            elif op_up == "HMMA":
+                clear_reason = "B300 HMMA Y01 polarity"
+            elif (
+                ins.idx in loop_insns
+                and ins.idx not in pre_raw_guarded
+                and not ins.has_reuse
+                and ins.ctrl.wait_mask == 0
+                and ins.ctrl.read_bar is None
+                and ins.ctrl.write_bar is None
+                and 2 <= ins.ctrl.stall <= 4
+                and (op_up in _B300_TIGHT_COMPUTE_OPS or (not has_hmma and op_up in _UDP_OPS))
+            ):
+                clear_reason = "B300 tight loop compute/producer Y=0"
+
+            if clear_reason is None:
+                continue
+
+            new_ctrl = replace(ins.ctrl, yield_flag=False)
+            new_ops = tuple(_STRIP_REUSE_RE.sub("", op) for op in ins.operands)
+            committed_overrides[ins.idx] = (new_ctrl, new_ops)
+            handled.add(ins.idx)
+            sites.append(
+                Site(
+                    insn_idx=ins.idx,
+                    end_idx=ins.idx + 1,
+                    detail=(
+                        f"Polarize sm_103a insn[{ins.idx}] {ins.opcode_full} to Y=0 "
+                        f"({clear_reason}" + (", stripping .reuse" if ins.has_reuse else "") + ")."
+                    ),
+                    metadata={"action": "clear_yield", "arch": "sm_103a", "reason": clear_reason},
+                )
+            )
+
+        # Precompute RFC baseline after Pass 1 Y=0 flushes for fast O(block_size) verification
+        active_base_keys = {
+            _rfc_hz_key(h)
+            for h in analyze_rfc_zero_write_snoop(
+                kernel,
+                overrides=committed_overrides or None,
+            )
+        }
+        insn_affected_blks: dict[int, set[int]] = {}
+        for b in kernel.blocks:
+            aff = {b.id, *b.pred}
+            for bi in range(b.start, b.end):
+                insn_affected_blks[bi] = aff
+
+        # Pass 2: Polarize wait / stall-heavy / TMEM / TMA points & co-resident UDP -> Y=1
+        for ins in kernel.insns:
+            if ins.idx in handled or ins.idx in pre_raw_guarded:
+                continue
+            if ins.ctrl is None or ins.ctrl.yield_flag:
+                continue
+            # Strictly require 2 <= stall < 12: never introduce OPEX (S>=12) or drop hw_stall (S01: 2c->1c)!
+            if not (2 <= ins.ctrl.stall < 12):
+                continue
+            op_up = ins.base_op.upper()
+            if (
+                op_up in _B300_NO_Y1_OPS
+                or op_up.startswith("__RAW__")
+                or "__raw__0x" in ins.raw_line.lower()
+                or _writes_real_vector_pred(ins)
+            ):
+                continue
+
+            set_reason: str | None = None
+            if has_hmma and op_up in _UDP_OPS:
+                set_reason = "B300 HMMA||UDP co-resident UDP Y01 polarity"
+            elif ins.idx in loop_insns and (
+                ins.ctrl.wait_mask != 0
+                or ins.ctrl.stall >= 4
+                or op_up in _B300_ASYNC_WAIT_OPS
+            ):
+                set_reason = "B300 hot-loop wait/stall-heavy/TMEM/TMA Y=1"
+
+            if set_reason is None:
+                continue
+
+            cand_ctrl = replace(ins.ctrl, yield_flag=True)
+            trial = dict(committed_overrides)
+            trial[ins.idx] = (cand_ctrl, ins.operands)
+            hz_list = analyze_rfc_zero_write_snoop(
+                kernel,
+                overrides=trial,
+                only_block_ids=insn_affected_blks.get(ins.idx),
+            )
+            if any(_rfc_hz_key(h) not in active_base_keys for h in hz_list):
+                continue
+
+            committed_overrides[ins.idx] = (cand_ctrl, ins.operands)
+            sites.append(
+                Site(
+                    insn_idx=ins.idx,
+                    end_idx=ins.idx + 1,
+                    detail=(
+                        f"Polarize sm_103a insn[{ins.idx}] {ins.opcode_full} to Y=1 "
+                        f"({set_reason}, stall={ins.ctrl.stall})."
+                    ),
+                    metadata={"action": "set_yield", "arch": "sm_103a", "reason": set_reason},
+                )
+            )
+
+        return sites
+
+    def _analyze_sm120(self, kernel: KernelIR) -> list[Site]:
         hmma_insns = [ins for ins in kernel.insns if ins.base_op.upper() == "HMMA"]
         if len(hmma_insns) < self.min_hmma_ops:
             return []
@@ -235,7 +521,7 @@ class WsYieldPolarizePass:
             indent, inline_lbl, _ = split_inline_label(lines[insn_lines[s.insn_idx]])
             action = s.metadata.get("action")
 
-            if action == "set_hmma_yield" and ins.ctrl.stall < 12:
+            if action in ("set_hmma_yield", "set_yield") and ins.ctrl.stall < 12:
                 new_ctrl = replace(ins.ctrl, yield_flag=True)
                 replacements[s.insn_idx] = [
                     format_insn_line(
@@ -248,7 +534,7 @@ class WsYieldPolarizePass:
                     )
                 ]
                 hmma_cnt += 1
-            elif action == "clear_alu_yield":
+            elif action in ("clear_alu_yield", "clear_yield"):
                 new_ctrl = replace(ins.ctrl, yield_flag=False)
                 new_ops = tuple(_STRIP_REUSE_RE.sub("", op) for op in ins.operands)
                 replacements[s.insn_idx] = [
@@ -274,11 +560,17 @@ class WsYieldPolarizePass:
             )
 
         new_sass = rewrite_insn_lines(kernel.raw_text, replacements)
+        is_b300 = canonical_arch(kernel.arch) in ("sm_103a", "sm_100a")
+        detail = (
+            f"Polarized {hmma_cnt} wait/stall/UDP site(s) (Y=1) and {alu_cnt} compute/producer/HMMA site(s) (Y=0) on {kernel.arch}."
+            if is_b300
+            else f"Polarized {hmma_cnt} HMMA (Y=1) and {alu_cnt} co-resident ALU (Y=0)."
+        )
         return RewriteResult(
             pass_name=self.name,
             applied=True,
             sites_found=len(sites),
             sites_applied=hmma_cnt + alu_cnt,
             sass_text=new_sass,
-            detail=f"Polarized {hmma_cnt} HMMA (Y=1) and {alu_cnt} co-resident ALU (Y=0).",
+            detail=detail,
         )

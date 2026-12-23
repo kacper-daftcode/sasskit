@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import tomllib
 from collections import Counter
 from dataclasses import dataclass, field
@@ -21,20 +23,40 @@ SM103A_FAMILY = frozenset({"sm_103a", "sm_103", "sm_100a", "sm_100"})
 
 
 def default_rules_dir() -> Path:
-    """Locate the repository `rules/` directory."""
-    # src/sasskit/audit/engine.py -> repo root / rules
-    repo_rules = Path(__file__).resolve().parents[3] / "rules"
-    if repo_rules.is_dir():
-        return repo_rules
-    cwd_rules = Path.cwd() / "rules"
-    if cwd_rules.is_dir():
-        return cwd_rules
-    return repo_rules
+    """Locate the `rules/` directory across env, editable repo, wheel-bundled, and stack paths."""
+    env_dir = os.environ.get("SASSKIT_RULES_DIR")
+    if env_dir:
+        p_env = Path(env_dir)
+        if p_env.is_dir():
+            return p_env
+
+    # src/sasskit/audit/engine.py -> repo root / rules (editable / source tree)
+    here = Path(__file__).resolve()
+    pkg_dir = here.parent.parent  # .../sasskit
+    candidates: list[Path] = []
+    if len(here.parents) > 3:
+        candidates.append(here.parents[3] / "rules")
+    candidates.extend([
+        pkg_dir / "_rules",
+        pkg_dir / "rules",
+        pkg_dir.parent / "share" / "sasskit" / "rules",
+        Path(sys.prefix) / "share" / "sasskit" / "rules",
+        Path("/b300-stack/sasskit/rules"),
+        Path("/models/b300-stack/sasskit/rules"),
+        Path.cwd() / "rules",
+    ])
+    for cand in candidates:
+        try:
+            if cand.is_dir():
+                return cand
+        except OSError:
+            continue
+    return candidates[0] if candidates else (Path.cwd() / "rules")
 
 
-def load_laws(arch: str, rules_dir: Path | None = None) -> dict[str, Any]:
+def load_laws(arch: str, rules_dir: str | Path | None = None) -> dict[str, Any]:
     """Load declarative silicon-law thresholds TOML for ``arch``."""
-    base = rules_dir or default_rules_dir()
+    base = Path(rules_dir) if rules_dir is not None else default_rules_dir()
     canon = canonical_arch(arch)
     if canon in SM103A_FAMILY:
         filename = "sm103a_laws.toml"
@@ -47,9 +69,9 @@ def load_laws(arch: str, rules_dir: Path | None = None) -> dict[str, Any]:
         return tomllib.load(fh)
 
 
-def load_profile(name: str, rules_dir: Path | None = None) -> dict[str, Any]:
+def load_profile(name: str, rules_dir: str | Path | None = None) -> dict[str, Any]:
     """Load a preset optimization profile from ``rules/profiles/<name>.toml``."""
-    base = (rules_dir or default_rules_dir()) / "profiles"
+    base = (Path(rules_dir) if rules_dir is not None else default_rules_dir()) / "profiles"
     fname = name if name.endswith(".toml") else f"{name}.toml"
     path = base / fname
     if not path.is_file():
@@ -171,12 +193,12 @@ class AuditEngine:
         self,
         *,
         bridge: CubitBridge | None = None,
-        rules_dir: Path | None = None,
+        rules_dir: str | Path | None = None,
         enabled_rules: set[str] | None = None,
         disabled_rules: set[str] | None = None,
     ) -> None:
         self.bridge = bridge or CubitBridge()
-        self.rules_dir = rules_dir or default_rules_dir()
+        self.rules_dir = Path(rules_dir) if rules_dir is not None else default_rules_dir()
         self.enabled_rules = {r.upper() for r in enabled_rules} if enabled_rules else None
         self.disabled_rules = {r.upper() for r in disabled_rules} if disabled_rules else set()
 
@@ -297,6 +319,27 @@ class AuditEngine:
             if not self._rule_active(rule_id):
                 continue
             findings.extend(rule_fn(ctx))
+
+        # Defensive per-kernel deduplication: collapse identical (rule_id, title, insn_indices)
+        # keeping highest severity, then narrowest window (innermost loop).
+        deduped: dict[tuple[str, str, tuple[int, ...]], AuditFinding] = {}
+        for f in findings:
+            sig = (f.rule_id, f.title, tuple(f.insn_indices))
+            prev = deduped.get(sig)
+            if prev is None:
+                deduped[sig] = f
+            else:
+                prev_key = (
+                    SEVERITY_RANK.get(prev.severity, 99),
+                    (prev.window[1] - prev.window[0]) if prev.window is not None else 10**9,
+                )
+                cur_key = (
+                    SEVERITY_RANK.get(f.severity, 99),
+                    (f.window[1] - f.window[0]) if f.window is not None else 10**9,
+                )
+                if cur_key < prev_key:
+                    deduped[sig] = f
+        findings = list(deduped.values())
 
         findings.sort(
             key=lambda f: (

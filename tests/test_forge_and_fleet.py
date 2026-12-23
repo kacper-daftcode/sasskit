@@ -203,8 +203,9 @@ def test_extract_hot_loop_contract_standalone_sm120_and_python_fallback() -> Non
     assert {0, 2, 3, 6, 7, 8, 9}.issubset(set(py_contract.live_in_r))
     # Live-out: R0, R2/R3, R8, R9 needed by epilogue STG.E
     assert {0, 2, 3, 8, 9}.issubset(set(py_contract.live_out_r))
-    assert py_contract.live_in_ur == [4]
-    assert py_contract.live_out_ur == [4]
+    # desc[UR4] is a 64-bit hardware descriptor pair (UR4, UR5)
+    assert py_contract.live_in_ur == [4, 5]
+    assert py_contract.live_out_ur == [4, 5]
     assert {7, 8, 9}.issubset(set(py_contract.clobbered_r))
 
     bridge = CubitBridge()

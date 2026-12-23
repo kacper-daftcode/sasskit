@@ -26,6 +26,7 @@ Modes:
 
 from __future__ import annotations
 
+import math
 import re
 
 from sasskit.audit.engine import AuditPlan
@@ -37,6 +38,7 @@ from sasskit.ir.model import (
     KernelIR,
     SassInsn,
     analyze_desc_ur_policies,
+    classify_desc_policy_hi_word,
 )
 from sasskit.rewrite.pipeline import (
     RewriteResult,
@@ -54,13 +56,55 @@ _DESC_UR_RE = re.compile(r"desc\[\s*UR(\d+)\s*\]", re.IGNORECASE)
 _SMEM_OPERAND_RE = re.compile(
     r"\[\s*([^\]+\-]+?)\s*(?:\+\s*(0x[0-9a-fA-F]+|\d+))?\s*\]"
 )
+_IMM_INT_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|\d+)$")
 _ENL2_TARGET_WIDTHS = frozenset({"64", "128", "U64", "256"})
 _WIDE_LOAD_WIDTHS = frozenset({"64", "128", "U64", "256"})
+_TMA_POLICY_OPS = frozenset({"UTMALDG", "UTMASTG", "UTMAREDG"})
+_L2_POLICY_OPS = frozenset({"LDG", "LDGSTS", "UTMALDG", "UTMASTG", "UTMAREDG"})
 _EVICT_FIRST_DESC = DESC_POLICY_EVICT_FIRST
 _SELECTIVE_STREAM_MODES = frozenset({"selective-stream", "selective-stream0", "selective-stream1"})
 _VALID_MODES = frozenset(
     {"fix-enl2", "evict-first-wide", *_SELECTIVE_STREAM_MODES, *DESC_POLICY_BY_MODE.keys()}
 )
+
+
+def encode_fractional_policy_desc(base_desc: int, frac_spec: str | float | int) -> tuple[int, int]:
+    """Encode a 4-bit PTX ``createpolicy.fractional`` nibble (``1..15``) into bits[23:20].
+
+    Matches silicon-probed Blackwell PTX ``createpolicy.fractional`` encodings
+    (``blackwell-isa/docs/DESC_UR_AND_E0M3_SILICON_2026-12-07.md``):
+    - Integer/nibble form (``frac=13`` / ``frac=0xd`` / ``int`` in ``1..15``): exact 4-bit nibble.
+    - Float fraction ``f`` in ``(0.0, 1.0]``: ``clamp(floor(16 * f) - 1, 1, 15)``
+      (``0.125 -> 0x1``, ``0.25 -> 0x3``, ``0.50 -> 0x7``, ``0.75 -> 0xb``, ``1.0 -> 0xf``).
+    """
+    nibble: int
+    if isinstance(frac_spec, int) and not isinstance(frac_spec, bool):
+        nibble = frac_spec
+    elif isinstance(frac_spec, float):
+        if not (0.0 < frac_spec <= 1.0):
+            raise ValueError(f"Fractional L2 policy must be in (0.0, 1.0], got {frac_spec!r}.")
+        nibble = max(1, min(15, math.floor(16.0 * frac_spec) - 1))
+    else:
+        raw = str(frac_spec).strip().lower()
+        if raw.startswith("frac="):
+            raw_num = raw[len("frac=") :].strip()
+            try:
+                nibble = int(raw_num, 0)
+            except ValueError as exc:
+                raise ValueError(f"Invalid fractional nibble `{frac_spec}`.") from exc
+        else:
+            try:
+                fval = float(raw)
+            except ValueError as exc:
+                raise ValueError(f"Invalid fractional L2 policy `{frac_spec}`.") from exc
+            if not (0.0 < fval <= 1.0):
+                raise ValueError(f"Fractional L2 policy must be in (0.0, 1.0], got `{frac_spec}`.")
+            nibble = max(1, min(15, math.floor(16.0 * fval) - 1))
+
+    if not (1 <= nibble <= 15):
+        raise ValueError(f"Fractional L2 policy nibble must be in 1..15, got {nibble}.")
+    desc_val = (base_desc & 0xFF0FFFFF) | ((nibble & 0xF) << 20)
+    return desc_val, nibble
 
 
 def _parse_smem_dest(operand: str) -> tuple[str, int]:
@@ -164,14 +208,88 @@ def partition_ldgsts_streams(
     return ([], [])
 
 
-def _known_policy_urs(kernel: KernelIR, desc_val: int, mode: str) -> set[int]:
+def _known_policy_urs(kernel: KernelIR, desc_val: int, mode: str, *, exact_val_only: bool = False) -> set[int]:
     """Return even base ``UR{k}`` indices whose ODD high word ``UR{k+1}`` holds ``desc_val``/``mode``."""
     valid_policies, _swapped = analyze_desc_ur_policies(kernel)
     return {
         k_even
         for k_even, (pname, hi_word, _idx) in valid_policies.items()
-        if hi_word == desc_val or pname == mode
+        if hi_word == desc_val or (not exact_val_only and pname == mode and (hi_word & 0x00F00000) == (desc_val & 0x00F00000))
     }
+
+
+def _pre_raw_guarded_indices(kernel: KernelIR) -> set[int]:
+    """Indices inside the 16-insn pre-``__raw__`` window (same basic block)."""
+    guarded: set[int] = set()
+    for ins in kernel.insns:
+        if ins.base_op.lower().startswith("__raw__") or "__raw__0x" in ins.raw_line.lower():
+            r_blk = kernel.block_of(ins.idx)
+            lo = max(0, ins.idx - 16)
+            if r_blk is not None:
+                lo = max(lo, r_blk.start)
+            guarded.update(range(lo, ins.idx))
+    return guarded
+
+
+def _find_scavengeable_nops(
+    kernel: KernelIR,
+    first_target_idx: int,
+    *,
+    needed: int = 2,
+    blocked_idxs: set[int] | None = None,
+) -> list[int]:
+    """Find ``needed`` safe contiguous NOPs in prologue or preheader before ``first_target_idx``."""
+    blocked = blocked_idxs or set()
+    label_idxs = set(kernel.labels.values())
+    scavenged: list[int] = []
+
+    # 1. Leading prologue NOPs
+    for idx in range(0, min(len(kernel.insns), 8)):
+        ins = kernel.insns[idx]
+        if idx in blocked:
+            break
+        if idx > 0 and idx in label_idxs:
+            break
+        if (
+            ins.base_op.upper() == "NOP"
+            and ins.guard is None
+            and (
+                ins.ctrl is None
+                or (ins.ctrl.wait_mask == 0 and ins.ctrl.read_bar is None and ins.ctrl.write_bar is None)
+            )
+        ):
+            scavenged.append(idx)
+            if len(scavenged) == needed:
+                return scavenged
+        else:
+            break
+
+    # 2. Contiguous preheader NOPs immediately preceding first target load or enclosing loop header
+    anchor_idx = first_target_idx
+    for lp in kernel.loops:
+        if lp.start <= first_target_idx < lp.end:
+            anchor_idx = min(anchor_idx, lp.start)
+
+    pre_slots: list[int] = []
+    for idx in range(anchor_idx - 1, -1, -1):
+        ins = kernel.insns[idx]
+        if idx in blocked or idx in label_idxs or ins.label_before:
+            break
+        if (
+            ins.base_op.upper() == "NOP"
+            and ins.guard is None
+            and (
+                ins.ctrl is None
+                or (ins.ctrl.wait_mask == 0 and ins.ctrl.read_bar is None and ins.ctrl.write_bar is None)
+            )
+        ):
+            pre_slots.append(idx)
+            if len(pre_slots) == needed:
+                pre_slots.reverse()
+                return pre_slots
+        else:
+            break
+    return []
 
 
 def _choose_fix_enl2_opcode(
@@ -217,7 +335,7 @@ _PC_SENSITIVE_OPS = frozenset({"CALL", "RET", "PRET", "BRX", "BRXU", "JMX", "JMX
 
 
 class L2PolicyPass:
-    """Blackwell L2 policy pass supporting ``fix-enl2``, ``evict-first``, ``evict-normal``, ``evict-last``, and ``evict-unchanged``."""
+    """Blackwell L2 policy pass supporting ``fix-enl2``, ``evict-first``, ``evict-normal``, ``evict-last``, ``evict-unchanged``, fractional hints, and TMA ops."""
 
     name: str = "l2-policy"
     supported_archs: frozenset[str] = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
@@ -227,34 +345,58 @@ class L2PolicyPass:
         *,
         mode: str = "evict-first",
         evict_first_desc: int | None = None,
+        fraction: str | float | int | None = None,
         bridge: CubitBridge | None = None,
     ) -> None:
-        norm_mode = mode.strip().lower().replace("_", "-")
-        if norm_mode not in _VALID_MODES:
+        raw_mode = mode.strip().lower().replace("_", "-")
+        frac_token: str | float | int | None = fraction
+        if ":" in raw_mode:
+            base_mode, suffix = raw_mode.split(":", 1)
+            base_mode = base_mode.strip()
+            suffix = suffix.strip()
+            if suffix and frac_token is None:
+                frac_token = suffix
+        else:
+            base_mode = raw_mode
+
+        if base_mode not in _VALID_MODES:
             valid_list = ", ".join(sorted(_VALID_MODES))
             raise ValueError(f"Unsupported l2-policy mode `{mode}`; expected one of: {valid_list}.")
-        self.mode = norm_mode
-        if norm_mode == "fix-enl2":
+        if base_mode == "fix-enl2" and frac_token is not None:
+            raise ValueError("Fractional L2 policy is not applicable to `fix-enl2` mode.")
+
+        self.mode = base_mode
+        self.frac_nibble: int = 0xF
+        if base_mode == "fix-enl2":
             self.supported_archs = frozenset({"sm_120", "sm_121a"})
-            self.desc_val = _EVICT_FIRST_DESC if evict_first_desc is None else int(evict_first_desc)
+            base_desc = _EVICT_FIRST_DESC
             self.wide_only = False
             self.selective_stream: int | None = None
-        elif norm_mode == "evict-first-wide":
+        elif base_mode == "evict-first-wide":
             self.supported_archs = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
-            self.desc_val = DESC_POLICY_EVICT_FIRST if evict_first_desc is None else int(evict_first_desc)
+            base_desc = DESC_POLICY_EVICT_FIRST
             self.wide_only = True
             self.selective_stream = None
-        elif norm_mode in _SELECTIVE_STREAM_MODES:
+        elif base_mode in _SELECTIVE_STREAM_MODES:
             self.supported_archs = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
-            self.desc_val = DESC_POLICY_EVICT_FIRST if evict_first_desc is None else int(evict_first_desc)
+            base_desc = DESC_POLICY_EVICT_FIRST
             self.wide_only = False
-            self.selective_stream = 0 if norm_mode == "selective-stream0" else 1
+            self.selective_stream = 0 if base_mode == "selective-stream0" else 1
         else:
             self.supported_archs = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
-            default_desc = DESC_POLICY_BY_MODE[norm_mode]
-            self.desc_val = default_desc if evict_first_desc is None else int(evict_first_desc)
+            base_desc = DESC_POLICY_BY_MODE[base_mode]
             self.wide_only = False
             self.selective_stream = None
+
+        if evict_first_desc is not None:
+            self.desc_val = int(evict_first_desc)
+            self.frac_nibble = (self.desc_val >> 20) & 0xF
+        elif frac_token is not None:
+            self.desc_val, self.frac_nibble = encode_fractional_policy_desc(base_desc, frac_token)
+        else:
+            self.desc_val = base_desc
+            self.frac_nibble = (self.desc_val >> 20) & 0xF
+
         # Preserve backwards-compatible attribute name
         self.evict_first_desc = self.desc_val
         self.bridge = bridge
@@ -295,91 +437,233 @@ class L2PolicyPass:
             )
         return sites
 
+    def _is_eligible_policy_op(self, ins: SassInsn, *, has_tc: bool) -> bool:
+        bop = ins.base_op.upper()
+        if bop not in _L2_POLICY_OPS:
+            return False
+        if self.mode in ("evict-first", "evict-first-wide"):
+            if bop in ("LDG", "LDGSTS"):
+                if (
+                    ins.has_modifier("EF")
+                    or ins.has_modifier("EL")
+                    or ins.has_modifier("CS")
+                    or ins.has_modifier("LU")
+                    or (has_tc and bop == "LDGSTS")
+                ):
+                    return False
+                if self.wide_only and not any(ins.has_modifier(w) for w in _WIDE_LOAD_WIDTHS):
+                    return False
+        return True
+
+    def _find_inplace_umov_policy_sites(
+        self,
+        kernel: KernelIR,
+        *,
+        has_tc: bool,
+        pre_raw_guarded: set[int],
+    ) -> tuple[list[Site], set[int]]:
+        """Detect existing ``UMOV UR{k+1}, old_policy_imm`` feeding ``desc[UR{k}]`` for zero-shift in-place update."""
+        if self.selective_stream is not None:
+            return [], set()
+
+        sites: list[Site] = []
+        handled_consumers: set[int] = set()
+        policy_label = self.mode.replace("-", "_")
+        tail = kernel.tail
+
+        for idx in range(tail):
+            if idx in pre_raw_guarded:
+                continue
+            ins = kernel.insns[idx]
+            if ins.base_op.upper() != "UMOV" or ins.guard is not None or len(ins.operands) != 2:
+                continue
+            dsts = ins.dst_ugprs()
+            if len(dsts) != 1:
+                continue
+            hi_ur = dsts[0]
+            if hi_ur % 2 != 1 or hi_ur < 1:
+                continue
+            k_even = hi_ur - 1
+
+            imm_tok = ins.operands[1].strip()
+            if not _IMM_INT_RE.match(imm_tok):
+                continue
+            try:
+                old_val = int(imm_tok, 0)
+            except ValueError:
+                continue
+            if classify_desc_policy_hi_word(old_val) is None:
+                continue
+            if old_val == self.desc_val:
+                continue
+
+            # Trace forward in the local def-use region until UR{k+1} or UR{k} is redefined:
+            # ensure UR{k+1} is ONLY consumed as a desc[UR{k}] policy word by eligible ops!
+            consumers: list[int] = []
+            unsafe_use = False
+            for j in range(idx + 1, tail):
+                j_ins = kernel.insns[j]
+                j_bop = j_ins.base_op.upper()
+                desc_match = False
+                for op in j_ins.operands:
+                    m = _DESC_UR_RE.search(op)
+                    if m and int(m.group(1)) == k_even:
+                        desc_match = True
+                        break
+                if desc_match:
+                    if not self._is_eligible_policy_op(j_ins, has_tc=has_tc):
+                        unsafe_use = True
+                        break
+                    consumers.append(j)
+                else:
+                    # Direct non-desc read of UR{k+1} means it is used for non-policy computation
+                    if hi_ur in j_ins.src_ugprs():
+                        unsafe_use = True
+                        break
+
+                j_dst_u = j_ins.dst_ugprs()
+                if hi_ur in j_dst_u or k_even in j_dst_u:
+                    # Unconditional redefinition terminates this policy value's live span
+                    if j_ins.guard is None:
+                        break
+                    # Predicated overwrite of hi_ur/k_even could merge values -> abort safely
+                    unsafe_use = True
+                    break
+
+                if j_bop in ("EXIT", "RET", "TRAP"):
+                    if j_ins.guard is None:
+                        break
+
+            if unsafe_use or not consumers:
+                continue
+
+            if not try_encode(self.bridge, f"UMOV UR{hi_ur}, 0x{self.desc_val:x}", kernel.arch):
+                continue
+
+            handled_consumers.update(consumers)
+            sites.append(
+                Site(
+                    insn_idx=idx,
+                    end_idx=idx + 1,
+                    detail=(
+                        f"Update in-place UMOV UR{hi_ur}, 0x{old_val:08x} -> 0x{self.desc_val:08x} "
+                        f"(L2::{policy_label}, 0 offset shift, {len(consumers)} desc[UR{k_even}] consumer(s))."
+                    ),
+                    metadata={
+                        "mode": self.mode,
+                        "action": "update_umov_policy",
+                        "umov_idx": idx,
+                        "desc_ur": k_even,
+                        "hi_ur": hi_ur,
+                        "old_desc_val": old_val,
+                        "desc_val": self.desc_val,
+                        "consumer_idxs": consumers,
+                    },
+                )
+            )
+
+        return sites, handled_consumers
+
     def _analyze_policy_desc(self, kernel: KernelIR) -> list[Site]:
         if not kernel.insns:
             return []
 
-        already_matching_urs = _known_policy_urs(kernel, self.desc_val, self.mode)
-        # Fail closed: inserting prologue UMOV instructions shifts all subsequent byte offsets,
-        # which breaks hardcoded return-PC immediates (`MOV Rn, 0x... ; CALL.REL.NOINC ; ... RET`),
-        # indirect jump tables (`BRX`/`BRXU`/`JMX`/`JMXU`), and `LEPC` PC-relative math -> infinite GPU loop!
+        pre_raw_guarded = _pre_raw_guarded_indices(kernel)
+        has_opaque_raw = "__raw__" in kernel.raw_text.lower()
         has_pc_sensitive = any(ins.base_op.upper() in _PC_SENSITIVE_OPS for ins in kernel.insns)
-        if has_pc_sensitive and not already_matching_urs:
-            return []
+        has_tc = any(
+            ins.base_op.upper() in ("HMMA", "QMMA", "OMMA", "IMMA", "DMMA")
+            for ins in kernel.insns[: kernel.tail]
+        )
 
-        has_tc = any(ins.base_op.upper() in ("HMMA", "QMMA", "OMMA", "IMMA", "DMMA") for ins in kernel.insns[:kernel.tail])
-        targets: list[tuple[int, int]] = []
+        # Path 1: Zero-shift in-place update of existing UMOV UR{k+1}, policy_imm feeding desc[UR{k}]
+        inplace_sites, handled_consumers = self._find_inplace_umov_policy_sites(
+            kernel,
+            has_tc=has_tc,
+            pre_raw_guarded=pre_raw_guarded,
+        )
+
+        already_matching_urs = _known_policy_urs(
+            kernel,
+            self.desc_val,
+            self.mode,
+            exact_val_only=(self.frac_nibble != 0xF),
+        )
+
+        # Path 2: Allocate free UR pair + retarget existing desc[URn] or attach desc[URk] to TMA ops
+        targets: list[tuple[int, int | None, str]] = []  # (idx, old_ur_or_none, action)
         if self.selective_stream is not None:
             if not has_tc:
-                return []
+                return inplace_sites
             s0, s1 = partition_ldgsts_streams(kernel, already_matching_urs=already_matching_urs)
-            targets = s0 if self.selective_stream == 0 else s1
+            chosen_stream = s0 if self.selective_stream == 0 else s1
+            targets = [(i, ur, "retarget_desc") for i, ur in chosen_stream if i not in handled_consumers]
         else:
-            # Target streaming LDG/LDGSTS inside hot loops (fallback to whole kernel if no loops)
             if kernel.loops:
-                candidate_idxs = sorted({i for lp in kernel.loops for i in lp.body_insns})
+                loop_idxs = {i for lp in kernel.loops for i in lp.body_insns}
+                # Always include TMA ops (UTMALDG/UTMASTG/UTMAREDG) across the full kernel body too
+                tma_idxs = {
+                    i
+                    for i in range(kernel.tail)
+                    if kernel.insns[i].base_op.upper() in _TMA_POLICY_OPS
+                }
+                candidate_idxs = sorted(loop_idxs | tma_idxs)
             else:
                 candidate_idxs = list(range(kernel.tail))
 
             for i in candidate_idxs:
-                ins = kernel.insns[i]
-                bop = ins.base_op.upper()
-                if bop not in ("LDG", "LDGSTS"):
+                if i in handled_consumers or i in pre_raw_guarded:
                     continue
-                if self.mode in ("evict-first", "evict-first-wide"):
-                    # Never overwrite explicit cache policies (.EF, .EL evict-last, .CS, .LU),
-                    # and never apply evict-first to TC-tiled LDGSTS (destroys inter-CTA L2 tile reuse!).
-                    if (
-                        ins.has_modifier("EF")
-                        or ins.has_modifier("EL")
-                        or ins.has_modifier("CS")
-                        or ins.has_modifier("LU")
-                        or (has_tc and bop == "LDGSTS")
-                    ):
-                        continue
-                    if self.wide_only and not any(ins.has_modifier(w) for w in _WIDE_LOAD_WIDTHS):
-                        continue
+                ins = kernel.insns[i]
+                if not self._is_eligible_policy_op(ins, has_tc=has_tc):
+                    continue
+                bop = ins.base_op.upper()
                 desc_ur: int | None = None
                 for op in ins.operands:
                     m = _DESC_UR_RE.search(op)
                     if m:
                         desc_ur = int(m.group(1))
                         break
-                if desc_ur is None or desc_ur in already_matching_urs:
-                    continue
-                targets.append((i, desc_ur))
+                if desc_ur is not None:
+                    if desc_ur in already_matching_urs:
+                        continue
+                    targets.append((i, desc_ur, "retarget_desc"))
+                elif bop in _TMA_POLICY_OPS:
+                    targets.append((i, None, "attach_desc"))
 
         if not targets:
-            return []
+            return inplace_sites
 
         free_ur = find_free_ur_pair(kernel, self.bridge, min_ur=4, max_ur=60)
         if free_ur is None:
-            return []
+            return inplace_sites
 
         # Verify little-endian 64-bit desc[UR] prologue UMOV pair encodes cleanly:
         #   UR{free_ur}   (even, bits[31:0])  = URZ (0x00000000)
-        #   UR{free_ur+1} (odd,  bits[63:32]) = 0x12f00000 / 0x14f00000 / 0x16f00000 / 0x10f00000
+        #   UR{free_ur+1} (odd,  bits[63:32]) = 0x12f00000 / 0x14f00000 / 0x16f00000 / 0x10f00000 (or fractional)
         if not (
             try_encode(self.bridge, f"UMOV UR{free_ur}, URZ", kernel.arch)
             and try_encode(self.bridge, f"UMOV UR{free_ur + 1}, 0x{self.desc_val:x}", kernel.arch)
         ):
-            return []
+            return inplace_sites
 
         policy_label = self.mode.replace("-", "_")
-        sites: list[Site] = []
-        # Cache cubit.encode verification by normalized instruction shape (guard, opcode, operand kinds)
-        # so 350+ structurally identical LDGs in 25k-insn kernels don't re-verify the same encoding row.
+        path2_sites: list[Site] = []
+        # Cache cubit.encode verification by normalized instruction shape
         shape_enc_cache: dict[tuple[bool, str, tuple[str, ...]], bool] = {}
-        for idx, old_ur in targets:
+        for idx, old_ur, action in targets:
             ins = kernel.insns[idx]
-            new_ops = tuple(
-                _DESC_UR_RE.sub(f"desc[UR{free_ur}]", op) for op in ins.operands
-            )
+            if action == "attach_desc":
+                new_ops = (*ins.operands, f"desc[UR{free_ur}]")
+            else:
+                new_ops = tuple(_DESC_UR_RE.sub(f"desc[UR{free_ur}]", op) for op in ins.operands)
             shape_key = (
                 ins.guard is not None,
                 ins.opcode_full,
                 tuple(
-                    "desc_imm" if ("desc[" in op and "+" in op) else ("desc" if "desc[" in op else ("R" if op.startswith("R") else op))
+                    "desc_imm"
+                    if ("desc[" in op and "+" in op)
+                    else ("desc" if "desc[" in op else ("R" if op.startswith("R") else op))
                     for op in new_ops
                 ),
             )
@@ -393,24 +677,43 @@ class L2PolicyPass:
                 shape_enc_cache[shape_key] = ok_enc
             if not ok_enc:
                 continue
-            sites.append(
+            detail = (
+                f"Attach desc[UR{free_ur}] to {ins.opcode_full} insn[{idx}] "
+                f"(L2::{policy_label} UR{free_ur}=URZ, UR{free_ur + 1}=0x{self.desc_val:08x})."
+                if action == "attach_desc"
+                else (
+                    f"Retarget {ins.opcode_full} insn[{idx}] "
+                    f"desc[UR{old_ur}] -> desc[UR{free_ur}] "
+                    f"(L2::{policy_label} UR{free_ur}=URZ, UR{free_ur + 1}=0x{self.desc_val:08x})."
+                )
+            )
+            path2_sites.append(
                 Site(
                     insn_idx=idx,
                     end_idx=idx + 1,
-                    detail=(
-                        f"Retarget {ins.opcode_full} insn[{idx}] "
-                        f"desc[UR{old_ur}] -> desc[UR{free_ur}] "
-                        f"(L2::{policy_label} UR{free_ur}=URZ, UR{free_ur + 1}=0x{self.desc_val:08x})."
-                    ),
+                    detail=detail,
                     metadata={
                         "mode": self.mode,
+                        "action": action,
                         "old_ur": old_ur,
                         "new_ur": free_ur,
                         "desc_val": self.desc_val,
                     },
                 )
             )
-        return sites
+
+        if not path2_sites:
+            return inplace_sites
+
+        # Check NOP scavenging BEFORE rejecting for has_pc_sensitive (or opaque __raw__):
+        # if 2 safe NOP slots can be scavenged, offset shift == 0 and CALL/RET/BRX/__raw__ never move!
+        blocked = {s.insn_idx for s in inplace_sites} | {s.insn_idx for s in path2_sites} | pre_raw_guarded
+        first_target = min(s.insn_idx for s in path2_sites)
+        scav_slots = _find_scavengeable_nops(kernel, first_target, needed=2, blocked_idxs=blocked)
+        if (has_pc_sensitive or has_opaque_raw) and len(scav_slots) < 2:
+            return inplace_sites
+
+        return [*inplace_sites, *path2_sites]
 
     def apply(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:
         if not sites:
@@ -461,9 +764,44 @@ class L2PolicyPass:
     def _apply_policy_desc(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:
         lines = kernel.raw_text.splitlines()
         insn_lines = locate_insn_lines(kernel.raw_text)
-        free_ur = int(sites[0].metadata["new_ur"])
         desc_val = int(sites[0].metadata.get("desc_val", self.desc_val))
 
+        inplace_sites = [s for s in sites if s.metadata.get("action") == "update_umov_policy"]
+        desc_sites = [s for s in sites if s.metadata.get("action") != "update_umov_policy"]
+
+        replacements: dict[int, list[str]] = {}
+
+        # 1. Apply zero-shift in-place UMOV policy high-word updates
+        for s in inplace_sites:
+            ins = kernel.insns[s.insn_idx]
+            hi_ur = int(s.metadata["hi_ur"])
+            indent, inline_lbl, _ = split_inline_label(lines[insn_lines[s.insn_idx]])
+            replacements[s.insn_idx] = [
+                format_insn_line(
+                    ins.ctrl,
+                    ins.guard,
+                    ins.opcode_full,
+                    (f"UR{hi_ur}", f"0x{desc_val:x}"),
+                    indent=indent,
+                    inline_label=inline_lbl,
+                )
+            ]
+
+        if not desc_sites:
+            new_sass = rewrite_insn_lines(kernel.raw_text, replacements)
+            return RewriteResult(
+                pass_name=self.name,
+                applied=True,
+                sites_found=len(sites),
+                sites_applied=len(inplace_sites),
+                sass_text=new_sass,
+                detail=(
+                    f"l2-policy:{self.mode} updated {len(inplace_sites)} UMOV policy hi-word(s) "
+                    f"in-place to 0x{desc_val:08x} (0 offset shift)."
+                ),
+            )
+
+        free_ur = int(desc_sites[0].metadata["new_ur"])
         is_frozen = any(ins.is_frozen for ins in kernel.insns)
         first_indent, _, _ = split_inline_label(lines[insn_lines[0]])
         if not first_indent:
@@ -471,13 +809,8 @@ class L2PolicyPass:
 
         # 64-bit little-endian Blackwell desc[URk] layout (Notes #008, #021):
         #   UR{free_ur}   (even, bits[31:0])  = URZ (0x00000000)
-        #   UR{free_ur+1} (odd,  bits[63:32]) = 0x12f00000 / 0x14f00000 / 0x16f00000 / 0x10f00000
+        #   UR{free_ur+1} (odd,  bits[63:32]) = 0x12f00000 / 0x14f00000 / 0x16f00000 / 0x10f00000 (or fractional)
         if is_frozen:
-            # S01 + S13 (Y=0 on S13 -> 0 OPEX) kept compatible with installed cubit
-            # dep_latency_sm120.json where UMOV -> LDG still defaults to 13 until R0 lands
-            # ts-cr20. RD8 Front U C11 certified the true Blackwell silicon floor for
-            # UMOV UR{k+1}, imm -> LDG desc[UR{k}] is S02:Y (2c, Y=1) / S01:- (1c, Y=0)
-            # (-11..12c prologue cut once cubit ts-cr20 lands; note S01:Y fails!).
             c0 = ControlWord(wait_mask=0, read_bar=None, write_bar=None, yield_flag=True, stall=1)
             c1 = ControlWord(wait_mask=0, read_bar=None, write_bar=None, yield_flag=False, stall=13)
             prologue_insns = [
@@ -490,11 +823,13 @@ class L2PolicyPass:
                 format_insn_line(None, None, "UMOV", (f"UR{free_ur + 1}", f"0x{desc_val:x}"), indent=first_indent),
             ]
 
-        replacements: dict[int, list[str]] = {}
-        for s in sites:
+        for s in desc_sites:
             ins = kernel.insns[s.insn_idx]
             indent, inline_lbl, _ = split_inline_label(lines[insn_lines[s.insn_idx]])
-            new_ops = tuple(_DESC_UR_RE.sub(f"desc[UR{free_ur}]", op) for op in ins.operands)
+            if s.metadata.get("action") == "attach_desc":
+                new_ops = (*ins.operands, f"desc[UR{free_ur}]")
+            else:
+                new_ops = tuple(_DESC_UR_RE.sub(f"desc[UR{free_ur}]", op) for op in ins.operands)
             replacements[s.insn_idx] = [
                 format_insn_line(
                     ins.ctrl,
@@ -507,63 +842,20 @@ class L2PolicyPass:
             ]
 
         # P0b: In-place NOP slot scavenging in prologue OR preheader before first target load (0 offset shift!)
-        label_idxs = set(kernel.labels.values())
-        scavenged_slots: list[int] = []
-        # 1. Scan leading prologue NOPs
-        for idx in range(0, min(len(kernel.insns), 8)):
-            ins = kernel.insns[idx]
-            if idx in replacements:
-                break
-            if idx > 0 and idx in label_idxs:
-                break
-            if (
-                ins.base_op.upper() == "NOP"
-                and ins.guard is None
-                and (
-                    ins.ctrl is None
-                    or (ins.ctrl.wait_mask == 0 and ins.ctrl.read_bar is None and ins.ctrl.write_bar is None)
-                )
-            ):
-                scavenged_slots.append(idx)
-                if len(scavenged_slots) == len(prologue_insns):
-                    break
-            else:
-                break
-
-        # 2. If prologue has no NOPs, scan contiguous preheader NOPs immediately preceding first target load/loop header
-        if len(scavenged_slots) < len(prologue_insns):
-            first_target = min(s.insn_idx for s in sites)
-            # Also check loop header containing first_target
-            anchor_idx = first_target
-            for lp in kernel.loops:
-                if lp.start <= first_target < lp.end:
-                    anchor_idx = min(anchor_idx, lp.start)
-            pre_slots: list[int] = []
-            for idx in range(anchor_idx - 1, -1, -1):
-                ins = kernel.insns[idx]
-                if idx in replacements or idx in label_idxs or ins.label_before:
-                    break
-                if (
-                    ins.base_op.upper() == "NOP"
-                    and ins.guard is None
-                    and (
-                        ins.ctrl is None
-                        or (ins.ctrl.wait_mask == 0 and ins.ctrl.read_bar is None and ins.ctrl.write_bar is None)
-                    )
-                ):
-                    pre_slots.append(idx)
-                    if len(pre_slots) == len(prologue_insns):
-                        break
-                else:
-                    break
-            if len(pre_slots) == len(prologue_insns):
-                pre_slots.reverse()
-                scavenged_slots = pre_slots
+        pre_raw_guarded = _pre_raw_guarded_indices(kernel)
+        blocked = set(replacements.keys()) | pre_raw_guarded
+        first_target = min(s.insn_idx for s in desc_sites)
+        scavenged_slots = _find_scavengeable_nops(
+            kernel,
+            first_target,
+            needed=len(prologue_insns),
+            blocked_idxs=blocked,
+        )
 
         if len(scavenged_slots) == len(prologue_insns):
             for slot_idx, pline in zip(scavenged_slots, prologue_insns):
                 s_indent, s_lbl, _ = split_inline_label(lines[insn_lines[slot_idx]])
-                replacements[slot_idx] = [f"{s_indent}{s_lbl}{pline.lstrip()}" if s_lbl else pline]
+                replacements[slot_idx] = [f"{s_indent}{s_lbl}: {pline.lstrip()}" if s_lbl else pline]
             new_sass = rewrite_insn_lines(kernel.raw_text, replacements)
             scav_note = " via in-place NOP scavenging (0 offset shift)"
         else:
@@ -573,6 +865,12 @@ class L2PolicyPass:
                 insertions_before_label={0: prologue_insns},
             )
             scav_note = ""
+
+        inplace_note = (
+            f" and updated {len(inplace_sites)} UMOV policy hi-word(s) in-place"
+            if inplace_sites
+            else ""
+        )
         return RewriteResult(
             pass_name=self.name,
             applied=True,
@@ -582,6 +880,6 @@ class L2PolicyPass:
             detail=(
                 f"l2-policy:{self.mode} allocated UR{free_ur}:UR{free_ur + 1} "
                 f"(UR{free_ur}=URZ, UR{free_ur + 1}=0x{desc_val:08x}) "
-                f"and retargeted {len(sites)} load(s){scav_note}."
+                f"and retargeted {len(desc_sites)} load(s){inplace_note}{scav_note}."
             ),
         )

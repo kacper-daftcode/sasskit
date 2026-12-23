@@ -311,14 +311,14 @@ def test_compose_multi_kernel_cubin_auto_detects_arch_from_elf_eflags(target_arc
 .entry kern_a
     .reg R0-R7
     .regcount 8
-    [B------:R-:W-:Y:S05] MOV R2, 0x1 ;
+    [B------:R-:W-:Y:S07] MOV R2, 0x1 ;
     [B------:R-:W-:Y:S05] EXIT ;
 .endentry
 
 .entry kern_b
     .reg R0-R7
     .regcount 8
-    [B------:R-:W-:Y:S05] MOV R2, 0x2 ;
+    [B------:R-:W-:Y:S07] MOV R2, 0x2 ;
     [B------:R-:W-:Y:S05] EXIT ;
 .endentry
 """
@@ -329,7 +329,7 @@ def test_compose_multi_kernel_cubin_auto_detects_arch_from_elf_eflags(target_arc
 .entry kern_a
     .reg R0-R7
     .regcount 8
-    [B------:R-:W-:Y:S04] MOV R2, 0x1 ;
+    [B------:R-:W-:Y:S06] MOV R2, 0x1 ;
     [B------:R-:W-:Y:S05] EXIT ;
 .endentry
 """
@@ -340,7 +340,7 @@ def test_compose_multi_kernel_cubin_auto_detects_arch_from_elf_eflags(target_arc
     assert sum_default["arch"] == target_arch
     assert detect_cubin_arch(comp_default) == target_arch
     fmap = br.disassemble_frozen(comp_default, arch=target_arch)
-    assert "S04" in fmap["kern_a"] and "S05" in fmap["kern_b"]
+    assert "S06" in fmap["kern_a"] and "S07" in fmap["kern_b"]
 
     # 2. Explicit arch=None and arch="auto" -> also auto-detects target_arch
     for arg in (None, "auto", target_arch):

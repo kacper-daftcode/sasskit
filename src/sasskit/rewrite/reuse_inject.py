@@ -51,6 +51,8 @@ _REUSE_INJECT_OPS = frozenset({
     "HMUL2",
     "IMAD",
     "IADD3",
+    "VIADD",
+    "ISETP",
     "LOP3",
     "SHF",
     "PRMT",
@@ -75,7 +77,6 @@ _WINDOW_BARRIER_OPS = frozenset({
     "BSSY",
     "WARPSYNC",
     "LDG",
-    "LDS",
     "LDSM",
     "LDL",
     "STG",
@@ -99,6 +100,12 @@ def _src_start_index(ins: SassInsn) -> int:
         # IADD3 Rd, [P0, P1,] Ra, Rb, Rc
         src_start = 1
         while src_start < len(ins.operands) and ins.operands[src_start].strip().lstrip("!").startswith(("P", "UP")):
+            src_start += 1
+        return src_start
+    if op_up in ("ISETP", "FSETP", "DSETP", "HSETP2"):
+        # ISETP.* Pd0, Pd1, Ra, Rb, Ps -> source slot 0 starts after the 2 destination predicates
+        src_start = 0
+        while src_start < min(2, len(ins.operands)) and ins.operands[src_start].strip().lstrip("!").startswith(("P", "UP")):
             src_start += 1
         return src_start
     if op_up == "IMAD" and len(ins.operands) >= 2 and ins.operands[1].strip().lstrip("!").startswith(("P", "UP")):
@@ -451,6 +458,10 @@ class ReuseInjectPass:
                         # Stop if any intervening instruction overwrites our candidate register(s)
                         dst_j = set(ins_j.dst_gprs())
                         if any(reg in dst_j for reg in span):
+                            break
+
+                        # On Blackwell, any intervening Y=0 instruction flushes all 6 RFC entries
+                        if ins_j.ctrl is not None and not ins_j.ctrl.yield_flag:
                             break
 
                     if found_j is None:

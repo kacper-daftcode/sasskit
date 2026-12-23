@@ -28,6 +28,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, runtime_checkable
@@ -43,6 +44,26 @@ from sasskit.certify.correctness import (
 _US_RE = re.compile(r"(?:elapsed_us|time_us|us)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)|([0-9]+(?:\.[0-9]+)?)\s*us\b", re.I)
 _MS_RE = re.compile(r"(?:elapsed_ms|time_ms|ms)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)|([0-9]+(?:\.[0-9]+)?)\s*ms\b", re.I)
 _SHA_RE = re.compile(r"(?:output_sha256|sha256)\s*[=:]\s*([0-9a-fA-F]{64})")
+
+
+def _resolve_cooldown_ms(cooldown_ms: float = 0.0) -> float:
+    """Resolve optional inter-rep thermal/TDP cooldown in ms (explicit arg > SASSKIT_BENCH_COOLDOWN_MS > 0.0)."""
+    val = float(cooldown_ms)
+    if val > 0.0:
+        return val
+    env_val = os.environ.get("SASSKIT_BENCH_COOLDOWN_MS", "").strip()
+    if env_val:
+        try:
+            return max(0.0, float(env_val))
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def _sleep_cooldown(cooldown_ms: float) -> None:
+    """Sleep ``cooldown_ms`` milliseconds between timed reps when ``cooldown_ms > 0``."""
+    if cooldown_ms > 0.0:
+        time.sleep(cooldown_ms / 1000.0)
 
 
 @dataclass
@@ -264,6 +285,7 @@ class SubprocessBenchExecutor:
         dtype: str = "u8",
         max_abs_tol: float = 0.0,
         max_ulp: int = 0,
+        cooldown_ms: float = 0.0,
     ) -> None:
         self.cmd_template = cmd_template
         self.timeout = timeout
@@ -273,6 +295,7 @@ class SubprocessBenchExecutor:
         self.dtype = dtype
         self.max_abs_tol = max_abs_tol
         self.max_ulp = max_ulp
+        self.cooldown_ms = _resolve_cooldown_ms(cooldown_ms)
 
     def _build_cmd(self, cubin_path: str, kernel_name: str, power_mode: str) -> list[str]:
         if isinstance(self.cmd_template, str):
@@ -325,8 +348,10 @@ class SubprocessBenchExecutor:
         warmup_us: float = 250.0,
         l2_flush_mb: int = 128,
         determinism_runs: int = 3,
+        cooldown_ms: float | None = None,
     ) -> AbbaResult:
         del warmup_us, l2_flush_mb  # Managed inside external bench command when used
+        eff_cooldown_ms = _resolve_cooldown_ms(self.cooldown_ms if cooldown_ms is None else cooldown_ms)
         with tempfile.TemporaryDirectory(prefix="sasskit_abba_") as tmpdir:
             seed_path = str(Path(tmpdir) / "seed.cubin")
             cand_path = str(Path(tmpdir) / "cand.cubin")
@@ -403,6 +428,8 @@ class SubprocessBenchExecutor:
             # Strict counter-ordered A-B / B-A measurement
             pairs: list[tuple[float, float]] = []
             for rep in range(reps):
+                if rep > 0 and eff_cooldown_ms > 0.0:
+                    _sleep_cooldown(eff_cooldown_ms)
                 if rep % 2 == 0:
                     t_a, _, _ = self._invoke(seed_path, kernel_name, power_mode)
                     t_b, _, _ = self._invoke(cand_path, kernel_name, power_mode)
@@ -476,6 +503,7 @@ class PersistentSubprocessBenchExecutor(SubprocessBenchExecutor):
         dtype: str = "u8",
         max_abs_tol: float = 0.0,
         max_ulp: int = 0,
+        cooldown_ms: float = 0.0,
     ) -> None:
         super().__init__(
             cmd_template,
@@ -486,6 +514,7 @@ class PersistentSubprocessBenchExecutor(SubprocessBenchExecutor):
             dtype=dtype,
             max_abs_tol=max_abs_tol,
             max_ulp=max_ulp,
+            cooldown_ms=cooldown_ms,
         )
         self._proc: subprocess.Popen[str] | None = None
         atexit.register(self.close)
@@ -656,8 +685,10 @@ class PersistentSubprocessBenchExecutor(SubprocessBenchExecutor):
         warmup_us: float = 250.0,
         l2_flush_mb: int = 128,
         determinism_runs: int = 3,
+        cooldown_ms: float | None = None,
     ) -> AbbaResult:
         del warmup_us, l2_flush_mb
+        eff_cooldown_ms = _resolve_cooldown_ms(self.cooldown_ms if cooldown_ms is None else cooldown_ms)
         with tempfile.TemporaryDirectory(prefix="sasskit_abba_rpc_") as tmpdir:
             seed_path = str(Path(tmpdir) / "seed.cubin")
             cand_path = str(Path(tmpdir) / "cand.cubin")
@@ -733,6 +764,8 @@ class PersistentSubprocessBenchExecutor(SubprocessBenchExecutor):
             # Strict counter-ordered A-B / B-A measurement (want_output=False skips DtoH copy!)
             pairs: list[tuple[float, float]] = []
             for rep in range(reps):
+                if rep > 0 and eff_cooldown_ms > 0.0:
+                    _sleep_cooldown(eff_cooldown_ms)
                 if rep % 2 == 0:
                     t_a, _, _ = self._rpc_bench(seed_path, kernel_name, power_mode, want_output=False)
                     t_b, _, _ = self._rpc_bench(cand_path, kernel_name, power_mode, want_output=False)
@@ -868,12 +901,14 @@ class DualProcessSoBenchExecutor:
         tmp_dir: Path | str | None = None,
         env: dict[str, str] | None = None,
         timeout_s: float = 120.0,
+        cooldown_ms: float = 0.0,
     ) -> None:
         self.orig_so = Path(orig_so)
         self.orig_cubin_sha = orig_cubin_sha.strip().lower()
         self._daemon_cmd = list(daemon_cmd) if isinstance(daemon_cmd, (list, tuple)) else shlex.split(daemon_cmd)
         self._env = dict(env) if env is not None else None
         self._timeout_s = float(timeout_s)
+        self.cooldown_ms = _resolve_cooldown_ms(cooldown_ms)
         self._owns_tmp = tmp_dir is None
         self._tmp_dir = (
             Path(tempfile.mkdtemp(prefix="sasskit_dualproc_"))
@@ -928,10 +963,12 @@ class DualProcessSoBenchExecutor:
         warmup_us: float = 250.0,
         l2_flush_mb: int = 128,
         determinism_runs: int = 3,
+        cooldown_ms: float | None = None,
     ) -> AbbaResult:
         from sasskit.backend.patcher import patch_binary
 
         _ = (seed_cubin, kernel_name, warmup_us, l2_flush_mb)
+        eff_cooldown_ms = _resolve_cooldown_ms(self.cooldown_ms if cooldown_ms is None else cooldown_ms)
         self._counter += 1
         cand_so = self._tmp_dir / f"{self.orig_so.stem}__cand_{self._counter}.so"
         patch_binary(self.orig_so, {self.orig_cubin_sha: cand_cubin}, cand_so)
@@ -975,6 +1012,8 @@ class DualProcessSoBenchExecutor:
             cand_daemon.call({"cmd": "time"})
             pairs: list[tuple[float, float]] = []
             for rep in range(int(reps)):
+                if rep > 0 and eff_cooldown_ms > 0.0:
+                    _sleep_cooldown(eff_cooldown_ms)
                 if rep % 2 == 0:
                     a_us = float(self._orig_daemon.call({"cmd": "time"})["us"])
                     b_us = float(cand_daemon.call({"cmd": "time"})["us"])
@@ -1811,6 +1850,7 @@ class CudaDriverBenchExecutor:
         allow_busy_device: bool = False,
         busy_util_threshold_pct: int = 50,
         persistent_context: bool = True,
+        cooldown_ms: float = 0.0,
     ) -> None:
         self.device = int(device)
         self.grid = grid
@@ -1824,6 +1864,7 @@ class CudaDriverBenchExecutor:
         self.allow_busy_device = allow_busy_device
         self.busy_util_threshold_pct = busy_util_threshold_pct
         self.persistent_context = bool(persistent_context)
+        self.cooldown_ms = _resolve_cooldown_ms(cooldown_ms)
         self._api: _CudaDriverAPI | None = None
         # Persistent CUDA session state (allocated lazily once when persistent_context=True)
         self._ctx: ctypes.c_void_p | None = None
@@ -1863,6 +1904,7 @@ class CudaDriverBenchExecutor:
         max_ulp: int = 0,
         allow_busy_device: bool = False,
         persistent_context: bool = True,
+        cooldown_ms: float = 0.0,
     ) -> CudaDriverBenchExecutor:
         """Construct a ready-to-run executor from a Triton ``.cubin`` and companion ``.json``/``.ttir``."""
         spec = load_triton_kernel_spec(
@@ -1885,6 +1927,7 @@ class CudaDriverBenchExecutor:
             launches_per_rep=launches_per_rep,
             allow_busy_device=allow_busy_device,
             persistent_context=persistent_context,
+            cooldown_ms=cooldown_ms,
         )
         ex.triton_spec = spec  # type: ignore[attr-defined]
         return ex
@@ -2169,7 +2212,9 @@ class CudaDriverBenchExecutor:
         warmup_us: float = 250.0,
         l2_flush_mb: int = 128,
         determinism_runs: int = 3,
+        cooldown_ms: float | None = None,
     ) -> AbbaResult:
+        eff_cooldown_ms = _resolve_cooldown_ms(self.cooldown_ms if cooldown_ms is None else cooldown_ms)
         self._guard_device_safety()
         api = self._get_api()
         self._ensure_session(api)
@@ -2299,6 +2344,8 @@ class CudaDriverBenchExecutor:
             # 3. Strict counter-ordered A-B / B-A timing with cold-L2 flush
             pairs: list[tuple[float, float]] = []
             for rep in range(reps):
+                if rep > 0 and eff_cooldown_ms > 0.0:
+                    _sleep_cooldown(eff_cooldown_ms)
                 if rep % 2 == 0:
                     flush_l2(rep * 2)
                     t_a = self._time_launch_us(

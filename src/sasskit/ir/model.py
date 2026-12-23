@@ -26,6 +26,12 @@ _UGPR_RE = re.compile(r"\bUR(\d+)\b")
 _PRED_RE = re.compile(r"\bP([0-6])\b")
 _UPRED_RE = re.compile(r"\bUP([0-6])\b")
 _REUSE_RE = re.compile(r"\.reuse\b")
+_DESC_PAIR_UR_RE = re.compile(r"(?:^|[^A-Za-z0-9_])(?:g?desc|tmem)\[\s*UR(\d+)\b", re.IGNORECASE)
+_BRACKET_UR_RE = re.compile(r"\[\s*UR(\d+)\b")
+_TMA_PAIR_OPS = frozenset({"UTMALDG", "UTMASTG", "UTMAREDG"})
+_VPRED_DEF_OPS = frozenset({"ISETP", "FSETP", "DSETP", "HSETP2", "PLOP3", "ELECT"})
+_UPRED_DEF_OPS_01 = frozenset({"UISETP", "UFSETP", "UPLOP3", "VOTEU"})
+_UPRED_DEF_OPS_0 = frozenset({"ULOP3", "UIMNMX", "UTCATOMSWS", "USETMAXREG", "SYNCS", "R2UP"})
 
 # Ops whose operand 0 is a source/address (never a GPR destination)
 _NO_GPR_DST_OPS = frozenset({
@@ -219,6 +225,37 @@ def _extract_leading_upred(op_str: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _is_pred_tok(op_str: str) -> bool:
+    tok = op_str.strip().lstrip("!").upper()
+    return tok == "PT" or (len(tok) == 2 and tok[0] == "P" and "0" <= tok[1] <= "6")
+
+
+def _is_upred_tok(op_str: str) -> bool:
+    tok = op_str.strip().lstrip("!").upper()
+    return tok == "UPT" or (len(tok) == 3 and tok[:2] == "UP" and "0" <= tok[2] <= "6")
+
+
+def _tmem_x_width(modifiers: tuple[str, ...], default: int = 1) -> int:
+    """Extract `.xN` register width (1..128) for ``LDTM`` / ``STTM``."""
+    for m in modifiers:
+        ml = m.lower()
+        if ml.startswith("x") and ml[1:].isdigit():
+            return min(128, max(1, int(ml[1:])))
+    return default
+
+
+def _stsm_width(modifiers: tuple[str, ...]) -> int:
+    """Extract vector width (1, 2, or 4) for ``STSM`` store data operand."""
+    mods_upper = {m.upper() for m in modifiers}
+    if "4" in mods_upper or "X4" in mods_upper:
+        return 4
+    if "2" in mods_upper or "X2" in mods_upper:
+        return 2
+    if "1" in mods_upper or "X1" in mods_upper:
+        return 1
+    return 1
+
+
 def _gpr_width(base_op: str, modifiers: tuple[str, ...], operand: str, is_dst: bool) -> int:
     """Estimate register vector width (1, 2, 4, ...) for a GPR operand."""
     mods_upper = {m.upper() for m in modifiers}
@@ -226,11 +263,7 @@ def _gpr_width(base_op: str, modifiers: tuple[str, ...], operand: str, is_dst: b
         return 2
     if is_dst:
         if base_op == "LDTM":
-            for m in modifiers:
-                ml = m.lower()
-                if ml.startswith("x") and ml[1:].isdigit():
-                    return min(64, int(ml[1:]))
-            return 2
+            return _tmem_x_width(modifiers, default=1)
         if base_op in ("FFMA2", "FMUL2", "FADD2"):
             return 2
         if base_op == "CS2R":
@@ -242,6 +275,10 @@ def _gpr_width(base_op: str, modifiers: tuple[str, ...], operand: str, is_dst: b
         if base_op in ("HMMA", "QMMA", "IMMA", "DMMA", "OMMA"):
             return 4
     else:
+        if base_op == "STSM":
+            return _stsm_width(modifiers)
+        if base_op == "STTM":
+            return _tmem_x_width(modifiers, default=1)
         if "128" in mods_upper and base_op in ("STG", "STS", "STL", "ST"):
             return 4
         if "64" in mods_upper and base_op in ("STG", "STS", "STL", "ST"):
@@ -358,14 +395,21 @@ class SassInsn:
             if self.operands[0].strip().lstrip("!").startswith("P"):
                 r1 = _extract_leading_gpr(self.operands[1])
                 return (r1,) if r1 is not None else ()
-        # LDTM.F32.MAX.STAT.xN Rd, Rstat, tmem[UR] writes two destination operands
-        if self.base_op == "LDTM" and self.has_modifier("STAT") and len(self.operands) >= 2:
+        # LDTM.F32.MAX.STAT.xN Rd, Rstat, tmem[UR] (or any 2-dest LDTM) writes two destination operands
+        if self.base_op == "LDTM" and (
+            self.has_modifier("STAT")
+            or (
+                len(self.operands) >= 3
+                and _extract_leading_gpr(self.operands[1]) is not None
+                and self.operands[2].strip().lower().startswith("tmem[")
+            )
+        ) and len(self.operands) >= 2:
             out: list[int] = []
             r0 = _extract_leading_gpr(self.operands[0])
             if r0 is not None:
                 out.extend(_expand_reg_span(r0, _gpr_width(self.base_op, self.modifiers, self.operands[0], True)))
             r1 = _extract_leading_gpr(self.operands[1])
-            if r1 is not None:
+            if r1 is not None and r1 not in out:
                 out.append(r1)
             return tuple(out)
         r0 = _extract_leading_gpr(self.operands[0])
@@ -385,7 +429,14 @@ class SassInsn:
                 dst_op_indices.update({0, 1})
             elif self.base_op == "LOP3" and len(self.operands) >= 2 and self.operands[0].strip().lstrip("!").startswith("P"):
                 dst_op_indices.update({0, 1})
-            elif self.base_op == "LDTM" and self.has_modifier("STAT"):
+            elif self.base_op == "LDTM" and (
+                self.has_modifier("STAT")
+                or (
+                    len(self.operands) >= 3
+                    and _extract_leading_gpr(self.operands[1]) is not None
+                    and self.operands[2].strip().lower().startswith("tmem[")
+                )
+            ):
                 dst_op_indices.update({0, 1})
             elif self.base_op not in _PRED_DEF_OPS:
                 if _extract_leading_gpr(self.operands[0]) is not None or _extract_leading_ugpr(self.operands[0]) is not None:
@@ -403,7 +454,7 @@ class SassInsn:
                 rnum = int(m.group(1))
                 if rnum >= 255:
                     continue
-                # Expand 64-bit / F32x2 / 128-bit source spans
+                # Expand 64-bit / F32x2 / 128-bit / STSM / STTM source spans
                 op_up = op.upper()
                 is_mem_addr = ".64" in op
                 is_scalar_f32 = ".F32" in op_up and ".F32X2" not in op_up
@@ -411,6 +462,10 @@ class SassInsn:
                     self.base_op in ("FFMA2", "FMUL2", "FADD2") and not is_scalar_f32
                 ):
                     span = _expand_reg_span(rnum, 2)
+                elif idx == 1 and self.base_op == "STSM" and not op.strip().startswith("["):
+                    span = _expand_reg_span(rnum, _stsm_width(self.modifiers))
+                elif idx == 1 and self.base_op == "STTM" and not op.strip().lower().startswith("tmem["):
+                    span = _expand_reg_span(rnum, _tmem_x_width(self.modifiers, default=1))
                 elif idx == 1 and self.base_op in ("STG", "STS", "STL", "ST") and self.has_modifier("128"):
                     span = _expand_reg_span(rnum, 4)
                 elif idx == 1 and self.base_op in ("STG", "STS", "STL", "ST") and self.has_modifier("64"):
@@ -461,36 +516,105 @@ class SassInsn:
         return (u0,)
 
     def src_ugprs(self) -> tuple[int, ...]:
-        """Uniform GPR (``URn``) indices read by this instruction."""
+        """Uniform GPR (``URn``) indices read by this instruction (including 64-bit pairs)."""
         if not self.operands:
             return ()
         didx = self._dst_ugpr_slot()
+        b = self.base_op.upper()
+        has_64_mod = self.has_modifier("64")
+        is_tma_pair = b in _TMA_PAIR_OPS
+
+        # For UIMAD.WIDE, ONLY the trailing non-predicate addend operand is a 64-bit UR pair
+        wide_addend_idx: int | None = None
+        if b == "UIMAD" and self.has_modifier("WIDE"):
+            for op_i in range(len(self.operands) - 1, -1, -1):
+                if didx is not None and op_i == didx:
+                    continue
+                if _is_upred_tok(self.operands[op_i]) or _is_pred_tok(self.operands[op_i]):
+                    continue
+                wide_addend_idx = op_i
+                break
+
         seen: list[int] = []
         for idx, op in enumerate(self.operands):
             if didx is not None and idx == didx:
                 continue
+            desc_pair_bases = {int(m.group(1)) for m in _DESC_PAIR_UR_RE.finditer(op)}
+            tma_bracket_bases = (
+                {int(m.group(1)) for m in _BRACKET_UR_RE.finditer(op)} if is_tma_pair else set()
+            )
+            op_has_64 = ".64" in op
+            is_direct_64 = has_64_mod and (b.startswith("U") or b == "SYNCS") and ("[" not in op)
             for m in _UGPR_RE.finditer(op):
                 unum = int(m.group(1))
-                if unum < 255 and unum not in seen:
+                if unum >= 255:
+                    continue
+                if unum not in seen:
                     seen.append(unum)
+                expand_pair = (
+                    unum % 2 == 0
+                    and unum + 1 < 255
+                    and (
+                        unum in desc_pair_bases
+                        or unum in tma_bracket_bases
+                        or op_has_64
+                        or is_direct_64
+                        or (wide_addend_idx is not None and idx == wide_addend_idx)
+                    )
+                )
+                if expand_pair and (unum + 1) not in seen:
+                    seen.append(unum + 1)
         return tuple(seen)
+
+    def _dst_pred_slots(self) -> tuple[int, ...]:
+        """Operand indices that are vector predicate (``P0..P6``/``PT``) destinations."""
+        if not self.operands:
+            return ()
+        b = self.base_op.upper()
+        if b in _VPRED_DEF_OPS:
+            return tuple(i for i in range(min(2, len(self.operands))) if _is_pred_tok(self.operands[i]))
+        if b == "VOTE":
+            if len(self.operands) >= 3 and _extract_leading_gpr(self.operands[0]) is not None:
+                return (1,) if _is_pred_tok(self.operands[1]) else ()
+            return (0,) if _is_pred_tok(self.operands[0]) else ()
+        if b in _PRED_THEN_GPR_DST_OPS:
+            return (0,) if _is_pred_tok(self.operands[0]) else ()
+        if b in ("LOP3", "SYNCS"):
+            return (0,) if _is_pred_tok(self.operands[0]) else ()
+        if b == "IADD3":
+            if len(self.operands) >= 2 and _is_pred_tok(self.operands[1]):
+                return tuple(i for i in (1, 2) if i < len(self.operands) and _is_pred_tok(self.operands[i]))
+            return ()
+        if b == "IMAD":
+            if len(self.operands) >= 2 and _is_pred_tok(self.operands[1]):
+                return (1,)
+            return ()
+        return ()
+
+    def _dst_upred_slots(self) -> tuple[int, ...]:
+        """Operand indices that are uniform predicate (``UP0..UP6``/``UPT``) destinations."""
+        if not self.operands:
+            return ()
+        b = self.base_op.upper()
+        if b in _UPRED_DEF_OPS_01:
+            return tuple(i for i in range(min(2, len(self.operands))) if _is_upred_tok(self.operands[i]))
+        if b in _UPRED_DEF_OPS_0:
+            return (0,) if _is_upred_tok(self.operands[0]) else ()
+        if b in ("UIADD3", "UIMAD", "ULEA"):
+            if len(self.operands) >= 2 and _is_upred_tok(self.operands[1]):
+                return tuple(i for i in (1, 2) if i < len(self.operands) and _is_upred_tok(self.operands[i]))
+            return ()
+        return ()
 
     def dst_preds(self) -> tuple[int, ...]:
         """Predicate (``P0..P6``) indices written by this instruction."""
         if not self.operands:
             return ()
         out: list[int] = []
-        if self.base_op in _PRED_DEF_OPS or self.base_op in _PRED_THEN_GPR_DST_OPS:
-            for op in self.operands[:2]:
-                p = _extract_leading_pred(op)
-                if p is not None and p not in out:
-                    out.append(p)
-        elif self.base_op in ("IADD3", "IMAD", "LOP3"):
-            # Carry/predicate outputs: IADD3 Rd, P_out0, P_out1, ... or LOP3 P0, Rd, ...
-            for op in self.operands[:3]:
-                p = _extract_leading_pred(op)
-                if p is not None and p not in out:
-                    out.append(p)
+        for idx in self._dst_pred_slots():
+            p = _extract_leading_pred(self.operands[idx])
+            if p is not None and p not in out:
+                out.append(p)
         return tuple(out)
 
     def dst_upreds(self) -> tuple[int, ...]:
@@ -498,11 +622,10 @@ class SassInsn:
         if not self.operands:
             return ()
         out: list[int] = []
-        if self.base_op in ("UISETP", "UFSETP", "UPLOP3", "VOTEU", "UIADD3", "UIMAD", "ULOP3"):
-            for op in self.operands[:3]:
-                up = _extract_leading_upred(op)
-                if up is not None and up not in out:
-                    out.append(up)
+        for idx in self._dst_upred_slots():
+            up = _extract_leading_upred(self.operands[idx])
+            if up is not None and up not in out:
+                out.append(up)
         return tuple(out)
 
     def src_preds(self) -> tuple[int, ...]:
@@ -511,19 +634,30 @@ class SassInsn:
         gp = self.guard_pred()
         if gp and gp[0].startswith("P") and gp[0] != "PT":
             seen.append(int(gp[0][1:]))
-        dst_set = set(self.dst_preds())
-        start_idx = 2 if self.base_op in _PRED_DEF_OPS else (3 if self.base_op == "IADD3" else 1)
-        for op in self.operands[start_idx:]:
+        dst_slots = set(self._dst_pred_slots())
+        for idx, op in enumerate(self.operands):
+            if idx in dst_slots:
+                continue
             for m in _PRED_RE.finditer(op):
                 p = int(m.group(1))
                 if p not in seen:
                     seen.append(p)
-        # Also include source preds at index 1 for SEL/FSEL/VOTEU etc.
-        if self.base_op in ("SEL", "FSEL", "VOTEU", "PLOP3", "P2R"):
-            for op in self.operands[1:]:
-                p = _extract_leading_pred(op)
-                if p is not None and p not in dst_set and p not in seen:
-                    seen.append(p)
+        return tuple(seen)
+
+    def src_upreds(self) -> tuple[int, ...]:
+        """Uniform predicate (``UP0..UP6``) indices read as guard or source operands."""
+        seen: list[int] = []
+        gp = self.guard_pred()
+        if gp and gp[0].startswith("UP") and gp[0] != "UPT":
+            seen.append(int(gp[0][2:]))
+        dst_slots = set(self._dst_upred_slots())
+        for idx, op in enumerate(self.operands):
+            if idx in dst_slots:
+                continue
+            for m in _UPRED_RE.finditer(op):
+                up = int(m.group(1))
+                if up not in seen:
+                    seen.append(up)
         return tuple(seen)
 
 

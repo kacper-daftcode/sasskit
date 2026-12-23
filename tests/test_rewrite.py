@@ -303,6 +303,7 @@ L_mma:
     [B------:R-:W-:-:S08] HMMA.16816.F32 R20, R4, R10, R20 ;
     [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
     [B------:R-:W-:-:S05] @P0 BRA L_mma ;
+    [B------:R-:W-:-:S05] NOP ;
     [B------:R-:W-:-:S05] EXIT ;
 L_alu:
     [B------:R-:W-:Y:S06] IADD3 R25, PT, PT, R24.reuse, 0x1, RZ ;
@@ -569,7 +570,7 @@ def test_b300_credux_collapse_max_and_min(fmnmx_pred: str, expected_credux: str)
     [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x2, 0x1f ;
     [B0-----:R-:W-:Y:S05] FMNMX R4, R4, R5, {fmnmx_pred} ;
     [B------:R-:W0:Y:S02] SHFL.BFLY PT, R5, R4, 0x1, 0x1f ;
-    [B0-----:R-:W-:Y:S05] FMNMX R4, R4, R5, {fmnmx_pred} ;
+    [B0-----:R-:W-:Y:S06] FMNMX R4, R4, R5, {fmnmx_pred} ;
     [B------:R-:W-:-:S05] EXIT ;
 .endentry
 """
@@ -863,9 +864,9 @@ L_loop:
     # 4. reg-rescue on SM103a drops sparse regcount 64 -> 8 cleanly
     b300_sparse = """.entry b300_reg_sparse
     .regcount 64
-    [B------:R-:W-:Y:S05] MOV R24, 0x1 ;
-    [B------:R-:W-:Y:S05] MOV R44, 0x2 ;
-    [B------:R-:W-:Y:S05] IADD3 R54, PT, PT, R24, R44, RZ ;
+    [B------:R-:W-:Y:S06] MOV R24, 0x1 ;
+    [B------:R-:W-:Y:S06] MOV R44, 0x2 ;
+    [B------:R-:W-:Y:S06] IADD3 R54, PT, PT, R24, R44, RZ ;
     [B------:R-:W-:-:S05] EXIT ;
 .endentry
 """
@@ -1377,6 +1378,283 @@ L_loop:
     assert "rw_l2_sel_stream1_ef" in cids
     assert "rw_l2_sel_stream1_ef_i2" in cids
     assert "sm120_mma_interlock2_keep_sb_alu" in cids
+
+
+# ---------------------------------------------------------------------------
+# 13. Fix 3 Upgrades: sm_103a ws-yield-polarize, l2-policy TMA/fractional/PC,
+#     reuse-inject VIADD/ISETP/LDS, b300-ffma2-ur Ra commute, reg-rescue diag
+# ---------------------------------------------------------------------------
+
+
+def test_ws_yield_polarize_sm103a_b300_laws() -> None:
+    """Fix 3.1: ws-yield-polarize supports sm_103a with B300 Y01 polarity and RD8/RD9 guards."""
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    # Case A: B300 HMMA || UDP kernel -> reversed Y01 polarity (HMMA -> Y=0, co-resident UDP -> Y=1)
+    b300_hmma_udp = """.entry b300_ws_y01
+    .regcount 64
+    [B------:R-:W-:-:S05] @P1 BRA L_udp ;
+L_mma:
+    [B------:R-:W-:Y:S08] HMMA.16816.F32 R16, R4, R8, R16 ;
+    [B------:R-:W-:-:S08] MOV R2, 0x1 ;
+    [B------:R-:W-:Y:S08] HMMA.16816.F32 R20, R4, R10, R20 ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_mma ;
+    [B------:R-:W-:-:S05] NOP ;
+    [B------:R-:W-:-:S05] EXIT ;
+L_udp:
+    [B------:R-:W-:-:S04] UIADD3 UR4, UPT, UPT, UR4, 0x1, URZ ;
+    [B------:R-:W-:-:S04] UIADD3 UR5, UPT, UPT, UR5, 0x2, URZ ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P2, PT, R28, RZ, PT ;
+    [B------:R-:W-:-:S05] @P2 BRA L_udp ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, b300_hmma_udp, "sm_103a")
+    res_a = pipe.run(b300_hmma_udp, ["ws-yield-polarize"], arch="sm_103a")
+    assert res_a.pass_results[0].applied is True
+    assert res_a.pass_results[0].rolled_back is False
+    k_a = parse_frozen_sass(res_a.final_sass, arch="sm_103a")[0]
+    hmmas = [ins for ins in k_a.insns if ins.base_op == "HMMA"]
+    udps = [ins for ins in k_a.insns if ins.base_op == "UIADD3"]
+    assert len(hmmas) == 2 and all(ins.ctrl is not None and ins.ctrl.yield_flag is False for ins in hmmas)
+    assert len(udps) == 2 and all(ins.ctrl is not None and ins.ctrl.yield_flag is True for ins in udps)
+    _assert_legality_clean(bridge, res_a.final_sass, "sm_103a")
+
+    # Case B: B300 warp-spec loop with R2UR, tight FFMA2 (Y=1, S02), wait/stall-heavy ops (Y=0),
+    # plus S01 Y=0 (must stay Y=0) and S13 Y=0 (must stay Y=0 -> 0 OPEX).
+    b300_loop = """.entry b300_ws_tma_loop
+    .regcount 64
+    [B------:R-:W1:Y:S05] USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x40 ;
+    [B-1----:R-:W-:Y:S05] MOV R4, 0x1 ;
+L_k:
+    [B------:R-:W-:Y:S10] R2UR UR6, R4 ;
+    [B------:R-:W0:Y:S02] LDG.E.64 R8, desc[UR4][R2.64] ;
+    [B------:R-:W-:Y:S02] FFMA2 R16, R10.F32x2.HI_LO, R12.F32x2.HI_LO, R16.F32x2.HI_LO ;
+    [B0-----:R-:W-:-:S05] FFMA2 R18, R8.F32x2.HI_LO, R12.F32x2.HI_LO, R18.F32x2.HI_LO ;
+    [B------:R-:W-:-:S01] MOV R20, 0x1 ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_k ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, b300_loop, "sm_103a")
+    res_b = pipe.run(b300_loop, ["ws-yield-polarize"], arch="sm_103a")
+    assert res_b.pass_results[0].applied is True
+    assert res_b.pass_results[0].rolled_back is False
+    k_b = parse_frozen_sass(res_b.final_sass, arch="sm_103a")[0]
+    r2ur = next(ins for ins in k_b.insns if ins.base_op == "R2UR")
+    assert r2ur.ctrl is not None and r2ur.ctrl.yield_flag is False
+    ffma2s = [ins for ins in k_b.insns if ins.base_op == "FFMA2"]
+    assert ffma2s[0].ctrl is not None and ffma2s[0].ctrl.yield_flag is False  # tight non-reuse compute -> Y=0
+    assert ffma2s[1].ctrl is not None and ffma2s[1].ctrl.yield_flag is True   # wait-carrying B0 S05 -> Y=1
+    mov_s01 = [ins for ins in k_b.insns if ins.base_op == "MOV"][-1]
+    assert mov_s01.ctrl is not None and mov_s01.ctrl.yield_flag is False      # S01 stays Y=0 (hw_stall=2c floor)
+    _assert_legality_clean(bridge, res_b.final_sass, "sm_103a")
+
+
+def test_l2_policy_tma_fractional_and_pc_sensitive_nop_scavenging() -> None:
+    """Fix 3.2: TMA op support (UTMALDG/UTMASTG), fractional createpolicy, and PC-sensitive NOP scavenging."""
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    # 1. Fractional createpolicy spec parsing & 4-bit nibble encoding
+    assert get_pass("l2-policy:evict-first:0.5", bridge=bridge).desc_val == 0x12700000  # type: ignore[attr-defined]
+    assert get_pass("l2-policy:evict-last:0.75", bridge=bridge).desc_val == 0x14B00000  # type: ignore[attr-defined]
+    assert get_pass("l2-policy:evict-last:frac=13", bridge=bridge).desc_val == 0x14D00000  # type: ignore[attr-defined]
+    assert get_pass("l2-policy:evict-first:frac=6", bridge=bridge).desc_val == 0x12600000  # type: ignore[attr-defined]
+    for bad_spec in ("l2-policy:evict-first:0.0", "l2-policy:evict-first:1.5", "l2-policy:evict-last:frac=0", "l2-policy:evict-last:frac=16"):
+        with pytest.raises(ValueError):
+            get_pass(bad_spec, bridge=bridge)
+
+    # 2. In-place UMOV policy update for UTMALDG even when CALL/RET (has_pc_sensitive) is present (0 offset shift!)
+    tma_umov_call = """.entry tma_umov_pc_k
+    .reg R0-R15
+    .regcount 32
+    [B------:R-:W-:Y:S01] UMOV UR16, 0x0 ;
+    [B------:R-:W-:Y:S02] UMOV UR17, 0x10000000 ;
+    [B------:R2:W-:Y:S02] UTMALDG.4D [UR32], [UR14], desc[UR16] ;
+    [B------:R-:W-:-:S07] MOV R8, 0x50 ;
+    [B------:R-:W-:Y:S05] CALL.REL.NOINC L_sub ;
+    [B------:R-:W-:-:S05] EXIT ;
+L_sub:
+    [B------:R-:W-:Y:S04] MOV R10, 0x1 ;
+    [B------:R-:W-:Y:S06] RET.REL.NODEC R8 0x0 ;
+.endentry
+"""
+    res_tma = pipe.run(tma_umov_call, ["l2-policy:evict-last:frac=13"], arch="sm_103a")
+    assert res_tma.pass_results[0].applied is True
+    assert res_tma.pass_results[0].rolled_back is False
+    assert "UMOV UR17, 0x14d00000 ;" in res_tma.final_sass
+    assert len(parse_frozen_sass(res_tma.final_sass, arch="sm_103a")[0].insns) == len(
+        parse_frozen_sass(tma_umov_call, arch="sm_103a")[0].insns
+    )
+    _assert_legality_clean(bridge, res_tma.final_sass, "sm_103a")
+    # Idempotent on second run
+    res_tma2 = pipe.run(res_tma.final_sass, ["l2-policy:evict-last:frac=13"], arch="sm_103a")
+    assert res_tma2.pass_results[0].applied is False
+
+    # 3. Bare UTMASTG.4D attaching desc[URk] via scavenged leading NOPs despite CALL/RET (0 offset shift!)
+    utmastg_scav = """.entry utmastg_scav_pc_k
+    .reg R0-R15
+    .regcount 32
+    [B------:R-:W-:Y:S01] NOP ;
+    [B------:R-:W-:Y:S01] NOP ;
+    [B------:R1:W-:Y:S02] UTMASTG.4D [UR16], [UR22] ;
+    [B------:R-:W-:-:S07] MOV R8, 0x50 ;
+    [B------:R-:W-:Y:S05] CALL.REL.NOINC L_sub ;
+    [B------:R-:W-:-:S05] EXIT ;
+L_sub:
+    [B------:R-:W-:Y:S04] MOV R10, 0x1 ;
+    [B------:R-:W-:Y:S06] RET.REL.NODEC R8 0x0 ;
+.endentry
+"""
+    res_st = pipe.run(utmastg_scav, ["l2-policy:evict-first:0.5"], arch="sm_103a")
+    assert res_st.pass_results[0].applied is True
+    assert res_st.pass_results[0].rolled_back is False
+    assert "0x12700000" in res_st.final_sass.lower()
+    assert "UTMASTG.4D [UR16], [UR22], desc[UR" in res_st.final_sass
+    assert "NOP scavenging" in res_st.pass_results[0].detail
+    assert len(parse_frozen_sass(res_st.final_sass, arch="sm_103a")[0].insns) == len(
+        parse_frozen_sass(utmastg_scav, arch="sm_103a")[0].insns
+    )
+    _assert_legality_clean(bridge, res_st.final_sass, "sm_103a")
+
+
+def test_reuse_inject_viadd_isetp_and_across_non_clobbering_lds() -> None:
+    """Fix 3.3: reuse-inject covers VIADD & ISETP and looks across non-clobbering LDS (but stops on clobber)."""
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    sass = """.entry reuse_viadd_isetp_lds
+    .regcount 128
+    [B------:R-:W-:Y:S05] VIADD R10, R4, 0x10 ;
+    [B------:R-:W-:Y:S05] VIADD R11, R4, 0x20 ;
+    [B------:R-:W-:Y:S05] ISETP.GT.AND P4, PT, R2, R8, PT ;
+    [B------:R-:W-:Y:S05] ISETP.GT.AND P3, PT, R2, R9, PT ;
+    [B------:R-:W-:Y:S05] FFMA2 R68, R3.F32, R36.F32x2.HI_LO, R68.F32x2.HI_LO ;
+    [B------:R-:W1:Y:S01] LDS.128 R80, [R120+0x10] ;
+    [B------:R-:W-:Y:S05] FFMA2 R38, R3.F32, R38.F32x2.HI_LO, R70.F32x2.HI_LO ;
+    [B-1----:R-:W-:Y:S05] FFMA2 R50, R24.F32, R40.F32x2.HI_LO, R50.F32x2.HI_LO ;
+    [B------:R-:W2:Y:S02] LDS.128 R24, [R120+0x20] ;
+    [B--2---:R-:W-:Y:S06] FFMA2 R52, R24.F32, R42.F32x2.HI_LO, R52.F32x2.HI_LO ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, sass, "sm_103a")
+    res = pipe.run(sass, ["reuse-inject"], arch="sm_103a")
+    assert res.pass_results[0].applied is True
+    assert res.pass_results[0].rolled_back is False
+    k_out = parse_frozen_sass(res.final_sass, arch="sm_103a")[0]
+
+    # insn 0: VIADD R4 -> R4.reuse
+    assert "R4.reuse" in k_out.insns[0].operands
+    # insn 2: ISETP R2 -> R2.reuse (slot 0 accurately after P4, PT)
+    assert "R2.reuse" in k_out.insns[2].operands
+    # insn 4: FFMA2 R3.F32 across non-clobbering LDS.128 R80 -> R3.F32.reuse!
+    assert any("R3" in op and ".reuse" in op for op in k_out.insns[4].operands)
+    # insn 7: FFMA2 R24.F32 across CLOBBERING LDS.128 R24 -> MUST NOT have .reuse!
+    assert not any(".reuse" in op for op in k_out.insns[7].operands)
+
+    leg = _assert_legality_clean(bridge, res.final_sass, "sm_103a")
+    assert leg["reuse"]["clean"] >= 3
+
+
+def test_b300_ffma2_ur_commutes_loop_invariant_ra_scalar_and_pair() -> None:
+    """Fix 3.4: b300-ffma2-ur hoists loop-invariant scalar .F32 or pair in Ra by commuting Ra <-> Rb."""
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    # Case A: Loop-invariant odd scalar R3.F32 in Ra (operands[1]) + vector pair R36 in Rb (operands[2])
+    scalar_ra_sass = """.entry ffma2_ra_scalar_k
+    .regcount 64
+    [B------:R-:W-:Y:S05] MOV R3, 0x3f800000 ;
+L_k:
+    [B------:R-:W0:Y:S02] LDG.E.64 R36, desc[UR4][R2.64] ;
+    [B0-----:R-:W-:Y:S05] FFMA2 R16, R3.reuse.F32, R36.F32x2.HI_LO, R16.F32x2.HI_LO ;
+    [B------:R-:W-:Y:S05] FFMA2 R18, R3.F32, R36.F32x2.HI_LO, R18.F32x2.HI_LO ;
+    [B------:R-:W-:Y:S05] IADD3 R2, PT, PT, R2, 0x8, RZ ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_k ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, scalar_ra_sass, "sm_103a")
+    res_sc = pipe.run(scalar_ra_sass, ["b300-ffma2-ur"], arch="sm_103a")
+    assert res_sc.pass_results[0].applied is True
+    assert res_sc.pass_results[0].rolled_back is False
+    assert res_sc.pass_results[0].sites_applied == 2
+    assert "R2UR UR6, R3 ;" in res_sc.final_sass
+    assert res_sc.final_sass.index("R2UR UR6, R3 ;") < res_sc.final_sass.index("L_k:")
+    assert "FFMA2 R16, R36, UR6.F32, R16 ;" in res_sc.final_sass
+    assert "FFMA2 R18, R36, UR6.F32, R18 ;" in res_sc.final_sass
+    _assert_legality_clean(bridge, res_sc.final_sass, "sm_103a")
+
+    # Case B: Loop-invariant even pair R8:R9 in Ra (operands[1]) + vector pair R4:R5 in Rb (operands[2])
+    pair_ra_sass = """.entry ffma2_ra_pair_k
+    .regcount 64
+    [B------:R-:W-:Y:S05] MOV R8, 0x3f800000 ;
+    [B------:R-:W-:Y:S05] MOV R9, 0x40000000 ;
+L_k:
+    [B------:R-:W0:Y:S02] LDG.E.64 R4, desc[UR4][R2.64] ;
+    [B0-----:R-:W-:Y:S05] FFMA2 R16, R8.F32x2.HI_LO, R4.F32x2.HI_LO, R16.F32x2.HI_LO ;
+    [B------:R-:W-:Y:S05] IADD3 R2, PT, PT, R2, 0x8, RZ ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_k ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    _assert_legality_clean(bridge, pair_ra_sass, "sm_103a")
+    res_pr = pipe.run(pair_ra_sass, ["b300-ffma2-ur"], arch="sm_103a")
+    assert res_pr.pass_results[0].applied is True
+    assert res_pr.pass_results[0].rolled_back is False
+    assert "R2UR UR6, R8 ;" in res_pr.final_sass
+    assert "R2UR UR7, R9 ;" in res_pr.final_sass
+    assert "FFMA2 R16, R4, UR6, R16 ;" in res_pr.final_sass
+    _assert_legality_clean(bridge, res_pr.final_sass, "sm_103a")
+
+
+def test_reg_rescue_diagnostic_messages_for_raw_and_usetmaxreg() -> None:
+    """Fix 3.5: reg-rescue propagates explicit skip diagnostics for __raw__ and USETMAXREG."""
+    from sasskit.rewrite.reg_rescue import RegRescuePass
+
+    bridge = _live_bridge()
+    pipe = RewritePipeline(bridge=bridge)
+
+    raw_sass = """.entry rr_raw_diag
+    .regcount 64
+    [B------:R-:W-:Y:S05] MOV R20, 0x1 ;
+    __raw__0x0003e4000810e10400001c05ff007985 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res_raw = pipe.run(raw_sass, ["reg-rescue"], arch="sm_103a", verify=False)
+    assert res_raw.pass_results[0].applied is False
+    assert "__raw__" in res_raw.pass_results[0].detail
+    assert "minimum granule" not in res_raw.pass_results[0].detail
+    # Direct pass invocation also preserves explicit diagnostic
+    k_raw = parse_frozen_sass(raw_sass, arch="sm_103a")[0]
+    p_raw = RegRescuePass(bridge=bridge)
+    assert p_raw.analyze(k_raw) == []
+    assert "__raw__" in p_raw.apply(k_raw, []).detail
+
+    uset_sass = """.entry rr_usetmaxreg_diag
+    .regcount 64
+    [B------:R-:W1:Y:S02] USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x40 ;
+    [B-1----:R-:W-:Y:S05] MOV R20, 0x1 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    res_uset = pipe.run(uset_sass, ["reg-rescue"], arch="sm_103a", verify=False)
+    assert res_uset.pass_results[0].applied is False
+    assert "USETMAXREG" in res_uset.pass_results[0].detail
+    assert "minimum granule" not in res_uset.pass_results[0].detail
+    k_uset = parse_frozen_sass(uset_sass, arch="sm_103a")[0]
+    p_uset = RegRescuePass(bridge=bridge)
+    assert p_uset.analyze(k_uset) == []
+    assert "USETMAXREG" in p_uset.apply(k_uset, []).detail
+
 
 
 

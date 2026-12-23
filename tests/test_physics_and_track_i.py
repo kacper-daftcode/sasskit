@@ -306,14 +306,14 @@ def test_dual_process_so_bench_executor_and_compose_multi_kernel(tmp_path) -> No
 .entry kern_a
     .reg R0-R7
     .regcount 8
-    [B------:R-:W-:Y:S05] MOV R2, 0x1 ;
+    [B------:R-:W-:Y:S07] MOV R2, 0x1 ;
     [B------:R-:W-:Y:S05] EXIT ;
 .endentry
 
 .entry kern_b
     .reg R0-R7
     .regcount 8
-    [B------:R-:W-:Y:S05] MOV R2, 0x2 ;
+    [B------:R-:W-:Y:S07] MOV R2, 0x2 ;
     [B------:R-:W-:Y:S05] EXIT ;
 .endentry
 """
@@ -322,7 +322,7 @@ def test_dual_process_so_bench_executor_and_compose_multi_kernel(tmp_path) -> No
 .entry kern_a
     .reg R0-R7
     .regcount 8
-    [B------:R-:W-:Y:S04] MOV R2, 0x1 ;
+    [B------:R-:W-:Y:S06] MOV R2, 0x1 ;
     [B------:R-:W-:Y:S05] EXIT ;
 .endentry
 """
@@ -330,7 +330,7 @@ def test_dual_process_so_bench_executor_and_compose_multi_kernel(tmp_path) -> No
 .entry kern_b
     .reg R0-R7
     .regcount 8
-    [B------:R-:W-:Y:S04] MOV R2, 0x2 ;
+    [B------:R-:W-:Y:S06] MOV R2, 0x2 ;
     [B------:R-:W-:Y:S05] EXIT ;
 .endentry
 """
@@ -344,7 +344,7 @@ def test_dual_process_so_bench_executor_and_compose_multi_kernel(tmp_path) -> No
         assert summary["kernels_composed"] == 2
         assert summary["total_symbols"] == 2
         fmap = br.disassemble_frozen(comp_cubin)
-        assert "S04" in fmap["kern_a"] and "S04" in fmap["kern_b"]
+        assert "S06" in fmap["kern_a"] and "S06" in fmap["kern_b"]
     else:
         base_cubin = make_minimal_cubin(0x0600_7802, b"\x11" * 32)
         comp_cubin = make_minimal_cubin(0x0600_7802, b"\x22" * 32)

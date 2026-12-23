@@ -19,11 +19,26 @@ _DEFAULT_VAR_LAT_OPS = frozenset({
     "I2F", "F2I", "F2F", "FLO", "POPC", "B2R", "TEX", "TLD", "TXQ",
     "GETLMEMBASE", "LDTM", "UTCATOMSWS", "SYNCS", "ACQBULK", "PREEXIT", "GRIDDEPCONTROL",
     "HMMA", "QMMA", "IMMA", "DMMA", "OMMA",
-    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCCP", "UTCBAR", "UTMALDG", "UTMASTG", "UBLKCP",
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCCP", "UTCBAR",
+    "UTMALDG", "UTMASTG", "UTMAREDG", "UBLKCP", "UBLKPF", "UBLKRED", "UGETNEXTWORKID", "UMEMSETS",
     "BAR", "BSYNC", "BSSY", "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU",
     "CALL", "EXIT", "RET", "TRAP", "NOP", "WARPSYNC", "MEMBAR", "FENCE", "ERRBAR",
     "CGAERRBAR", "DEPBAR", "CCTL", "ENDCOLLECTIVE", "NANOSLEEP",
     "USETMAXREG", "SETMAXREG",
+})
+
+# Blackwell Stage-0 uniform consumers (require >=9c from general uniform ALU/UMOV/ULEA, >=13c from R2UR)
+_STAGE0_UNIFORM_CONSUMER_OPS = frozenset({
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA",
+    "UTMASTG", "UTMALDG", "UTMAREDG", "UTCBAR", "UTCCP", "UTCATOMSWS",
+    "SYNCS", "LDTM", "STTM",
+    "UGETNEXTWORKID", "UBLKPF", "UBLKRED", "UBLKCP", "UMEMSETS",
+})
+
+# Control-flow ops whose operand predicates act as branch conditions (role gc / guard / uguard)
+_BRANCH_COND_OPS = frozenset({
+    "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU",
+    "CALL", "RET", "EXIT", "BREAK", "CONT",
 })
 
 # mio_pipe & cbu_pipe operations that force BAR.SYNC.DEFER_BLOCKING to stall (Note #017).
@@ -169,7 +184,38 @@ def rule_com_001_regcount_gap(ctx: AuditContext) -> list[AuditFinding]:
         return []
 
     regs_saved = k.regcount - needed_granule
-    severity = "high" if (granules_saved >= 2 or regs_saved >= 16) else "medium"
+    has_raw = any(
+        ins.base_op.upper().startswith("__RAW__") or "__raw__" in ins.raw_line.lower()
+        for ins in k.insns
+    )
+    has_setmaxreg = any(
+        ins.base_op.upper() in ("USETMAXREG", "SETMAXREG")
+        for ins in k.insns
+    )
+
+    detail = (
+        f"Declared regcount is {k.regcount} (granule {declared_granule}), "
+        f"but peak_live_r={peak_live_r} (source={source}) fits in granule {needed_granule} "
+        f"((peak_live_r + {headroom}) rounded to {granule}; saves {regs_saved} regs / "
+        f"{granules_saved} granule(s))."
+    )
+    if has_raw or has_setmaxreg:
+        recommended_pass: str | None = None
+        if has_setmaxreg:
+            detail += (
+                " Kernel uses dynamic CTA register-pool USETMAXREG/SETMAXREG — static "
+                "EIATTR_REGCOUNT reflects the max pool allocation; rewrite:reg-rescue is disabled."
+            )
+        if has_raw:
+            detail += (
+                " Kernel contains opaque __raw__ instruction(s) with hidden register operands — "
+                "rewrite:reg-rescue is disabled."
+            )
+        severity = "info" if has_setmaxreg else "low"
+    else:
+        recommended_pass = "rewrite:reg-rescue"
+        severity = "high" if (granules_saved >= 2 or regs_saved >= 16) else "medium"
+
     return [
         AuditFinding(
             rule_id="COM-001",
@@ -179,14 +225,9 @@ def rule_com_001_regcount_gap(ctx: AuditContext) -> list[AuditFinding]:
             window=None,
             insn_indices=[],
             title="Granule Regcount Gap",
-            detail=(
-                f"Declared regcount is {k.regcount} (granule {declared_granule}), "
-                f"but peak_live_r={peak_live_r} (source={source}) fits in granule {needed_granule} "
-                f"((peak_live_r + {headroom}) rounded to {granule}; saves {regs_saved} regs / "
-                f"{granules_saved} granule(s))."
-            ),
-            estimated_impact="+15%..+50% occupancy",
-            recommended_pass="rewrite:reg-rescue",
+            detail=detail,
+            estimated_impact="+15%..+50% occupancy" if recommended_pass else "Informational (reg-rescue unsafe/inapplicable)",
+            recommended_pass=recommended_pass,
             metadata={
                 "declared_regcount": k.regcount,
                 "declared_granule": declared_granule,
@@ -195,6 +236,8 @@ def rule_com_001_regcount_gap(ctx: AuditContext) -> list[AuditFinding]:
                 "regs_saved": regs_saved,
                 "granules_saved": granules_saved,
                 "liveness_source": source,
+                "has_raw_insns": has_raw,
+                "has_usetmaxreg": has_setmaxreg,
             },
         )
     ]
@@ -226,34 +269,46 @@ def rule_com_002_spill_cliff(ctx: AuditContext) -> list[AuditFinding]:
     if setmax_idxs and bar_sync_idxs:
         first_smr = setmax_idxs[0]
         bars_after = [b for b in bar_sync_idxs if b >= first_smr]
-        spills_after = [s for s in all_spills if s > first_smr]
-        if bars_after and len(spills_after) >= setmaxnreg_min_spills:
-            findings.append(
-                AuditFinding(
-                    rule_id="COM-002",
-                    severity="critical",
-                    arch=ctx.arch,
-                    kernel=k.name,
-                    window=(first_smr, spills_after[-1] + 1),
-                    insn_indices=setmax_idxs + bars_after[:2] + spills_after,
-                    title="ptxas 13.3 setmaxnreg CFG-Merge Spill Trap",
-                    detail=(
-                        f"Detected USETMAXREG ({len(setmax_idxs)} site(s)) + BAR.SYNC "
-                        f"followed by {len(spills_after)} LDL/STL spill instruction(s) "
-                        f"(ptxas 13.3 setmaxnreg CFG-merge register-limit collapse, Note #014)."
-                    ),
-                    estimated_impact=f"{cliff_mult:.2f}x spill latency cliff",
-                    recommended_pass="rewrite:reg-rescue",
-                    metadata={
-                        "kind": "setmaxnreg_cfg_merge_trap",
-                        "usetmaxreg_indices": setmax_idxs,
-                        "bar_sync_indices": bars_after,
-                        "spill_count": len(spills_after),
-                        "shared_bytes": k.shared_bytes,
-                        "regcount": k.regcount,
-                    },
+        if bars_after:
+            first_bar_after = bars_after[0]
+            # Only fire CRITICAL when spills occur inside a loop or after the post-USETMAXREG
+            # BAR.SYNC AND include active write-spills (STL) in that post-merge/loop region
+            # (avoid false CRITICAL on prologue-only STLs + read-only constant LDLs).
+            spills_after = [
+                s
+                for s in all_spills
+                if s > first_bar_after or (s > first_smr and k.loop_of(s) is not None)
+            ]
+            stls_after = [s for s in spills_after if k.insns[s].base_op.upper() == "STL"]
+            if len(spills_after) >= setmaxnreg_min_spills and stls_after:
+                findings.append(
+                    AuditFinding(
+                        rule_id="COM-002",
+                        severity="critical",
+                        arch=ctx.arch,
+                        kernel=k.name,
+                        window=(first_smr, spills_after[-1] + 1),
+                        insn_indices=setmax_idxs + bars_after[:2] + spills_after,
+                        title="ptxas 13.3 setmaxnreg CFG-Merge Spill Trap",
+                        detail=(
+                            f"Detected USETMAXREG ({len(setmax_idxs)} site(s)) + BAR.SYNC "
+                            f"followed by {len(spills_after)} post-merge/in-loop LDL/STL spill "
+                            f"instruction(s) ({len(stls_after)} STL write-spill(s); "
+                            "ptxas 13.3 setmaxnreg CFG-merge register-limit collapse, Note #014)."
+                        ),
+                        estimated_impact=f"{cliff_mult:.2f}x spill latency cliff",
+                        recommended_pass="rewrite:reg-rescue",
+                        metadata={
+                            "kind": "setmaxnreg_cfg_merge_trap",
+                            "usetmaxreg_indices": setmax_idxs,
+                            "bar_sync_indices": bars_after,
+                            "spill_count": len(spills_after),
+                            "stl_count": len(stls_after),
+                            "shared_bytes": k.shared_bytes,
+                            "regcount": k.regcount,
+                        },
+                    )
                 )
-            )
 
     # (b) L1/SMEM Unified Spill Cliff in hot loops (or whole kernel if no loops)
     regcount = k.regcount or 0
@@ -386,12 +441,18 @@ def _lookup_floor(
     p = prod.base_op.upper()
     c = cons.base_op.upper()
 
-    # Check producer_forms overrides (e.g. 64-bit CS2R -> L=6)
+    # Check producer_forms overrides (e.g. 64-bit CS2R -> L=6, UIMAD.WIDE -> L=7)
+    pf_floor: int | None = None
     for pf in dep_idx["producer_forms"]:
         if str(pf.get("producer", "")).upper() == p:
+            with_mods = pf.get("with", ())
             without = pf.get("without", ())
-            if not any(prod.has_modifier(w.lstrip(".")) for w in without):
-                return int(pf.get("L", defaults["data"]))
+            if all(prod.has_modifier(w.lstrip(".")) for w in with_mods) and not any(
+                prod.has_modifier(w.lstrip(".")) for w in without
+            ):
+                exc_list = pf.get("except", ())
+                if not any(str(e.get("consumer", "")).upper() == c for e in exc_list):
+                    pf_floor = max(pf_floor or 0, int(pf.get("L", defaults["data"])))
 
     if dep_kind == "guard":
         return dep_idx["pair_role"].get(
@@ -399,26 +460,71 @@ def _lookup_floor(
             dep_idx["pair_role"].get((p, c, "gc"), defaults["guard"]),
         )
     if dep_kind == "uguard":
-        return dep_idx["pair_role"].get((p, c, "ug"), defaults["uguard"])
+        floor = dep_idx["pair_role"].get(
+            (p, c, "ug"),
+            dep_idx["pair_role"].get(
+                (p, c, "g"),
+                dep_idx["pair_role"].get((p, c, "gc"), defaults["uguard"]),
+            ),
+        )
+        # On Blackwell sm_103a, UISETP/UFSETP/UPLOP3 -> @UPx SYNCS requires 11c guard floor
+        if c == "SYNCS" and p in ("UISETP", "UFSETP", "UPLOP3"):
+            floor = max(floor, 11)
+        return floor
+    if dep_kind == "upred":
+        if c in _BRANCH_COND_OPS:
+            return dep_idx["pair_role"].get(
+                (p, c, "gc"),
+                dep_idx["pair_role"].get(
+                    (p, c, "ug"),
+                    dep_idx["pair_role"].get((p, c, "g"), defaults["uguard"]),
+                ),
+            )
+        if c == "SYNCS" and p in ("UISETP", "UFSETP", "UPLOP3"):
+            return max(dep_idx["pair_role"].get((p, c, "p"), defaults["uguard"]), 11)
+        floor = dep_idx["pair_role"].get((p, c, "p"), defaults["pred_operand"])
+        if c in _STAGE0_UNIFORM_CONSUMER_OPS:
+            floor = max(floor, 9)
+        return floor
     if dep_kind == "pred":
+        if c in _BRANCH_COND_OPS:
+            return dep_idx["pair_role"].get(
+                (p, c, "gc"),
+                dep_idx["pair_role"].get((p, c, "g"), defaults["guard"]),
+            )
         return dep_idx["pair_role"].get((p, c, "p"), defaults["pred_operand"])
     if dep_kind == "uniform":
-        for role in ("u1", "u2", "u0"):
-            if (p, c, role) in dep_idx["pair_role"]:
-                return dep_idx["pair_role"][(p, c, role)]
-        if p == "UMOV" and c == "UMOV":
-            return 1
-        return dep_idx["pair_data"].get((p, c), defaults["uniform"])
+        table_vals = [
+            dep_idx["pair_role"][(p, c, role)]
+            for role in ("u0", "u1", "u2", "u3", "u4", "u5")
+            if (p, c, role) in dep_idx["pair_role"]
+        ]
+        if table_vals:
+            floor = max(table_vals)
+        elif p == "UMOV" and c == "UMOV":
+            floor = 1
+        else:
+            floor = dep_idx["pair_data"].get((p, c), defaults["uniform"])
+        # Enforce Blackwell Stage-0 uniform consumer floor (9c general uniform / 13c R2UR)
+        if c in _STAGE0_UNIFORM_CONSUMER_OPS:
+            stage0_floor = 13 if p == "R2UR" else 9
+            floor = max(floor, stage0_floor)
+        if pf_floor is not None:
+            floor = max(floor, pf_floor)
+        return floor
 
     # RD7 #024 + RD8 Front T binding W=32 floor: Explicit MOV pipe-placement floor
     # (B300: MOV->FFMA=5c, MOV->IADD3=4c; SM120: MOV->FFMA=5c @ W=32, MOV->IADD3=5c)
     if p == "MOV" and c in dep_idx.get("mov_pipe_flip", {}):
-        return int(dep_idx["mov_pipe_flip"][c])
+        floor = int(dep_idx["mov_pipe_flip"][c])
+        return max(floor, pf_floor) if pf_floor is not None else floor
 
     # Standard GPR data dependency
     if (p, c) in dep_idx["pair_data"]:
-        return dep_idx["pair_data"][(p, c)]
-    return defaults["data"]
+        floor = dep_idx["pair_data"][(p, c)]
+    else:
+        floor = defaults["data"]
+    return max(floor, pf_floor) if pf_floor is not None else floor
 
 
 def _dep_kind_between(prod: SassInsn, cons: SassInsn) -> str | None:
@@ -436,6 +542,8 @@ def _dep_kind_between(prod: SassInsn, cons: SassInsn) -> str | None:
         gp = cons.guard_pred()
         if gp and gp[0].startswith("UP") and gp[0] != "UPT" and int(gp[0][2:]) in p_upreds:
             return "uguard"
+        if p_upreds & set(cons.src_upreds()):
+            return "upred"
 
     p_gprs = set(prod.dst_gprs())
     if p_gprs and (p_gprs & set(cons.src_gprs())):
@@ -1537,11 +1645,14 @@ def rule_com_006_silent_traps(ctx: AuditContext) -> list[AuditFinding]:
                     continue
                 sr_op = ins.operands[1].strip().upper() if len(ins.operands) > 1 else ""
                 indep_defs = [d for d in rdefs if rd not in k.insns[d].dst_gprs()]
-                if indep_defs:
+                if sr_op == "SRZ":
+                    # Intentional 64-bit zero-init (CS2R Rd, SRZ writes 0 to both Rd and Rd+1).
+                    # Only flag if Rd+1 is independently defined prior AND read after while Rd
+                    # itself is NOT live out (meaning CS2R Rd, SRZ is not initializing a live
+                    # Rd:Rd+1 pair, only clobbering Rd+1).
+                    is_clobber = bool(indep_defs) and (rd not in live_out[ins.idx])
+                elif indep_defs:
                     is_clobber = True
-                elif sr_op == "SRZ":
-                    # Intentional 64-bit pair zero-init (CS2R Rd, SRZ) reusing a prior pair/vector
-                    is_clobber = False
                 else:
                     # Prior pair/vector def of Rd:Rd+1 reached non-SRZ CS2R; flag if Rd+1 wasn't already consumed
                     is_clobber = any(

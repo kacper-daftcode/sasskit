@@ -10,6 +10,8 @@ Supports:
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import hashlib
 import importlib
 import json
@@ -37,7 +39,19 @@ FATBIN_KIND_NVVM = 4
 FATBIN_FLAG_COMPRESSED_ZLIB = 0x1000
 FATBIN_FLAG_COMPRESSED_LZ4 = 0x2000
 FATBIN_FLAG_COMPRESSED_ZSTD = 0x4000
+FATBIN_FLAG_COMPRESSED_ZSTD_CUDA13 = 0x8000
+FATBIN_FLAG_COMPRESSED_ZSTD_ANY = (
+    FATBIN_FLAG_COMPRESSED_ZSTD | FATBIN_FLAG_COMPRESSED_ZSTD_CUDA13
+)
+FATBIN_FLAG_COMPRESSED_ANY = (
+    FATBIN_FLAG_COMPRESSED_ZLIB
+    | FATBIN_FLAG_COMPRESSED_LZ4
+    | FATBIN_FLAG_COMPRESSED_ZSTD_ANY
+)
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+_ZSTD_CONTENTSIZE_UNKNOWN = (1 << 64) - 1
+_ZSTD_CONTENTSIZE_ERROR = (1 << 64) - 2
+_LIBZSTD_CACHE: ctypes.CDLL | None | bool = False
 
 FATBIN_SECTION_NAMES = frozenset({
     ".nv_fatbin",
@@ -250,8 +264,138 @@ def _elf64_exact_extent(data: bytes) -> int:
     return min(extent, len(data))
 
 
-def _decompress_zstd(payload: bytes, expected_size: int) -> bytes:
-    """Decompress zstd payload if a zstd backend is available, else raise cleanly."""
+def _load_libzstd() -> ctypes.CDLL | None:
+    """Load system ``libzstd.so.1`` via ``ctypes`` as a zero-dependency zstd fallback."""
+    global _LIBZSTD_CACHE
+    if _LIBZSTD_CACHE is not False:
+        return _LIBZSTD_CACHE  # type: ignore[return-value]
+
+    candidates: list[str] = ["libzstd.so.1", "libzstd.so"]
+    found = ctypes.util.find_library("zstd")
+    if found and found not in candidates:
+        candidates.append(found)
+
+    for lib_name in candidates:
+        try:
+            lib = ctypes.CDLL(lib_name)
+            lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+            lib.ZSTD_isError.restype = ctypes.c_uint
+            lib.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
+            lib.ZSTD_getErrorName.restype = ctypes.c_char_p
+            lib.ZSTD_getFrameContentSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            lib.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
+            lib.ZSTD_decompress.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
+            lib.ZSTD_decompress.restype = ctypes.c_size_t
+            lib.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
+            lib.ZSTD_compressBound.restype = ctypes.c_size_t
+            lib.ZSTD_compress.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int,
+            ]
+            lib.ZSTD_compress.restype = ctypes.c_size_t
+            _LIBZSTD_CACHE = lib
+            return lib
+        except (OSError, AttributeError):
+            continue
+
+    _LIBZSTD_CACHE = None
+    return None
+
+
+def _decompress_zstd_ctypes(
+    lib: ctypes.CDLL,
+    payload: bytes,
+    expected_size: int | None = None,
+) -> bytes:
+    """Decompress a zstd payload using system ``libzstd`` via ``ctypes``."""
+    src_len = len(payload)
+    fcs = int(lib.ZSTD_getFrameContentSize(payload, src_len))
+    if fcs == _ZSTD_CONTENTSIZE_ERROR:
+        raise FatbinDecompressionError("zstd frame content size error via libzstd")
+
+    exp = expected_size if (expected_size is not None and expected_size > 0) else 0
+    if exp > 0 and fcs != _ZSTD_CONTENTSIZE_UNKNOWN and fcs > 0:
+        cap = max(exp, fcs)
+    elif exp > 0:
+        cap = exp
+    elif fcs != _ZSTD_CONTENTSIZE_UNKNOWN:
+        cap = fcs
+    else:
+        cap = max(4096, src_len * 4)
+
+    if cap == 0 and fcs == 0:
+        return b""
+
+    max_cap = max(cap, 512 * 1024 * 1024)
+    while True:
+        dst = ctypes.create_string_buffer(max(1, cap))
+        res = int(lib.ZSTD_decompress(dst, cap, payload, src_len))
+        if not lib.ZSTD_isError(res):
+            return dst.raw[:res]
+        err_raw = lib.ZSTD_getErrorName(res)
+        err_str = err_raw.decode("utf-8", errors="replace") if err_raw else f"code {res}"
+        if "too small" in err_str.lower() and cap < max_cap:
+            cap = min(max_cap, max(cap * 2, 4096))
+            continue
+        raise FatbinDecompressionError(f"zstd decompression via libzstd failed: {err_str}")
+
+
+def compress_zstd(data: bytes, level: int = 3) -> bytes:
+    """Compress ``data`` with zstd via stdlib/Python modules or system ``libzstd.so.1``."""
+    # Python 3.14+ stdlib compression.zstd
+    try:
+        mod = importlib.import_module("compression.zstd")
+        try:
+            return bytes(mod.compress(data, level=level))
+        except TypeError:
+            return bytes(mod.compress(data))
+    except ImportError:
+        pass
+    # Third-party `zstandard`
+    try:
+        zstd = importlib.import_module("zstandard")
+        cctx = zstd.ZstdCompressor(level=level)
+        return bytes(cctx.compress(data))
+    except ImportError:
+        pass
+    # Third-party `zstd`
+    try:
+        zstd_mod = importlib.import_module("zstd")
+        try:
+            return bytes(zstd_mod.compress(data, level))
+        except TypeError:
+            return bytes(zstd_mod.compress(data))
+    except ImportError:
+        pass
+    # System libzstd.so.1 ctypes fallback
+    lib = _load_libzstd()
+    if lib is not None:
+        src_len = len(data)
+        bound = int(lib.ZSTD_compressBound(src_len))
+        dst = ctypes.create_string_buffer(max(1, bound))
+        res = int(lib.ZSTD_compress(dst, bound, data, src_len, int(level)))
+        if lib.ZSTD_isError(res):
+            err_raw = lib.ZSTD_getErrorName(res)
+            err_str = err_raw.decode("utf-8", errors="replace") if err_raw else f"code {res}"
+            raise FatbinDecompressionError(f"zstd compression via libzstd failed: {err_str}")
+        return dst.raw[:res]
+    raise FatbinDecompressionError(
+        "Cannot zstd-compress fatbin member: no zstd backend is installed "
+        "(install optional extra: `pip install zstandard`, or provide libzstd.so.1)."
+    )
+
+
+def _decompress_zstd(payload: bytes, expected_size: int | None = None) -> bytes:
+    """Decompress zstd payload via Python modules or ``ctypes libzstd.so.1`` fallback."""
+    exp = expected_size if (expected_size is not None and expected_size > 0) else 0
     # Python 3.14+ stdlib compression.zstd
     try:
         mod = importlib.import_module("compression.zstd")
@@ -262,9 +406,9 @@ def _decompress_zstd(payload: bytes, expected_size: int) -> bytes:
     try:
         zstd = importlib.import_module("zstandard")
         dctx = zstd.ZstdDecompressor()
-        if expected_size > 0:
+        if exp > 0:
             try:
-                return bytes(dctx.decompress(payload, max_output_size=expected_size))
+                return bytes(dctx.decompress(payload, max_output_size=exp))
             except Exception:
                 pass
         with dctx.stream_reader(payload) as reader:
@@ -277,9 +421,13 @@ def _decompress_zstd(payload: bytes, expected_size: int) -> bytes:
         return bytes(zstd_mod.decompress(payload))
     except ImportError:
         pass
+    # System libzstd.so.1 ctypes fallback
+    lib = _load_libzstd()
+    if lib is not None:
+        return _decompress_zstd_ctypes(lib, payload, expected_size=expected_size)
     raise FatbinDecompressionError(
         "Fatbin member is zstd-compressed, but no zstd decompressor is installed "
-        "(install optional extra: `pip install zstandard`)."
+        "(install optional extra: `pip install zstandard`, or provide libzstd.so.1)."
     )
 
 
@@ -311,16 +459,13 @@ def _decompress_member(
 ) -> bytes:
     """Return uncompressed cubin bytes for a fatbin member, or raise FatbinDecompressionError."""
     # Uncompressed ELF fast path
-    if (
-        payload[:4] == ELF_MAGIC
-        and not (flags & (FATBIN_FLAG_COMPRESSED_ZLIB | FATBIN_FLAG_COMPRESSED_LZ4 | FATBIN_FLAG_COMPRESSED_ZSTD))
-    ):
+    if payload[:4] == ELF_MAGIC and not (flags & FATBIN_FLAG_COMPRESSED_ANY):
         exact = _elf64_exact_extent(payload)
         return payload[:exact]
 
     raw = payload[:compressed_size] if 0 < compressed_size <= len(payload) else payload
 
-    if (flags & FATBIN_FLAG_COMPRESSED_ZSTD) or raw.startswith(ZSTD_MAGIC):
+    if (flags & FATBIN_FLAG_COMPRESSED_ZSTD_ANY) or raw.startswith(ZSTD_MAGIC):
         out = _decompress_zstd(raw, decompressed_size)
         return out[:decompressed_size] if decompressed_size > 0 else out
 

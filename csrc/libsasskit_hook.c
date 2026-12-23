@@ -19,20 +19,55 @@
 #include <unistd.h>
 
 /* =========================================================================
- * CUDA Driver API Minimal ABI Types (zero external header dependencies)
+ * Symbol Visibility & ELF Symbol Versioning Helpers
+ * ========================================================================= */
+
+#define SASSKIT_EXPORT __attribute__((visibility("default")))
+
+#if defined(__has_attribute)
+#  if __has_attribute(symver)
+#    define SASSKIT_HAVE_SYMVER_ATTR 1
+#  endif
+#endif
+
+#ifdef SASSKIT_HAVE_SYMVER_ATTR
+#  define SASSKIT_EXPORT_CUDART_VERSIONS(sym, impl, ret, params)               \
+    SASSKIT_EXPORT __attribute__((alias(#impl), symver(#sym "@@libcudart.so.13"))) \
+    ret sasskit_##sym##_v13 params;                                            \
+    SASSKIT_EXPORT __attribute__((alias(#impl), symver(#sym "@libcudart.so.12")))  \
+    ret sasskit_##sym##_v12 params;                                            \
+    SASSKIT_EXPORT __attribute__((alias(#impl), symver(#sym "@libcudart.so.11.0"))) \
+    ret sasskit_##sym##_v11 params
+#else
+#  define SASSKIT_EXPORT_CUDART_VERSIONS(sym, impl, ret, params)               \
+    SASSKIT_EXPORT __attribute__((alias(#impl))) ret sasskit_##sym##_v13 params; \
+    SASSKIT_EXPORT __attribute__((alias(#impl))) ret sasskit_##sym##_v12 params; \
+    SASSKIT_EXPORT __attribute__((alias(#impl))) ret sasskit_##sym##_v11 params; \
+    __asm__(".symver sasskit_" #sym "_v13," #sym "@@libcudart.so.13");         \
+    __asm__(".symver sasskit_" #sym "_v12," #sym "@libcudart.so.12");          \
+    __asm__(".symver sasskit_" #sym "_v11," #sym "@libcudart.so.11.0")
+#endif
+
+/* =========================================================================
+ * CUDA Driver & Runtime API Minimal ABI Types (zero external header deps)
  * ========================================================================= */
 
 typedef int CUresult;
+typedef int cudaError_t;
 typedef void *CUmodule;
+typedef void *CUlinkState;
+typedef void *cudaLibrary_t;
 
 #define CUDA_SUCCESS 0
 #define CUDA_ERROR_UNKNOWN 999
 
 #define FATBIN_MAGIC_U32 0xBA55ED50U
 #define FATBIN_WRAPPER_MAGIC_U32 0x466243B1U
+#define FATBIN_KIND_ELF_U16 2U
+#define FATBIN_COMPRESSED_MASK_U64 0x7000ULL /* zlib(0x1000) | lz4(0x2000) | zstd(0x4000) */
 #define SHT_NOBITS_U32 8U
 #define MAX_IMAGE_SIZE_U64 ((uint64_t)1U << 31) /* 2 GiB safety cap */
-#define MAX_FILE_LOAD_SIZE_U64 ((uint64_t)256U * 1024U * 1024U) /* 256 MiB file-load safety cap */
+#define MAX_FILE_LOAD_SIZE_U64 ((uint64_t)256U * 1024U * 1024U) /* 256 MiB file-load cap */
 
 typedef struct {
     uint32_t magic;
@@ -41,6 +76,7 @@ typedef struct {
     void *filename_or_fatbins;
 } sasskit_fatbin_wrapper_t;
 
+/* Driver API function pointer types */
 typedef CUresult (*fn_cuModuleLoad_t)(CUmodule *module, const char *fname);
 typedef CUresult (*fn_cuModuleLoadData_t)(CUmodule *module, const void *image);
 typedef CUresult (*fn_cuModuleLoadDataEx_t)(
@@ -71,6 +107,11 @@ typedef CUresult (*fn_cuLibraryLoadFromFile_t)(
     void **libraryOptionValues,
     unsigned int numLibraryOptions
 );
+typedef CUresult (*fn_cuLinkComplete_t)(
+    CUlinkState state,
+    void **cubinOut,
+    size_t *sizeOut
+);
 typedef CUresult (*fn_cuGetProcAddress_t)(
     const char *symbol,
     void **pfn,
@@ -84,6 +125,8 @@ typedef CUresult (*fn_cuGetProcAddress_v2_t)(
     uint64_t flags,
     int *symbolStatus
 );
+
+/* CUDART API function pointer types */
 typedef int (*fn_cudaGetDriverEntryPoint_t)(
     const char *symbol,
     void **funcPtr,
@@ -97,19 +140,53 @@ typedef int (*fn_cudaGetDriverEntryPointByVersion_t)(
     unsigned long long flags,
     int *driverStatus
 );
+typedef cudaError_t (*fn_cudaLibraryLoadData_t)(
+    cudaLibrary_t *library,
+    const void *code,
+    void *jitOptions,
+    void **jitOptionsValues,
+    unsigned int numJitOptions,
+    void *libraryOptions,
+    void **libraryOptionValues,
+    unsigned int numLibraryOptions
+);
+typedef cudaError_t (*fn_cudaLibraryLoadFromFile_t)(
+    cudaLibrary_t *library,
+    const char *fileName,
+    void *jitOptions,
+    void **jitOptionsValues,
+    unsigned int numJitOptions,
+    void *libraryOptions,
+    void **libraryOptionValues,
+    unsigned int numLibraryOptions
+);
+typedef void **(*fn_cudaRegisterFatBinary_t)(void *fatCubin);
+typedef void (*fn_cudaRegisterFatBinaryEnd_t)(void **fatCubinHandle);
+typedef void (*fn_cudaRegisterFunction_t)(
+    void **fatCubinHandle,
+    const char *hostFun,
+    char *deviceFun,
+    const char *deviceName,
+    int thread_limit,
+    void *tid,
+    void *bid,
+    void *bDim,
+    void *gDim,
+    int *wSize
+);
 
-/* Forward declarations of exported hook functions */
-CUresult cuModuleLoad(CUmodule *module, const char *fname);
-CUresult cuModuleLoadData(CUmodule *module, const void *image);
-CUresult cuModuleLoadDataEx(
+/* Forward declarations of exported CUDA Driver API hook functions */
+SASSKIT_EXPORT CUresult cuModuleLoad(CUmodule *module, const char *fname);
+SASSKIT_EXPORT CUresult cuModuleLoadData(CUmodule *module, const void *image);
+SASSKIT_EXPORT CUresult cuModuleLoadDataEx(
     CUmodule *module,
     const void *image,
     unsigned int numOptions,
     void *options,
     void **optionValues
 );
-CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin);
-CUresult cuLibraryLoadData(
+SASSKIT_EXPORT CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin);
+SASSKIT_EXPORT CUresult cuLibraryLoadData(
     void *library,
     const void *code,
     void *jitOptions,
@@ -119,7 +196,7 @@ CUresult cuLibraryLoadData(
     void **libraryOptionValues,
     unsigned int numLibraryOptions
 );
-CUresult cuLibraryLoadFromFile(
+SASSKIT_EXPORT CUresult cuLibraryLoadFromFile(
     void **library,
     const char *fileName,
     void *jitOptions,
@@ -129,44 +206,85 @@ CUresult cuLibraryLoadFromFile(
     void **libraryOptionValues,
     unsigned int numLibraryOptions
 );
-CUresult cuGetProcAddress(
+SASSKIT_EXPORT CUresult cuLinkComplete(
+    CUlinkState state,
+    void **cubinOut,
+    size_t *sizeOut
+);
+SASSKIT_EXPORT CUresult cuGetProcAddress(
     const char *symbol,
     void **pfn,
     int cudaVersion,
     uint64_t flags
 );
-CUresult cuGetProcAddress_v2(
+SASSKIT_EXPORT CUresult cuGetProcAddress_v2(
     const char *symbol,
     void **pfn,
     int cudaVersion,
     uint64_t flags,
     int *symbolStatus
 );
-int cudaGetDriverEntryPoint(
+
+/* Forward declarations of internal CUDART hook implementations (version-aliased below) */
+static int sasskit_cudaGetDriverEntryPoint_impl(
     const char *symbol,
     void **funcPtr,
     unsigned long long flags,
     int *driverStatus
 );
-int cudaGetDriverEntryPoint_ptsz(
+static int sasskit_cudaGetDriverEntryPoint_ptsz_impl(
     const char *symbol,
     void **funcPtr,
     unsigned long long flags,
     int *driverStatus
 );
-int cudaGetDriverEntryPointByVersion(
+static int sasskit_cudaGetDriverEntryPointByVersion_impl(
     const char *symbol,
     void **funcPtr,
     unsigned int cudaVersion,
     unsigned long long flags,
     int *driverStatus
 );
-int cudaGetDriverEntryPointByVersion_ptsz(
+static int sasskit_cudaGetDriverEntryPointByVersion_ptsz_impl(
     const char *symbol,
     void **funcPtr,
     unsigned int cudaVersion,
     unsigned long long flags,
     int *driverStatus
+);
+static cudaError_t sasskit_cudaLibraryLoadData_impl(
+    cudaLibrary_t *library,
+    const void *code,
+    void *jitOptions,
+    void **jitOptionsValues,
+    unsigned int numJitOptions,
+    void *libraryOptions,
+    void **libraryOptionValues,
+    unsigned int numLibraryOptions
+);
+static cudaError_t sasskit_cudaLibraryLoadFromFile_impl(
+    cudaLibrary_t *library,
+    const char *fileName,
+    void *jitOptions,
+    void **jitOptionsValues,
+    unsigned int numJitOptions,
+    void *libraryOptions,
+    void **libraryOptionValues,
+    unsigned int numLibraryOptions
+);
+static void **sasskit_cudaRegisterFatBinary_impl(void *fatCubin);
+static void sasskit_cudaRegisterFatBinaryEnd_impl(void **fatCubinHandle);
+static void sasskit_cudaRegisterFunction_impl(
+    void **fatCubinHandle,
+    const char *hostFun,
+    char *deviceFun,
+    const char *deviceName,
+    int thread_limit,
+    void *tid,
+    void *bid,
+    void *bDim,
+    void *gDim,
+    int *wSize
 );
 
 /* =========================================================================
@@ -334,7 +452,7 @@ static void sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
 }
 
 /* =========================================================================
- * Safe Little-Endian Readers & Image Sizing (ELF64 / Fatbin / Wrapper)
+ * Safe Little-Endian Readers/Writers & Image Sizing (ELF64 / Fatbin / Wrapper)
  * ========================================================================= */
 
 typedef enum {
@@ -365,6 +483,18 @@ static inline uint64_t read_u64_le(const uint8_t *p) {
     return (uint64_t)read_u32_le(p) | ((uint64_t)read_u32_le(p + 4) << 32);
 }
 
+static inline void write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+    p[2] = (uint8_t)((v >> 16) & 0xffU);
+    p[3] = (uint8_t)((v >> 24) & 0xffU);
+}
+
+static inline void write_u64_le(uint8_t *p, uint64_t v) {
+    write_u32_le(p, (uint32_t)(v & 0xffffffffULL));
+    write_u32_le(p + 4, (uint32_t)((v >> 32) & 0xffffffffULL));
+}
+
 static bool add_u64_checked(uint64_t a, uint64_t b, uint64_t *out) {
     if (a > UINT64_MAX - b) {
         return false;
@@ -382,8 +512,6 @@ static bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t *out) {
 }
 
 static bool compute_elf64_extent(const uint8_t *p, size_t max_len, size_t *out_size) {
-    /* When max_len == 0, caller passed an unsized in-memory image pointer (valid ELF).
-     * When max_len > 0, enforce strict bounds against max_len (e.g. file read from disk). */
     bool bounded = (max_len > 0);
     uint64_t cap = bounded ? (uint64_t)max_len : MAX_IMAGE_SIZE_U64;
 
@@ -506,12 +634,15 @@ static bool compute_fatbin_extent(const uint8_t *p, size_t max_len, size_t *out_
     return true;
 }
 
-static bool inspect_runtime_image(const void *image, image_info_t *out) {
+static bool inspect_runtime_image_sized(const void *image, size_t known_size, image_info_t *out) {
     out->kind = IMG_UNKNOWN;
     out->bytes = NULL;
     out->size = 0;
 
     if (image == NULL) {
+        return false;
+    }
+    if (known_size > 0 && known_size < 4U) {
         return false;
     }
 
@@ -521,10 +652,10 @@ static bool inspect_runtime_image(const void *image, image_info_t *out) {
     /* Case 1: ELF64 cubin ("\x7fELF") */
     if (p[0] == 0x7fU && p[1] == 'E' && p[2] == 'L' && p[3] == 'F') {
         size_t sz = 0;
-        if (compute_elf64_extent(p, 0, &sz)) {
+        if (compute_elf64_extent(p, known_size, &sz)) {
             out->kind = IMG_ELF64;
             out->bytes = p;
-            out->size = sz;
+            out->size = (known_size > 0) ? known_size : sz;
             return true;
         }
         return false;
@@ -533,19 +664,20 @@ static bool inspect_runtime_image(const void *image, image_info_t *out) {
     /* Case 2: Direct NVIDIA fatbin (0xBA55ED50) */
     if (magic == FATBIN_MAGIC_U32) {
         size_t sz = 0;
-        if (compute_fatbin_extent(p, 0, &sz)) {
+        if (compute_fatbin_extent(p, known_size, &sz)) {
             out->kind = IMG_FATBIN;
             out->bytes = p;
-            out->size = sz;
+            out->size = (known_size > 0) ? known_size : sz;
             return true;
         }
         return false;
     }
 
     /* Case 3: __fatBinC_Wrapper_t (0x466243B1) pointing to 0xBA55ED50 fatbin */
-    if (magic == FATBIN_WRAPPER_MAGIC_U32) {
+    if (magic == FATBIN_WRAPPER_MAGIC_U32 &&
+        (known_size == 0 || known_size >= sizeof(sasskit_fatbin_wrapper_t))) {
         const void *embedded = NULL;
-        memcpy(&embedded, p + 8, sizeof(embedded));
+        memcpy(&embedded, p + offsetof(sasskit_fatbin_wrapper_t, data), sizeof(embedded));
         if (embedded != NULL) {
             const uint8_t *ep = (const uint8_t *)embedded;
             size_t sz = 0;
@@ -563,6 +695,19 @@ static bool inspect_runtime_image(const void *image, image_info_t *out) {
     return false;
 }
 
+static bool inspect_runtime_image(const void *image, image_info_t *out) {
+    return inspect_runtime_image_sized(image, 0, out);
+}
+
+static bool is_elf64_magic(const uint8_t *buf, size_t size) {
+    return buf != NULL && size >= 64U &&
+           buf[0] == 0x7fU && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F';
+}
+
+static bool is_fatbin_magic(const uint8_t *buf, size_t size) {
+    return buf != NULL && size >= 16U && read_u32_le(buf) == FATBIN_MAGIC_U32;
+}
+
 static bool validate_loaded_replacement(const uint8_t *buf, size_t file_size) {
     if (buf == NULL || file_size < 16U) {
         return false;
@@ -578,7 +723,7 @@ static bool validate_loaded_replacement(const uint8_t *buf, size_t file_size) {
 }
 
 /* =========================================================================
- * Thread-Safe Global State, Index Table, Replacement Cache, and File I/O
+ * Thread-Safe Global State, Re-entrancy Guard, Index Table & Retained Memory
  * ========================================================================= */
 
 typedef enum {
@@ -598,6 +743,19 @@ typedef struct {
     bool load_failed;
 } index_entry_t;
 
+typedef struct retained_wrapper_node {
+    sasskit_fatbin_wrapper_t wrapper;
+    struct retained_wrapper_node *next;
+} retained_wrapper_node_t;
+
+typedef struct retained_buf_node {
+    uint8_t *data;
+    size_t size;
+    struct retained_buf_node *next;
+} retained_buf_node_t;
+
+static _Thread_local int g_in_hook = 0;
+
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool g_initialized = false;
 static hook_mode_t g_mode = HOOK_MODE_OFF;
@@ -610,20 +768,34 @@ static index_entry_t *g_entries = NULL;
 static size_t g_entry_count = 0;
 static size_t g_entry_cap = 0;
 
+static retained_wrapper_node_t *g_retained_wrappers = NULL;
+static retained_buf_node_t *g_retained_bufs = NULL;
+
+/* Cached real library handles & function pointers (lock-free atomic access) */
+typedef void *(*fn_dlsym_t)(void *handle, const char *symbol);
+static fn_dlsym_t g_real_dlsym = NULL;
 static void *g_libcuda_handle = NULL;
+static void *g_libcudart_handle = NULL;
+
 static fn_cuModuleLoad_t g_real_cuModuleLoad = NULL;
 static fn_cuModuleLoadData_t g_real_cuModuleLoadData = NULL;
 static fn_cuModuleLoadDataEx_t g_real_cuModuleLoadDataEx = NULL;
 static fn_cuModuleLoadFatBinary_t g_real_cuModuleLoadFatBinary = NULL;
 static fn_cuLibraryLoadData_t g_real_cuLibraryLoadData = NULL;
 static fn_cuLibraryLoadFromFile_t g_real_cuLibraryLoadFromFile = NULL;
+static fn_cuLinkComplete_t g_real_cuLinkComplete = NULL;
 static fn_cuGetProcAddress_t g_real_cuGetProcAddress = NULL;
 static fn_cuGetProcAddress_v2_t g_real_cuGetProcAddress_v2 = NULL;
+
 static fn_cudaGetDriverEntryPoint_t g_real_cudaGetDriverEntryPoint = NULL;
 static fn_cudaGetDriverEntryPoint_t g_real_cudaGetDriverEntryPoint_ptsz = NULL;
 static fn_cudaGetDriverEntryPointByVersion_t g_real_cudaGetDriverEntryPointByVersion = NULL;
 static fn_cudaGetDriverEntryPointByVersion_t g_real_cudaGetDriverEntryPointByVersion_ptsz = NULL;
-static void *g_libcudart_handle = NULL;
+static fn_cudaLibraryLoadData_t g_real_cudaLibraryLoadData = NULL;
+static fn_cudaLibraryLoadFromFile_t g_real_cudaLibraryLoadFromFile = NULL;
+static fn_cudaRegisterFatBinary_t g_real_cudaRegisterFatBinary = NULL;
+static fn_cudaRegisterFatBinaryEnd_t g_real_cudaRegisterFatBinaryEnd = NULL;
+static fn_cudaRegisterFunction_t g_real_cudaRegisterFunction = NULL;
 
 static uint64_t now_ns(void) {
     struct timespec ts;
@@ -761,8 +933,22 @@ static void load_index_tsv_locked(void) {
     }
 
     char line[4096];
+    size_t line_no = 0;
     while (fgets(line, sizeof(line), fp) != NULL) {
+        line_no++;
         size_t len = strlen(line);
+        bool had_newline = (len > 0 && line[len - 1] == '\n');
+        if (!had_newline && !feof(fp)) {
+            int ch;
+            while ((ch = fgetc(fp)) != EOF && ch != '\n') {
+                /* drain overlong line so line_no remains exact */
+            }
+            fprintf(stderr,
+                    "[sasskit_hook] WARNING: index.tsv:%zu skipped malformed row (line too long)\n",
+                    line_no);
+            continue;
+        }
+
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
             line[--len] = '\0';
         }
@@ -776,6 +962,9 @@ static void load_index_tsv_locked(void) {
 
         char *t1 = strchr(p, '\t');
         if (t1 == NULL) {
+            fprintf(stderr,
+                    "[sasskit_hook] WARNING: index.tsv:%zu skipped malformed row (bad sha256/path)\n",
+                    line_no);
             continue;
         }
         *t1 = '\0';
@@ -784,6 +973,9 @@ static void load_index_tsv_locked(void) {
         char *col_arch = t1 + 1;
         char *t2 = strchr(col_arch, '\t');
         if (t2 == NULL) {
+            fprintf(stderr,
+                    "[sasskit_hook] WARNING: index.tsv:%zu skipped malformed row (bad sha256/path)\n",
+                    line_no);
             continue;
         }
         *t2 = '\0';
@@ -791,22 +983,25 @@ static void load_index_tsv_locked(void) {
         char *col_slice = t2 + 1;
         char *t3 = strchr(col_slice, '\t');
         if (t3 == NULL) {
+            fprintf(stderr,
+                    "[sasskit_hook] WARNING: index.tsv:%zu skipped malformed row (bad sha256/path)\n",
+                    line_no);
             continue;
         }
         *t3 = '\0';
 
         char *col_rel = t3 + 1;
         char norm_sha[65];
-        if (!parse_hex64(col_sha, norm_sha)) {
-            continue;
-        }
-        if (!is_safe_rel_path(col_rel)) {
+        if (!parse_hex64(col_sha, norm_sha) || !is_safe_rel_path(col_rel)) {
+            fprintf(stderr,
+                    "[sasskit_hook] WARNING: index.tsv:%zu skipped malformed row (bad sha256/path)\n",
+                    line_no);
             continue;
         }
 
         char *endptr = NULL;
         long slice_val = strtol(col_slice, &endptr, 10);
-        if (endptr == col_slice || slice_val < 0 || slice_val > INT_MAX) {
+        if (endptr == col_slice || *endptr != '\0' || slice_val < 0 || slice_val > INT_MAX) {
             slice_val = 0;
         }
 
@@ -833,11 +1028,6 @@ static const char *getenv_fallback(const char *primary, const char *fallback) {
 }
 
 static void init_hook_locked(void) {
-    if (g_initialized) {
-        return;
-    }
-    g_initialized = true;
-
     const char *verbose_env = getenv("SASSKIT_VERBOSE");
     if (verbose_env != NULL &&
         (strcmp(verbose_env, "1") == 0 ||
@@ -885,14 +1075,78 @@ static void init_hook_locked(void) {
     }
 }
 
-typedef void *(*fn_dlsym_t)(void *handle, const char *symbol);
-static fn_dlsym_t g_real_dlsym = NULL;
+/* Lazy one-time initialization safe to call even BEFORE our __attribute__((constructor)) */
+static void ensure_initialized(void) {
+    if (__builtin_expect(__atomic_load_n(&g_initialized, __ATOMIC_ACQUIRE), 1)) {
+        return;
+    }
+    pthread_mutex_lock(&g_mutex);
+    if (!g_initialized) {
+        init_hook_locked();
+        __atomic_store_n(&g_initialized, true, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_mutex);
+}
+
+static inline hook_mode_t get_hook_mode(void) {
+    ensure_initialized();
+    return g_mode;
+}
+
+static const sasskit_fatbin_wrapper_t *retain_wrapper(
+    const void *orig_wrapper_ptr,
+    const uint8_t *repl_fatbin
+) {
+    sasskit_fatbin_wrapper_t want;
+    memcpy(&want, orig_wrapper_ptr, sizeof(want));
+    want.data = repl_fatbin;
+
+    pthread_mutex_lock(&g_mutex);
+    for (retained_wrapper_node_t *cur = g_retained_wrappers; cur != NULL; cur = cur->next) {
+        if (cur->wrapper.magic == want.magic &&
+            cur->wrapper.version == want.version &&
+            cur->wrapper.data == want.data &&
+            cur->wrapper.filename_or_fatbins == want.filename_or_fatbins) {
+            pthread_mutex_unlock(&g_mutex);
+            return &cur->wrapper;
+        }
+    }
+
+    retained_wrapper_node_t *node = (retained_wrapper_node_t *)malloc(sizeof(*node));
+    if (node != NULL) {
+        node->wrapper = want;
+        node->next = g_retained_wrappers;
+        g_retained_wrappers = node;
+    }
+    pthread_mutex_unlock(&g_mutex);
+    return (node != NULL) ? &node->wrapper : NULL;
+}
+
+static void retain_buffer(uint8_t *buf, size_t size) {
+    retained_buf_node_t *node = (retained_buf_node_t *)malloc(sizeof(*node));
+    if (node == NULL) {
+        /* Keep buffer alive even if metadata node allocation fails */
+        return;
+    }
+    node->data = buf;
+    node->size = size;
+    pthread_mutex_lock(&g_mutex);
+    node->next = g_retained_bufs;
+    g_retained_bufs = node;
+    pthread_mutex_unlock(&g_mutex);
+}
+
+/* =========================================================================
+ * Lock-Free, Re-entrancy-Guarded Real Symbol Resolution
+ * (NEVER holds g_mutex during dlopen/dlsym/dlvsym -> zero ABBA deadlock!)
+ * ========================================================================= */
 
 static fn_dlsym_t get_real_dlsym(void) {
     fn_dlsym_t fn = __atomic_load_n(&g_real_dlsym, __ATOMIC_ACQUIRE);
-    if (fn != NULL) {
+    if (__builtin_expect(fn != NULL, 1)) {
         return fn;
     }
+    g_in_hook++;
     void *sym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
     if (sym == NULL) {
         sym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
@@ -900,6 +1154,7 @@ static fn_dlsym_t get_real_dlsym(void) {
     if (sym == NULL) {
         sym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");
     }
+    g_in_hook--;
     if (sym != NULL) {
         memcpy(&fn, &sym, sizeof(fn));
         __atomic_store_n(&g_real_dlsym, fn, __ATOMIC_RELEASE);
@@ -907,62 +1162,161 @@ static fn_dlsym_t get_real_dlsym(void) {
     return fn;
 }
 
-static void *resolve_real_sym_locked(const char *name) {
+static void *resolve_real_cuda_sym(const char *name, const void *self_fn) {
     fn_dlsym_t real_dlsym = get_real_dlsym();
     if (real_dlsym == NULL) {
         return NULL;
     }
+
+    g_in_hook++;
     void *sym = real_dlsym(RTLD_NEXT, name);
-    if (sym != NULL) {
-        return sym;
+    if (sym == self_fn) {
+        sym = NULL;
     }
-    if (g_libcuda_handle == NULL) {
-        g_libcuda_handle = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (sym == NULL) {
+        void *h = __atomic_load_n(&g_libcuda_handle, __ATOMIC_ACQUIRE);
+        if (h == NULL) {
+            h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+            if (h == NULL) {
+                h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+            }
+            if (h != NULL) {
+                __atomic_store_n(&g_libcuda_handle, h, __ATOMIC_RELEASE);
+            }
+        }
+        if (h != NULL) {
+            sym = real_dlsym(h, name);
+            if (sym == self_fn) {
+                sym = NULL;
+            }
+        }
     }
-    if (g_libcuda_handle != NULL) {
-        sym = real_dlsym(g_libcuda_handle, name);
+    g_in_hook--;
+    if (sym == NULL) {
+        (void)dlerror();
     }
     return sym;
 }
 
-static void *resolve_real_cudart_sym_locked(const char *name) {
+static void *resolve_real_cudart_sym(const char *name, const void *self_fn) {
+    static const char *const k_cudart_versions[] = {
+        "libcudart.so.13",
+        "libcudart.so.12",
+        "libcudart.so.11.0",
+    };
+    static const char *const k_cudart_libs[] = {
+        "libcudart.so.13",
+        "libcudart.so.12",
+        "libcudart.so.11.0",
+        "libcudart.so",
+    };
+
     fn_dlsym_t real_dlsym = get_real_dlsym();
     if (real_dlsym == NULL) {
         return NULL;
     }
-    void *sym = real_dlsym(RTLD_NEXT, name);
-    if (sym != NULL) {
+
+    g_in_hook++;
+    void *sym = NULL;
+
+    /* 1. Try versioned RTLD_NEXT (real libcudart.so.13 / .12 / .11.0) */
+    for (size_t i = 0; i < sizeof(k_cudart_versions) / sizeof(k_cudart_versions[0]); ++i) {
+        sym = dlvsym(RTLD_NEXT, name, k_cudart_versions[i]);
+        if (sym != NULL && sym != self_fn) {
+            (void)dlerror();
+            g_in_hook--;
+            return sym;
+        }
+        sym = NULL;
+    }
+
+    /* 2. Try unversioned RTLD_NEXT (synthetic mock libs or unversioned libcudart) */
+    sym = real_dlsym(RTLD_NEXT, name);
+    if (sym != NULL && sym != self_fn) {
+        (void)dlerror();
+        g_in_hook--;
         return sym;
     }
-    if (g_libcudart_handle == NULL) {
-        static const char *const k_cudart_names[] = {
-            "libcudart.so.13",
-            "libcudart.so.12",
-            "libcudart.so.11.0",
-            "libcudart.so",
-        };
-        for (size_t i = 0; i < sizeof(k_cudart_names) / sizeof(k_cudart_names[0]); ++i) {
-            g_libcudart_handle = dlopen(k_cudart_names[i], RTLD_LAZY | RTLD_NOLOAD);
-            if (g_libcudart_handle != NULL) {
+    sym = NULL;
+
+    /* 3. Fallback if libcudart was dlopen()'d RTLD_LOCAL */
+    void *h = __atomic_load_n(&g_libcudart_handle, __ATOMIC_ACQUIRE);
+    if (h == NULL) {
+        for (size_t i = 0; i < sizeof(k_cudart_libs) / sizeof(k_cudart_libs[0]); ++i) {
+            h = dlopen(k_cudart_libs[i], RTLD_LAZY | RTLD_NOLOAD);
+            if (h != NULL) {
                 break;
             }
         }
-        if (g_libcudart_handle == NULL) {
-            for (size_t i = 0; i < sizeof(k_cudart_names) / sizeof(k_cudart_names[0]); ++i) {
-                g_libcudart_handle = dlopen(k_cudart_names[i], RTLD_LAZY | RTLD_LOCAL);
-                if (g_libcudart_handle != NULL) {
+        if (h == NULL) {
+            for (size_t i = 0; i < sizeof(k_cudart_libs) / sizeof(k_cudart_libs[0]); ++i) {
+                h = dlopen(k_cudart_libs[i], RTLD_LAZY | RTLD_LOCAL);
+                if (h != NULL) {
                     break;
                 }
             }
         }
+        if (h != NULL) {
+            __atomic_store_n(&g_libcudart_handle, h, __ATOMIC_RELEASE);
+        }
     }
-    if (g_libcudart_handle != NULL) {
-        sym = real_dlsym(g_libcudart_handle, name);
+
+    if (h != NULL) {
+        for (size_t i = 0; i < sizeof(k_cudart_versions) / sizeof(k_cudart_versions[0]); ++i) {
+            sym = dlvsym(h, name, k_cudart_versions[i]);
+            if (sym != NULL && sym != self_fn) {
+                (void)dlerror();
+                g_in_hook--;
+                return sym;
+            }
+            sym = NULL;
+        }
+        sym = real_dlsym(h, name);
+        if (sym == self_fn) {
+            sym = NULL;
+        }
     }
+
+    (void)dlerror();
+    g_in_hook--;
     return sym;
 }
 
+static void atfork_prepare(void) {
+    if (g_in_hook == 0) {
+        pthread_mutex_lock(&g_mutex);
+    }
+}
+
+static void atfork_parent(void) {
+    if (g_in_hook == 0) {
+        pthread_mutex_unlock(&g_mutex);
+    }
+}
+
+static void atfork_child(void) {
+    if (g_in_hook == 0) {
+        pthread_mutex_unlock(&g_mutex);
+    } else {
+        pthread_mutex_init(&g_mutex, NULL);
+    }
+    g_in_hook = 0;
+}
+
+__attribute__((constructor))
+static void sasskit_hook_ctor(void) {
+    g_in_hook++;
+    (void)get_real_dlsym();
+    (void)pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
+    g_in_hook--;
+}
+
+/* =========================================================================
+ * Record & Apply Core Logic (Cubin, Whole-Fatbin, Uncompressed Slice, File)
+ * ========================================================================= */
+
 static void append_jsonl_line(const char *path, const char *line, size_t len) {
+    /* Silent / non-fatal if SASSKIT_STORE is read-only (EACCES / EROFS) */
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd < 0) {
         return;
@@ -979,13 +1333,10 @@ static void handle_record(const char *api_name, const image_info_t *info) {
     char dest_path[PATH_MAX];
     char tmp_path[PATH_MAX];
     char events_path[PATH_MAX];
-    uint64_t seq = 0;
 
-    pthread_mutex_lock(&g_mutex);
-    seq = ++g_tmp_seq;
+    uint64_t seq = __atomic_add_fetch(&g_tmp_seq, 1ULL, __ATOMIC_RELAXED);
     int n_dir = snprintf(cap_dir, sizeof(cap_dir), "%s/captured", g_store_dir);
     bool verbose = g_verbose;
-    pthread_mutex_unlock(&g_mutex);
 
     if (n_dir <= 0 || (size_t)n_dir >= sizeof(cap_dir)) {
         return;
@@ -1125,28 +1476,27 @@ static index_entry_t *find_index_entry_locked(const char orig_sha[65]) {
     return best;
 }
 
-static bool handle_apply(
-    const char *api_name,
-    const image_info_t *info,
+static bool lookup_and_load_replacement(
+    const char orig_sha[65],
     const uint8_t **out_repl_data,
-    size_t *out_repl_size
+    size_t *out_repl_size,
+    char rel_copy[PATH_MAX],
+    char applied_path[PATH_MAX]
 ) {
     *out_repl_data = NULL;
     *out_repl_size = 0;
+    rel_copy[0] = '\0';
+    applied_path[0] = '\0';
 
-    char orig_sha[65];
-    sha256_hex(info->bytes, info->size, orig_sha);
+    if (g_entry_count == 0) {
+        return false;
+    }
 
     const uint8_t *repl_data = NULL;
     size_t repl_size = 0;
-    char rel_copy[PATH_MAX];
-    rel_copy[0] = '\0';
-    char applied_path[PATH_MAX];
-    applied_path[0] = '\0';
-    bool verbose = false;
 
     pthread_mutex_lock(&g_mutex);
-    verbose = g_verbose;
+    bool verbose = g_verbose;
     index_entry_t *e = find_index_entry_locked(orig_sha);
     if (e != NULL && !e->load_failed) {
         if (!e->loaded_ok) {
@@ -1175,12 +1525,12 @@ static bool handle_apply(
         if (e->loaded_ok) {
             repl_data = e->cached_data;
             repl_size = e->cached_size;
-            int nr = snprintf(rel_copy, sizeof(rel_copy), "%s", e->rel_path);
-            if (nr < 0 || (size_t)nr >= sizeof(rel_copy)) {
+            int nr = snprintf(rel_copy, PATH_MAX, "%s", e->rel_path);
+            if (nr < 0 || (size_t)nr >= PATH_MAX) {
                 rel_copy[0] = '\0';
             }
-            int na = snprintf(applied_path, sizeof(applied_path), "%s/applied_events.jsonl", g_store_dir);
-            if (na <= 0 || (size_t)na >= sizeof(applied_path)) {
+            int na = snprintf(applied_path, PATH_MAX, "%s/applied_events.jsonl", g_store_dir);
+            if (na <= 0 || (size_t)na >= PATH_MAX) {
                 applied_path[0] = '\0';
             }
         }
@@ -1191,6 +1541,19 @@ static bool handle_apply(
         return false;
     }
 
+    *out_repl_data = repl_data;
+    *out_repl_size = repl_size;
+    return true;
+}
+
+static void log_applied_event(
+    const char *applied_path,
+    const char *api_name,
+    const char orig_sha[65],
+    const char *rel_copy,
+    size_t orig_size,
+    size_t repl_size
+) {
     if (applied_path[0] != '\0') {
         char line[768];
         int ln = snprintf(
@@ -1203,7 +1566,7 @@ static bool handle_apply(
             api_name,
             orig_sha,
             rel_copy,
-            info->size,
+            orig_size,
             repl_size
         );
         if (ln > 0 && (size_t)ln < sizeof(line)) {
@@ -1211,29 +1574,225 @@ static bool handle_apply(
         }
     }
 
-    if (verbose) {
+    if (g_verbose) {
         fprintf(stderr,
                 "[sasskit_hook] apply: api=%s orig_sha256=%s -> %s (%zu -> %zu bytes)\n",
-                api_name, orig_sha, rel_copy, info->size, repl_size);
+                api_name, orig_sha, rel_copy, orig_size, repl_size);
+    }
+}
+
+static bool handle_apply(
+    const char *api_name,
+    const image_info_t *info,
+    const uint8_t **out_repl_data,
+    size_t *out_repl_size
+) {
+    char orig_sha[65];
+    sha256_hex(info->bytes, info->size, orig_sha);
+
+    char rel_copy[PATH_MAX];
+    char applied_path[PATH_MAX];
+    if (!lookup_and_load_replacement(orig_sha, out_repl_data, out_repl_size, rel_copy, applied_path)) {
+        return false;
     }
 
-    *out_repl_data = repl_data;
-    *out_repl_size = repl_size;
+    log_applied_event(applied_path, api_name, orig_sha, rel_copy, info->size, *out_repl_size);
     return true;
 }
 
-static hook_mode_t get_hook_mode(void) {
-    pthread_mutex_lock(&g_mutex);
-    init_hook_locked();
-    hook_mode_t mode = g_mode;
-    pthread_mutex_unlock(&g_mutex);
-    return mode;
+/* Scan uncompressed ELF64 cubin slices inside a 0xBA55ED50 fatbin container.
+ * If any slice SHA-256 matches an entry in index.tsv:
+ *  - If replacement is itself a fatbin -> return it directly.
+ *  - If replacement is an ELF64 cubin -> splice into a repacked fatbin retained for process lifetime.
+ */
+static bool try_apply_fatbin_slices(
+    const char *api_name,
+    const uint8_t *fb,
+    size_t fb_size,
+    const uint8_t **out_fb,
+    size_t *out_fb_size
+) {
+    *out_fb = NULL;
+    *out_fb_size = 0;
+
+    if (g_entry_count == 0 || !is_fatbin_magic(fb, fb_size)) {
+        return false;
+    }
+
+    uint16_t hdr_size = read_u16_le(fb + 6);
+    uint64_t fat_size = read_u64_le(fb + 8);
+    uint64_t container_end_u64 = 0;
+    if (hdr_size < 16U ||
+        !add_u64_checked((uint64_t)hdr_size, fat_size, &container_end_u64) ||
+        container_end_u64 > (uint64_t)fb_size) {
+        return false;
+    }
+    size_t container_end = (size_t)container_end_u64;
+
+    /* Pass 1: detect matching uncompressed ELF64 slices and compute repacked size */
+    size_t match_count = 0;
+    uint64_t new_fat_size = 0;
+    size_t mpos = (size_t)hdr_size;
+
+    while (mpos + 64U <= container_end) {
+        uint16_t kind = read_u16_le(fb + mpos + 0);
+        uint32_t mhdr_size = read_u32_le(fb + mpos + 4);
+        uint64_t padded_size = read_u64_le(fb + mpos + 8);
+        uint64_t flags = read_u64_le(fb + mpos + 40);
+
+        uint64_t payload_off_u64 = 0;
+        uint64_t next_mpos_u64 = 0;
+        if (mhdr_size < 64U ||
+            !add_u64_checked((uint64_t)mpos, (uint64_t)mhdr_size, &payload_off_u64) ||
+            !add_u64_checked(payload_off_u64, padded_size, &next_mpos_u64) ||
+            next_mpos_u64 > (uint64_t)container_end) {
+            return false;
+        }
+
+        size_t payload_off = (size_t)payload_off_u64;
+        uint64_t out_padded = padded_size;
+
+        if (kind == FATBIN_KIND_ELF_U16 &&
+            (flags & FATBIN_COMPRESSED_MASK_U64) == 0ULL &&
+            padded_size >= 64U &&
+            fb[payload_off + 0] == 0x7fU && fb[payload_off + 1] == 'E' &&
+            fb[payload_off + 2] == 'L' && fb[payload_off + 3] == 'F') {
+            size_t exact_sz = 0;
+            if (compute_elf64_extent(fb + payload_off, (size_t)padded_size, &exact_sz)) {
+                char slice_sha[65];
+                sha256_hex(fb + payload_off, exact_sz, slice_sha);
+                const uint8_t *repl_data = NULL;
+                size_t repl_size = 0;
+                char rel_copy[PATH_MAX];
+                char applied_path[PATH_MAX];
+                if (lookup_and_load_replacement(slice_sha, &repl_data, &repl_size, rel_copy, applied_path)) {
+                    if (is_fatbin_magic(repl_data, repl_size)) {
+                        log_applied_event(applied_path, api_name, slice_sha, rel_copy, exact_sz, repl_size);
+                        *out_fb = repl_data;
+                        *out_fb_size = repl_size;
+                        return true;
+                    }
+                    if (is_elf64_magic(repl_data, repl_size)) {
+                        uint64_t aligned = ((uint64_t)repl_size + 7ULL) & ~7ULL;
+                        out_padded = aligned;
+                        match_count++;
+                    }
+                }
+            }
+        }
+
+        uint64_t member_total = 0;
+        if (!add_u64_checked((uint64_t)mhdr_size, out_padded, &member_total) ||
+            !add_u64_checked(new_fat_size, member_total, &new_fat_size)) {
+            return false;
+        }
+        mpos = (size_t)next_mpos_u64;
+    }
+
+    if (match_count == 0) {
+        return false;
+    }
+
+    /* Include any trailing bytes after the last member inside container_end verbatim */
+    size_t trailing = container_end - mpos;
+    uint64_t total_out_u64 = 0;
+    if (!add_u64_checked(new_fat_size, (uint64_t)trailing, &new_fat_size) ||
+        !add_u64_checked((uint64_t)hdr_size, new_fat_size, &total_out_u64) ||
+        total_out_u64 > MAX_IMAGE_SIZE_U64 ||
+        total_out_u64 > (uint64_t)SIZE_MAX) {
+        return false;
+    }
+
+    size_t total_out = (size_t)total_out_u64;
+    uint8_t *repacked = (uint8_t *)malloc(total_out);
+    if (repacked == NULL) {
+        return false;
+    }
+
+    /* Pass 2: assemble repacked fatbin container */
+    memcpy(repacked, fb, hdr_size);
+    write_u64_le(repacked + 8, new_fat_size);
+
+    size_t dst = (size_t)hdr_size;
+    mpos = (size_t)hdr_size;
+
+    while (mpos + 64U <= container_end) {
+        uint16_t kind = read_u16_le(fb + mpos + 0);
+        uint32_t mhdr_size = read_u32_le(fb + mpos + 4);
+        uint64_t padded_size = read_u64_le(fb + mpos + 8);
+        uint64_t flags = read_u64_le(fb + mpos + 40);
+        size_t payload_off = mpos + (size_t)mhdr_size;
+        size_t next_mpos = payload_off + (size_t)padded_size;
+
+        bool replaced_slice = false;
+        if (kind == FATBIN_KIND_ELF_U16 &&
+            (flags & FATBIN_COMPRESSED_MASK_U64) == 0ULL &&
+            padded_size >= 64U &&
+            fb[payload_off + 0] == 0x7fU && fb[payload_off + 1] == 'E' &&
+            fb[payload_off + 2] == 'L' && fb[payload_off + 3] == 'F') {
+            size_t exact_sz = 0;
+            if (compute_elf64_extent(fb + payload_off, (size_t)padded_size, &exact_sz)) {
+                char slice_sha[65];
+                sha256_hex(fb + payload_off, exact_sz, slice_sha);
+                const uint8_t *repl_data = NULL;
+                size_t repl_size = 0;
+                char rel_copy[PATH_MAX];
+                char applied_path[PATH_MAX];
+                if (lookup_and_load_replacement(slice_sha, &repl_data, &repl_size, rel_copy, applied_path) &&
+                    is_elf64_magic(repl_data, repl_size)) {
+                    size_t aligned = (repl_size + 7U) & ~(size_t)7U;
+                    if ((size_t)mhdr_size > total_out - dst || aligned > total_out - dst - (size_t)mhdr_size) {
+                        free(repacked);
+                        return false;
+                    }
+                    memcpy(repacked + dst, fb + mpos, mhdr_size);
+                    write_u64_le(repacked + dst + 8, (uint64_t)aligned);
+                    write_u32_le(repacked + dst + 16, 0U);
+                    write_u64_le(repacked + dst + 40, flags & ~FATBIN_COMPRESSED_MASK_U64);
+                    write_u64_le(repacked + dst + 56, 0ULL);
+                    dst += (size_t)mhdr_size;
+                    memcpy(repacked + dst, repl_data, repl_size);
+                    if (aligned > repl_size) {
+                        memset(repacked + dst + repl_size, 0, aligned - repl_size);
+                    }
+                    dst += aligned;
+                    log_applied_event(applied_path, api_name, slice_sha, rel_copy, exact_sz, repl_size);
+                    replaced_slice = true;
+                }
+            }
+        }
+
+        if (!replaced_slice) {
+            size_t chunk = (size_t)mhdr_size + (size_t)padded_size;
+            if (chunk > total_out - dst) {
+                free(repacked);
+                return false;
+            }
+            memcpy(repacked + dst, fb + mpos, chunk);
+            dst += chunk;
+        }
+        mpos = next_mpos;
+    }
+
+    if (trailing > 0) {
+        if (trailing > total_out - dst) {
+            free(repacked);
+            return false;
+        }
+        memcpy(repacked + dst, fb + mpos, trailing);
+        dst += trailing;
+    }
+
+    retain_buffer(repacked, dst);
+    *out_fb = repacked;
+    *out_fb_size = dst;
+    return true;
 }
 
 static const void *intercept_image(
     const char *api_name,
     const void *orig_image,
-    sasskit_fatbin_wrapper_t *scratch_wrapper,
+    bool allow_elf_unwrap_from_wrapper,
     bool *out_replaced_with_elf_from_wrapper
 ) {
     if (out_replaced_with_elf_from_wrapper != NULL) {
@@ -1258,20 +1817,33 @@ static const void *intercept_image(
     if (mode == HOOK_MODE_APPLY) {
         const uint8_t *repl_data = NULL;
         size_t repl_size = 0;
-        if (handle_apply(api_name, &info, &repl_data, &repl_size)) {
-            if (info.kind == IMG_FATBIN_WRAPPER && scratch_wrapper != NULL) {
-                if (repl_size >= 16U && read_u32_le(repl_data) == FATBIN_MAGIC_U32) {
-                    memcpy(scratch_wrapper, orig_image, sizeof(*scratch_wrapper));
-                    scratch_wrapper->data = repl_data;
-                    return scratch_wrapper;
+        bool matched = handle_apply(api_name, &info, &repl_data, &repl_size);
+        if (!matched && (info.kind == IMG_FATBIN || info.kind == IMG_FATBIN_WRAPPER)) {
+            matched = try_apply_fatbin_slices(
+                api_name, info.bytes, info.size, &repl_data, &repl_size
+            );
+        }
+        if (matched && repl_data != NULL) {
+            if (info.kind == IMG_FATBIN_WRAPPER) {
+                if (is_fatbin_magic(repl_data, repl_size)) {
+                    const sasskit_fatbin_wrapper_t *w = retain_wrapper(orig_image, repl_data);
+                    if (w != NULL) {
+                        return w;
+                    }
+                    return orig_image;
                 }
-                if (repl_size >= 4U && repl_data[0] == 0x7fU && repl_data[1] == 'E' &&
-                    repl_data[2] == 'L' && repl_data[3] == 'F') {
+                if (allow_elf_unwrap_from_wrapper && is_elf64_magic(repl_data, repl_size)) {
                     if (out_replaced_with_elf_from_wrapper != NULL) {
                         *out_replaced_with_elf_from_wrapper = true;
                     }
                     return repl_data;
                 }
+                if (g_verbose) {
+                    fprintf(stderr,
+                            "[sasskit_hook] apply: api=%s wrapper requires fatbin replacement; passing original\n",
+                            api_name);
+                }
+                return orig_image;
             }
             return repl_data;
         }
@@ -1335,11 +1907,10 @@ static const char *sasskit_handle_file_load(
         full_path[0] = '\0';
         rel_copy[0] = '\0';
         applied_path[0] = '\0';
-        bool verbose = false;
+        bool verbose = g_verbose;
         bool matched = false;
 
         pthread_mutex_lock(&g_mutex);
-        verbose = g_verbose;
         index_entry_t *e = find_index_entry_locked(orig_sha);
         if (e != NULL && !e->load_failed) {
             int n = snprintf(full_path, sizeof(full_path), "%s/%s", g_store_dir, e->rel_path);
@@ -1387,32 +1958,7 @@ static const char *sasskit_handle_file_load(
         }
         memcpy(out_path, full_path, path_len + 1U);
 
-        if (applied_path[0] != '\0') {
-            char line[768];
-            int ln = snprintf(
-                line,
-                sizeof(line),
-                "{\"ts_ns\":%" PRIu64 ",\"pid\":%d,\"api\":\"%s\",\"orig_sha256\":\"%s\","
-                "\"opt_path\":\"%s\",\"orig_size\":%zu,\"opt_size\":%zu}\n",
-                now_ns(),
-                (int)getpid(),
-                api,
-                orig_sha,
-                rel_copy,
-                file_size,
-                repl_size
-            );
-            if (ln > 0 && (size_t)ln < sizeof(line)) {
-                append_jsonl_line(applied_path, line, (size_t)ln);
-            }
-        }
-
-        if (verbose) {
-            fprintf(stderr,
-                    "[sasskit_hook] apply: api=%s orig_sha256=%s -> %s (%zu -> %zu bytes)\n",
-                    api, orig_sha, rel_copy, file_size, repl_size);
-        }
-
+        log_applied_event(applied_path, api, orig_sha, rel_copy, file_size, repl_size);
         return out_path;
     }
 
@@ -1421,101 +1967,156 @@ static const char *sasskit_handle_file_load(
 }
 
 /* =========================================================================
- * Exported CUDA Driver API Hook Entrypoints
+ * Helper Macros for Atomic Self-Guarded Real Function Resolution
  * ========================================================================= */
 
-CUresult cuModuleLoad(CUmodule *module, const char *fname) {
-    pthread_mutex_lock(&g_mutex);
-    if (g_real_cuModuleLoad == NULL) {
-        void *sym = resolve_real_sym_locked("cuModuleLoad");
-        memcpy(&g_real_cuModuleLoad, &sym, sizeof(g_real_cuModuleLoad));
-    }
-    fn_cuModuleLoad_t real_fn = g_real_cuModuleLoad;
-    pthread_mutex_unlock(&g_mutex);
+#define RESOLVE_CUDA_FN_INTO(out_var, slot, fn_type, name, self_fn)            \
+    do {                                                                       \
+        fn_type _f = __atomic_load_n(&(slot), __ATOMIC_ACQUIRE);               \
+        if (__builtin_expect(_f == NULL, 0)) {                                 \
+            void *_self_ptr = NULL;                                            \
+            fn_type _self_typed = (self_fn);                                   \
+            memcpy(&_self_ptr, &_self_typed, sizeof(_self_ptr));               \
+            void *_sym = resolve_real_cuda_sym((name), _self_ptr);             \
+            if (_sym != NULL) {                                                \
+                memcpy(&_f, &_sym, sizeof(_f));                                \
+                if (_f != _self_typed) {                                       \
+                    __atomic_store_n(&(slot), _f, __ATOMIC_RELEASE);           \
+                } else {                                                       \
+                    _f = NULL;                                                 \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+        (out_var) = _f;                                                        \
+    } while (0)
 
-    if (real_fn == NULL) {
+#define RESOLVE_CUDA_FN(slot, fn_type, name, self_fn)                          \
+    RESOLVE_CUDA_FN_INTO(real_fn, slot, fn_type, name, self_fn)
+
+#define RESOLVE_CUDART_FN(slot, fn_type, name, self_fn)                        \
+    do {                                                                       \
+        fn_type _f = __atomic_load_n(&(slot), __ATOMIC_ACQUIRE);               \
+        if (__builtin_expect(_f == NULL, 0)) {                                 \
+            void *_self_ptr = NULL;                                            \
+            fn_type _self_typed = (self_fn);                                   \
+            memcpy(&_self_ptr, &_self_typed, sizeof(_self_ptr));               \
+            void *_sym = resolve_real_cudart_sym((name), _self_ptr);           \
+            if (_sym != NULL) {                                                \
+                memcpy(&_f, &_sym, sizeof(_f));                                \
+                if (_f != _self_typed) {                                       \
+                    __atomic_store_n(&(slot), _f, __ATOMIC_RELEASE);           \
+                } else {                                                       \
+                    _f = NULL;                                                 \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+        real_fn = _f;                                                          \
+    } while (0)
+
+/* =========================================================================
+ * Exported CUDA Driver API Hook Entrypoints (Unversioned)
+ * ========================================================================= */
+
+SASSKIT_EXPORT CUresult cuModuleLoad(CUmodule *module, const char *fname) {
+    fn_cuModuleLoad_t real_fn = NULL;
+    RESOLVE_CUDA_FN(g_real_cuModuleLoad, fn_cuModuleLoad_t, "cuModuleLoad", cuModuleLoad);
+    if (real_fn == NULL || real_fn == cuModuleLoad) {
         return CUDA_ERROR_UNKNOWN;
     }
+    if (g_in_hook > 0) {
+        return real_fn(module, fname);
+    }
 
+    g_in_hook++;
     char repl_path[PATH_MAX];
     const char *effective = sasskit_handle_file_load(
         "cuModuleLoad", fname, repl_path, sizeof(repl_path)
     );
-    return real_fn(module, effective);
+    CUresult rc = real_fn(module, effective);
+    g_in_hook--;
+    return rc;
 }
 
-CUresult cuModuleLoadData(CUmodule *module, const void *image) {
-    pthread_mutex_lock(&g_mutex);
-    if (g_real_cuModuleLoadData == NULL) {
-        void *sym = resolve_real_sym_locked("cuModuleLoadData");
-        memcpy(&g_real_cuModuleLoadData, &sym, sizeof(g_real_cuModuleLoadData));
-    }
-    fn_cuModuleLoadData_t real_fn = g_real_cuModuleLoadData;
-    pthread_mutex_unlock(&g_mutex);
-
-    if (real_fn == NULL) {
+SASSKIT_EXPORT CUresult cuModuleLoadData(CUmodule *module, const void *image) {
+    fn_cuModuleLoadData_t real_fn = NULL;
+    RESOLVE_CUDA_FN(g_real_cuModuleLoadData, fn_cuModuleLoadData_t, "cuModuleLoadData", cuModuleLoadData);
+    if (real_fn == NULL || real_fn == cuModuleLoadData) {
         return CUDA_ERROR_UNKNOWN;
     }
+    if (g_in_hook > 0) {
+        return real_fn(module, image);
+    }
 
-    sasskit_fatbin_wrapper_t wrapper_buf;
-    const void *effective = intercept_image("cuModuleLoadData", image, &wrapper_buf, NULL);
-    return real_fn(module, effective);
+    g_in_hook++;
+    const void *effective = intercept_image("cuModuleLoadData", image, true, NULL);
+    CUresult rc = real_fn(module, effective);
+    g_in_hook--;
+    return rc;
 }
 
-CUresult cuModuleLoadDataEx(
+SASSKIT_EXPORT CUresult cuModuleLoadDataEx(
     CUmodule *module,
     const void *image,
     unsigned int numOptions,
     void *options,
     void **optionValues
 ) {
-    pthread_mutex_lock(&g_mutex);
-    if (g_real_cuModuleLoadDataEx == NULL) {
-        void *sym = resolve_real_sym_locked("cuModuleLoadDataEx");
-        memcpy(&g_real_cuModuleLoadDataEx, &sym, sizeof(g_real_cuModuleLoadDataEx));
-    }
-    fn_cuModuleLoadDataEx_t real_fn = g_real_cuModuleLoadDataEx;
-    pthread_mutex_unlock(&g_mutex);
-
-    if (real_fn == NULL) {
+    fn_cuModuleLoadDataEx_t real_fn = NULL;
+    RESOLVE_CUDA_FN(g_real_cuModuleLoadDataEx, fn_cuModuleLoadDataEx_t, "cuModuleLoadDataEx", cuModuleLoadDataEx);
+    if (real_fn == NULL || real_fn == cuModuleLoadDataEx) {
         return CUDA_ERROR_UNKNOWN;
     }
+    if (g_in_hook > 0) {
+        return real_fn(module, image, numOptions, options, optionValues);
+    }
 
-    sasskit_fatbin_wrapper_t wrapper_buf;
-    const void *effective = intercept_image("cuModuleLoadDataEx", image, &wrapper_buf, NULL);
-    return real_fn(module, effective, numOptions, options, optionValues);
+    g_in_hook++;
+    const void *effective = intercept_image("cuModuleLoadDataEx", image, true, NULL);
+    CUresult rc = real_fn(module, effective, numOptions, options, optionValues);
+    g_in_hook--;
+    return rc;
 }
 
-CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin) {
-    pthread_mutex_lock(&g_mutex);
-    if (g_real_cuModuleLoadFatBinary == NULL) {
-        void *sym = resolve_real_sym_locked("cuModuleLoadFatBinary");
-        memcpy(&g_real_cuModuleLoadFatBinary, &sym, sizeof(g_real_cuModuleLoadFatBinary));
-    }
-    if (g_real_cuModuleLoadData == NULL) {
-        void *sym = resolve_real_sym_locked("cuModuleLoadData");
-        memcpy(&g_real_cuModuleLoadData, &sym, sizeof(g_real_cuModuleLoadData));
-    }
-    fn_cuModuleLoadFatBinary_t real_fat_fn = g_real_cuModuleLoadFatBinary;
-    fn_cuModuleLoadData_t real_data_fn = g_real_cuModuleLoadData;
-    pthread_mutex_unlock(&g_mutex);
-
-    if (real_fat_fn == NULL) {
+SASSKIT_EXPORT CUresult cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin) {
+    fn_cuModuleLoadFatBinary_t real_fn = NULL;
+    RESOLVE_CUDA_FN(
+        g_real_cuModuleLoadFatBinary,
+        fn_cuModuleLoadFatBinary_t,
+        "cuModuleLoadFatBinary",
+        cuModuleLoadFatBinary
+    );
+    if (real_fn == NULL || real_fn == cuModuleLoadFatBinary) {
         return CUDA_ERROR_UNKNOWN;
     }
+    if (g_in_hook > 0) {
+        return real_fn(module, fatCubin);
+    }
 
-    sasskit_fatbin_wrapper_t wrapper_buf;
+    fn_cuModuleLoadData_t real_data_fn = NULL;
+    RESOLVE_CUDA_FN_INTO(
+        real_data_fn,
+        g_real_cuModuleLoadData,
+        fn_cuModuleLoadData_t,
+        "cuModuleLoadData",
+        cuModuleLoadData
+    );
+
+    g_in_hook++;
     bool use_load_data = false;
     const void *effective = intercept_image(
-        "cuModuleLoadFatBinary", fatCubin, &wrapper_buf, &use_load_data
+        "cuModuleLoadFatBinary", fatCubin, true, &use_load_data
     );
-    if (use_load_data && real_data_fn != NULL) {
-        return real_data_fn(module, effective);
+    CUresult rc;
+    if (use_load_data && real_data_fn != NULL && real_data_fn != cuModuleLoadData) {
+        rc = real_data_fn(module, effective);
+    } else {
+        rc = real_fn(module, effective);
     }
-    return real_fat_fn(module, effective);
+    g_in_hook--;
+    return rc;
 }
 
-CUresult cuLibraryLoadData(
+SASSKIT_EXPORT CUresult cuLibraryLoadData(
     void *library,
     const void *code,
     void *jitOptions,
@@ -1525,21 +2126,21 @@ CUresult cuLibraryLoadData(
     void **libraryOptionValues,
     unsigned int numLibraryOptions
 ) {
-    pthread_mutex_lock(&g_mutex);
-    if (g_real_cuLibraryLoadData == NULL) {
-        void *sym = resolve_real_sym_locked("cuLibraryLoadData");
-        memcpy(&g_real_cuLibraryLoadData, &sym, sizeof(g_real_cuLibraryLoadData));
-    }
-    fn_cuLibraryLoadData_t real_fn = g_real_cuLibraryLoadData;
-    pthread_mutex_unlock(&g_mutex);
-
-    if (real_fn == NULL) {
+    fn_cuLibraryLoadData_t real_fn = NULL;
+    RESOLVE_CUDA_FN(g_real_cuLibraryLoadData, fn_cuLibraryLoadData_t, "cuLibraryLoadData", cuLibraryLoadData);
+    if (real_fn == NULL || real_fn == cuLibraryLoadData) {
         return CUDA_ERROR_UNKNOWN;
     }
+    if (g_in_hook > 0) {
+        return real_fn(
+            library, code, jitOptions, jitOptionsValues, numJitOptions,
+            libraryOptions, libraryOptionValues, numLibraryOptions
+        );
+    }
 
-    sasskit_fatbin_wrapper_t wrapper_buf;
-    const void *effective = intercept_image("cuLibraryLoadData", code, &wrapper_buf, NULL);
-    return real_fn(
+    g_in_hook++;
+    const void *effective = intercept_image("cuLibraryLoadData", code, true, NULL);
+    CUresult rc = real_fn(
         library,
         effective,
         jitOptions,
@@ -1549,9 +2150,11 @@ CUresult cuLibraryLoadData(
         libraryOptionValues,
         numLibraryOptions
     );
+    g_in_hook--;
+    return rc;
 }
 
-CUresult cuLibraryLoadFromFile(
+SASSKIT_EXPORT CUresult cuLibraryLoadFromFile(
     void **library,
     const char *fileName,
     void *jitOptions,
@@ -1561,23 +2164,29 @@ CUresult cuLibraryLoadFromFile(
     void **libraryOptionValues,
     unsigned int numLibraryOptions
 ) {
-    pthread_mutex_lock(&g_mutex);
-    if (g_real_cuLibraryLoadFromFile == NULL) {
-        void *sym = resolve_real_sym_locked("cuLibraryLoadFromFile");
-        memcpy(&g_real_cuLibraryLoadFromFile, &sym, sizeof(g_real_cuLibraryLoadFromFile));
-    }
-    fn_cuLibraryLoadFromFile_t real_fn = g_real_cuLibraryLoadFromFile;
-    pthread_mutex_unlock(&g_mutex);
-
-    if (real_fn == NULL) {
+    fn_cuLibraryLoadFromFile_t real_fn = NULL;
+    RESOLVE_CUDA_FN(
+        g_real_cuLibraryLoadFromFile,
+        fn_cuLibraryLoadFromFile_t,
+        "cuLibraryLoadFromFile",
+        cuLibraryLoadFromFile
+    );
+    if (real_fn == NULL || real_fn == cuLibraryLoadFromFile) {
         return CUDA_ERROR_UNKNOWN;
     }
+    if (g_in_hook > 0) {
+        return real_fn(
+            library, fileName, jitOptions, jitOptionsValues, numJitOptions,
+            libraryOptions, libraryOptionValues, numLibraryOptions
+        );
+    }
 
+    g_in_hook++;
     char repl_path[PATH_MAX];
     const char *effective = sasskit_handle_file_load(
         "cuLibraryLoadFromFile", fileName, repl_path, sizeof(repl_path)
     );
-    return real_fn(
+    CUresult rc = real_fn(
         library,
         effective,
         jitOptions,
@@ -1587,7 +2196,56 @@ CUresult cuLibraryLoadFromFile(
         libraryOptionValues,
         numLibraryOptions
     );
+    g_in_hook--;
+    return rc;
 }
+
+SASSKIT_EXPORT CUresult cuLinkComplete(
+    CUlinkState state,
+    void **cubinOut,
+    size_t *sizeOut
+) {
+    fn_cuLinkComplete_t real_fn = NULL;
+    RESOLVE_CUDA_FN(g_real_cuLinkComplete, fn_cuLinkComplete_t, "cuLinkComplete", cuLinkComplete);
+    if (real_fn == NULL || real_fn == cuLinkComplete) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    if (g_in_hook > 0) {
+        return real_fn(state, cubinOut, sizeOut);
+    }
+
+    g_in_hook++;
+    CUresult rc = real_fn(state, cubinOut, sizeOut);
+    if (rc == CUDA_SUCCESS && cubinOut != NULL && *cubinOut != NULL) {
+        hook_mode_t mode = get_hook_mode();
+        if (mode != HOOK_MODE_OFF) {
+            size_t known_sz = (sizeOut != NULL) ? *sizeOut : 0U;
+            image_info_t info;
+            if (inspect_runtime_image_sized(*cubinOut, known_sz, &info)) {
+                if (mode == HOOK_MODE_RECORD) {
+                    handle_record("cuLinkComplete", &info);
+                } else if (mode == HOOK_MODE_APPLY) {
+                    const uint8_t *repl_data = NULL;
+                    size_t repl_size = 0;
+                    if (handle_apply("cuLinkComplete", &info, &repl_data, &repl_size) &&
+                        repl_data != NULL) {
+                        /* repl_data lives in g_entries[i].cached_data for process lifetime */
+                        *cubinOut = (void *)(uintptr_t)repl_data;
+                        if (sizeOut != NULL) {
+                            *sizeOut = repl_size;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g_in_hook--;
+    return rc;
+}
+
+/* =========================================================================
+ * Symbol Override Dispatch for cuGetProcAddress* / cudaGetDriverEntryPoint* / dlsym
+ * ========================================================================= */
 
 static void maybe_override_proc_address(const char *symbol, void **pfn) {
     if (symbol == NULL || pfn == NULL || *pfn == NULL) {
@@ -1611,223 +2269,514 @@ static void maybe_override_proc_address(const char *symbol, void **pfn) {
     } else if (strcmp(symbol, "cuLibraryLoadFromFile") == 0) {
         fn_cuLibraryLoadFromFile_t fn = cuLibraryLoadFromFile;
         memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "cuLinkComplete") == 0) {
+        fn_cuLinkComplete_t fn = cuLinkComplete;
+        memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "cuGetProcAddress") == 0) {
+        fn_cuGetProcAddress_t fn = cuGetProcAddress;
+        memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "cuGetProcAddress_v2") == 0) {
+        fn_cuGetProcAddress_v2_t fn = cuGetProcAddress_v2;
+        memcpy(pfn, &fn, sizeof(*pfn));
     }
 }
 
-CUresult cuGetProcAddress(
+SASSKIT_EXPORT CUresult cuGetProcAddress(
     const char *symbol,
     void **pfn,
     int cudaVersion,
     uint64_t flags
 ) {
-    pthread_mutex_lock(&g_mutex);
-    if (g_real_cuGetProcAddress == NULL) {
-        void *sym = resolve_real_sym_locked("cuGetProcAddress");
-        memcpy(&g_real_cuGetProcAddress, &sym, sizeof(g_real_cuGetProcAddress));
-    }
-    fn_cuGetProcAddress_t real_fn = g_real_cuGetProcAddress;
-    pthread_mutex_unlock(&g_mutex);
-
-    if (real_fn == NULL) {
+    fn_cuGetProcAddress_t real_fn = NULL;
+    RESOLVE_CUDA_FN(g_real_cuGetProcAddress, fn_cuGetProcAddress_t, "cuGetProcAddress", cuGetProcAddress);
+    if (real_fn == NULL || real_fn == cuGetProcAddress) {
         return CUDA_ERROR_UNKNOWN;
     }
+    if (g_in_hook > 0) {
+        return real_fn(symbol, pfn, cudaVersion, flags);
+    }
 
+    g_in_hook++;
     CUresult rc = real_fn(symbol, pfn, cudaVersion, flags);
+    g_in_hook--;
     if (rc == CUDA_SUCCESS) {
         maybe_override_proc_address(symbol, pfn);
     }
     return rc;
 }
 
-CUresult cuGetProcAddress_v2(
+SASSKIT_EXPORT CUresult cuGetProcAddress_v2(
     const char *symbol,
     void **pfn,
     int cudaVersion,
     uint64_t flags,
     int *symbolStatus
 ) {
-    pthread_mutex_lock(&g_mutex);
-    if (g_real_cuGetProcAddress_v2 == NULL) {
-        void *sym = resolve_real_sym_locked("cuGetProcAddress_v2");
-        memcpy(&g_real_cuGetProcAddress_v2, &sym, sizeof(g_real_cuGetProcAddress_v2));
-    }
-    fn_cuGetProcAddress_v2_t real_fn = g_real_cuGetProcAddress_v2;
-    pthread_mutex_unlock(&g_mutex);
-
-    if (real_fn == NULL) {
+    fn_cuGetProcAddress_v2_t real_fn = NULL;
+    RESOLVE_CUDA_FN(
+        g_real_cuGetProcAddress_v2,
+        fn_cuGetProcAddress_v2_t,
+        "cuGetProcAddress_v2",
+        cuGetProcAddress_v2
+    );
+    if (real_fn == NULL || real_fn == cuGetProcAddress_v2) {
         return CUDA_ERROR_UNKNOWN;
     }
+    if (g_in_hook > 0) {
+        return real_fn(symbol, pfn, cudaVersion, flags, symbolStatus);
+    }
 
+    g_in_hook++;
     CUresult rc = real_fn(symbol, pfn, cudaVersion, flags, symbolStatus);
+    g_in_hook--;
     if (rc == CUDA_SUCCESS) {
         maybe_override_proc_address(symbol, pfn);
     }
     return rc;
 }
 
-int cudaGetDriverEntryPoint(
+/* =========================================================================
+ * CUDART API Hook Implementations + Multi-Versioned Exports
+ * (@@libcudart.so.13 default, @libcudart.so.12, @libcudart.so.11.0)
+ * ========================================================================= */
+
+static int sasskit_cudaGetDriverEntryPoint_impl(
     const char *symbol,
     void **funcPtr,
     unsigned long long flags,
     int *driverStatus
 ) {
-    pthread_mutex_lock(&g_mutex);
-    if (g_real_cudaGetDriverEntryPoint == NULL) {
-        void *sym = resolve_real_cudart_sym_locked("cudaGetDriverEntryPoint");
-        memcpy(&g_real_cudaGetDriverEntryPoint, &sym, sizeof(g_real_cudaGetDriverEntryPoint));
-    }
-    fn_cudaGetDriverEntryPoint_t real_fn = g_real_cudaGetDriverEntryPoint;
-    pthread_mutex_unlock(&g_mutex);
-
-    if (real_fn == NULL) {
+    fn_cudaGetDriverEntryPoint_t real_fn = NULL;
+    RESOLVE_CUDART_FN(
+        g_real_cudaGetDriverEntryPoint,
+        fn_cudaGetDriverEntryPoint_t,
+        "cudaGetDriverEntryPoint",
+        sasskit_cudaGetDriverEntryPoint_impl
+    );
+    if (real_fn == NULL || real_fn == sasskit_cudaGetDriverEntryPoint_impl) {
         return CUDA_ERROR_UNKNOWN;
     }
+    if (g_in_hook > 0) {
+        return real_fn(symbol, funcPtr, flags, driverStatus);
+    }
 
+    g_in_hook++;
     int rc = real_fn(symbol, funcPtr, flags, driverStatus);
+    g_in_hook--;
     if (rc == 0) {
         maybe_override_proc_address(symbol, funcPtr);
     }
     return rc;
 }
+SASSKIT_EXPORT_CUDART_VERSIONS(
+    cudaGetDriverEntryPoint,
+    sasskit_cudaGetDriverEntryPoint_impl,
+    int,
+    (const char *symbol, void **funcPtr, unsigned long long flags, int *driverStatus)
+);
 
-int cudaGetDriverEntryPoint_ptsz(
+static int sasskit_cudaGetDriverEntryPoint_ptsz_impl(
     const char *symbol,
     void **funcPtr,
     unsigned long long flags,
     int *driverStatus
 ) {
-    pthread_mutex_lock(&g_mutex);
-    if (g_real_cudaGetDriverEntryPoint_ptsz == NULL) {
-        void *sym = resolve_real_cudart_sym_locked("cudaGetDriverEntryPoint_ptsz");
-        memcpy(
-            &g_real_cudaGetDriverEntryPoint_ptsz,
-            &sym,
-            sizeof(g_real_cudaGetDriverEntryPoint_ptsz)
-        );
-    }
-    fn_cudaGetDriverEntryPoint_t real_fn = g_real_cudaGetDriverEntryPoint_ptsz;
-    pthread_mutex_unlock(&g_mutex);
-
-    if (real_fn == NULL) {
+    fn_cudaGetDriverEntryPoint_t real_fn = NULL;
+    RESOLVE_CUDART_FN(
+        g_real_cudaGetDriverEntryPoint_ptsz,
+        fn_cudaGetDriverEntryPoint_t,
+        "cudaGetDriverEntryPoint_ptsz",
+        sasskit_cudaGetDriverEntryPoint_ptsz_impl
+    );
+    if (real_fn == NULL || real_fn == sasskit_cudaGetDriverEntryPoint_ptsz_impl) {
         return CUDA_ERROR_UNKNOWN;
     }
+    if (g_in_hook > 0) {
+        return real_fn(symbol, funcPtr, flags, driverStatus);
+    }
 
+    g_in_hook++;
     int rc = real_fn(symbol, funcPtr, flags, driverStatus);
+    g_in_hook--;
     if (rc == 0) {
         maybe_override_proc_address(symbol, funcPtr);
     }
     return rc;
 }
+SASSKIT_EXPORT_CUDART_VERSIONS(
+    cudaGetDriverEntryPoint_ptsz,
+    sasskit_cudaGetDriverEntryPoint_ptsz_impl,
+    int,
+    (const char *symbol, void **funcPtr, unsigned long long flags, int *driverStatus)
+);
 
-int cudaGetDriverEntryPointByVersion(
+static int sasskit_cudaGetDriverEntryPointByVersion_impl(
     const char *symbol,
     void **funcPtr,
     unsigned int cudaVersion,
     unsigned long long flags,
     int *driverStatus
 ) {
-    pthread_mutex_lock(&g_mutex);
-    if (g_real_cudaGetDriverEntryPointByVersion == NULL) {
-        void *sym = resolve_real_cudart_sym_locked("cudaGetDriverEntryPointByVersion");
-        memcpy(
-            &g_real_cudaGetDriverEntryPointByVersion,
-            &sym,
-            sizeof(g_real_cudaGetDriverEntryPointByVersion)
-        );
-    }
-    fn_cudaGetDriverEntryPointByVersion_t real_fn = g_real_cudaGetDriverEntryPointByVersion;
-    pthread_mutex_unlock(&g_mutex);
-
-    if (real_fn == NULL) {
+    fn_cudaGetDriverEntryPointByVersion_t real_fn = NULL;
+    RESOLVE_CUDART_FN(
+        g_real_cudaGetDriverEntryPointByVersion,
+        fn_cudaGetDriverEntryPointByVersion_t,
+        "cudaGetDriverEntryPointByVersion",
+        sasskit_cudaGetDriverEntryPointByVersion_impl
+    );
+    if (real_fn == NULL || real_fn == sasskit_cudaGetDriverEntryPointByVersion_impl) {
         return CUDA_ERROR_UNKNOWN;
     }
+    if (g_in_hook > 0) {
+        return real_fn(symbol, funcPtr, cudaVersion, flags, driverStatus);
+    }
 
+    g_in_hook++;
     int rc = real_fn(symbol, funcPtr, cudaVersion, flags, driverStatus);
+    g_in_hook--;
     if (rc == 0) {
         maybe_override_proc_address(symbol, funcPtr);
     }
     return rc;
 }
+SASSKIT_EXPORT_CUDART_VERSIONS(
+    cudaGetDriverEntryPointByVersion,
+    sasskit_cudaGetDriverEntryPointByVersion_impl,
+    int,
+    (const char *symbol, void **funcPtr, unsigned int cudaVersion, unsigned long long flags, int *driverStatus)
+);
 
-int cudaGetDriverEntryPointByVersion_ptsz(
+static int sasskit_cudaGetDriverEntryPointByVersion_ptsz_impl(
     const char *symbol,
     void **funcPtr,
     unsigned int cudaVersion,
     unsigned long long flags,
     int *driverStatus
 ) {
-    pthread_mutex_lock(&g_mutex);
-    if (g_real_cudaGetDriverEntryPointByVersion_ptsz == NULL) {
-        void *sym = resolve_real_cudart_sym_locked("cudaGetDriverEntryPointByVersion_ptsz");
-        memcpy(
-            &g_real_cudaGetDriverEntryPointByVersion_ptsz,
-            &sym,
-            sizeof(g_real_cudaGetDriverEntryPointByVersion_ptsz)
-        );
-    }
-    fn_cudaGetDriverEntryPointByVersion_t real_fn = g_real_cudaGetDriverEntryPointByVersion_ptsz;
-    pthread_mutex_unlock(&g_mutex);
-
-    if (real_fn == NULL) {
+    fn_cudaGetDriverEntryPointByVersion_t real_fn = NULL;
+    RESOLVE_CUDART_FN(
+        g_real_cudaGetDriverEntryPointByVersion_ptsz,
+        fn_cudaGetDriverEntryPointByVersion_t,
+        "cudaGetDriverEntryPointByVersion_ptsz",
+        sasskit_cudaGetDriverEntryPointByVersion_ptsz_impl
+    );
+    if (real_fn == NULL || real_fn == sasskit_cudaGetDriverEntryPointByVersion_ptsz_impl) {
         return CUDA_ERROR_UNKNOWN;
     }
+    if (g_in_hook > 0) {
+        return real_fn(symbol, funcPtr, cudaVersion, flags, driverStatus);
+    }
 
+    g_in_hook++;
     int rc = real_fn(symbol, funcPtr, cudaVersion, flags, driverStatus);
+    g_in_hook--;
     if (rc == 0) {
         maybe_override_proc_address(symbol, funcPtr);
     }
     return rc;
 }
+SASSKIT_EXPORT_CUDART_VERSIONS(
+    cudaGetDriverEntryPointByVersion_ptsz,
+    sasskit_cudaGetDriverEntryPointByVersion_ptsz_impl,
+    int,
+    (const char *symbol, void **funcPtr, unsigned int cudaVersion, unsigned long long flags, int *driverStatus)
+);
 
-/* Intercept dlsym(dlopen("libcuda.so.1"), "cuModuleLoad*") used by PyTorch 2.x
- * StaticCudaLauncher (torch.compile / Inductor), libcaffe2_nvrtc, ctypes, and Triton. */
-void *dlsym(void *handle, const char *symbol) {
-    fn_dlsym_t real_dlsym = get_real_dlsym();
-    if (real_dlsym == NULL) {
+static cudaError_t sasskit_cudaLibraryLoadData_impl(
+    cudaLibrary_t *library,
+    const void *code,
+    void *jitOptions,
+    void **jitOptionsValues,
+    unsigned int numJitOptions,
+    void *libraryOptions,
+    void **libraryOptionValues,
+    unsigned int numLibraryOptions
+) {
+    fn_cudaLibraryLoadData_t real_fn = NULL;
+    RESOLVE_CUDART_FN(
+        g_real_cudaLibraryLoadData,
+        fn_cudaLibraryLoadData_t,
+        "cudaLibraryLoadData",
+        sasskit_cudaLibraryLoadData_impl
+    );
+    if (real_fn == NULL || real_fn == sasskit_cudaLibraryLoadData_impl) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    if (g_in_hook > 0) {
+        return real_fn(
+            library, code, jitOptions, jitOptionsValues, numJitOptions,
+            libraryOptions, libraryOptionValues, numLibraryOptions
+        );
+    }
+
+    g_in_hook++;
+    const void *effective = intercept_image("cudaLibraryLoadData", code, true, NULL);
+    cudaError_t rc = real_fn(
+        library,
+        effective,
+        jitOptions,
+        jitOptionsValues,
+        numJitOptions,
+        libraryOptions,
+        libraryOptionValues,
+        numLibraryOptions
+    );
+    g_in_hook--;
+    return rc;
+}
+SASSKIT_EXPORT_CUDART_VERSIONS(
+    cudaLibraryLoadData,
+    sasskit_cudaLibraryLoadData_impl,
+    cudaError_t,
+    (
+        cudaLibrary_t *library,
+        const void *code,
+        void *jitOptions,
+        void **jitOptionsValues,
+        unsigned int numJitOptions,
+        void *libraryOptions,
+        void **libraryOptionValues,
+        unsigned int numLibraryOptions
+    )
+);
+
+static cudaError_t sasskit_cudaLibraryLoadFromFile_impl(
+    cudaLibrary_t *library,
+    const char *fileName,
+    void *jitOptions,
+    void **jitOptionsValues,
+    unsigned int numJitOptions,
+    void *libraryOptions,
+    void **libraryOptionValues,
+    unsigned int numLibraryOptions
+) {
+    fn_cudaLibraryLoadFromFile_t real_fn = NULL;
+    RESOLVE_CUDART_FN(
+        g_real_cudaLibraryLoadFromFile,
+        fn_cudaLibraryLoadFromFile_t,
+        "cudaLibraryLoadFromFile",
+        sasskit_cudaLibraryLoadFromFile_impl
+    );
+    if (real_fn == NULL || real_fn == sasskit_cudaLibraryLoadFromFile_impl) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    if (g_in_hook > 0) {
+        return real_fn(
+            library, fileName, jitOptions, jitOptionsValues, numJitOptions,
+            libraryOptions, libraryOptionValues, numLibraryOptions
+        );
+    }
+
+    g_in_hook++;
+    char repl_path[PATH_MAX];
+    const char *effective = sasskit_handle_file_load(
+        "cudaLibraryLoadFromFile", fileName, repl_path, sizeof(repl_path)
+    );
+    cudaError_t rc = real_fn(
+        library,
+        effective,
+        jitOptions,
+        jitOptionsValues,
+        numJitOptions,
+        libraryOptions,
+        libraryOptionValues,
+        numLibraryOptions
+    );
+    g_in_hook--;
+    return rc;
+}
+SASSKIT_EXPORT_CUDART_VERSIONS(
+    cudaLibraryLoadFromFile,
+    sasskit_cudaLibraryLoadFromFile_impl,
+    cudaError_t,
+    (
+        cudaLibrary_t *library,
+        const char *fileName,
+        void *jitOptions,
+        void **jitOptionsValues,
+        unsigned int numJitOptions,
+        void *libraryOptions,
+        void **libraryOptionValues,
+        unsigned int numLibraryOptions
+    )
+);
+
+static void **sasskit_cudaRegisterFatBinary_impl(void *fatCubin) {
+    fn_cudaRegisterFatBinary_t real_fn = NULL;
+    RESOLVE_CUDART_FN(
+        g_real_cudaRegisterFatBinary,
+        fn_cudaRegisterFatBinary_t,
+        "__cudaRegisterFatBinary",
+        sasskit_cudaRegisterFatBinary_impl
+    );
+    if (real_fn == NULL || real_fn == sasskit_cudaRegisterFatBinary_impl) {
         return NULL;
     }
-    void *sym = real_dlsym(handle, symbol);
-    if (sym == NULL || handle == RTLD_NEXT) {
-        return sym;
+    if (g_in_hook > 0) {
+        return real_fn(fatCubin);
     }
-    /* Fast first-character reject so non-CUDA dlsym lookups pay ~1 ns. */
-    if (symbol[0] != 'c' || symbol[1] != 'u') {
-        return sym;
+
+    g_in_hook++;
+    /* Never unwrap a __fatBinC_Wrapper_t into raw ELF64 for __cudaRegisterFatBinary */
+    const void *effective = intercept_image("cudaRegisterFatBinary", fatCubin, false, NULL);
+    void **handle = real_fn((void *)(uintptr_t)effective);
+    g_in_hook--;
+    return handle;
+}
+SASSKIT_EXPORT_CUDART_VERSIONS(
+    __cudaRegisterFatBinary,
+    sasskit_cudaRegisterFatBinary_impl,
+    void **,
+    (void *fatCubin)
+);
+
+static void sasskit_cudaRegisterFatBinaryEnd_impl(void **fatCubinHandle) {
+    fn_cudaRegisterFatBinaryEnd_t real_fn = NULL;
+    RESOLVE_CUDART_FN(
+        g_real_cudaRegisterFatBinaryEnd,
+        fn_cudaRegisterFatBinaryEnd_t,
+        "__cudaRegisterFatBinaryEnd",
+        sasskit_cudaRegisterFatBinaryEnd_impl
+    );
+    if (real_fn == NULL || real_fn == sasskit_cudaRegisterFatBinaryEnd_impl) {
+        return;
     }
-    void *out = sym;
-    maybe_override_proc_address(symbol, &out);
-    if (out != sym) {
-        return out;
+    if (g_in_hook > 0) {
+        real_fn(fatCubinHandle);
+        return;
     }
-    if (strcmp(symbol, "cuGetProcAddress") == 0) {
-        fn_cuGetProcAddress_t fn = cuGetProcAddress;
-        memcpy(&out, &fn, sizeof(out));
-        return out;
+
+    g_in_hook++;
+    ensure_initialized();
+    real_fn(fatCubinHandle);
+    g_in_hook--;
+}
+SASSKIT_EXPORT_CUDART_VERSIONS(
+    __cudaRegisterFatBinaryEnd,
+    sasskit_cudaRegisterFatBinaryEnd_impl,
+    void,
+    (void **fatCubinHandle)
+);
+
+static void sasskit_cudaRegisterFunction_impl(
+    void **fatCubinHandle,
+    const char *hostFun,
+    char *deviceFun,
+    const char *deviceName,
+    int thread_limit,
+    void *tid,
+    void *bid,
+    void *bDim,
+    void *gDim,
+    int *wSize
+) {
+    fn_cudaRegisterFunction_t real_fn = NULL;
+    RESOLVE_CUDART_FN(
+        g_real_cudaRegisterFunction,
+        fn_cudaRegisterFunction_t,
+        "__cudaRegisterFunction",
+        sasskit_cudaRegisterFunction_impl
+    );
+    if (real_fn == NULL || real_fn == sasskit_cudaRegisterFunction_impl) {
+        return;
     }
-    if (strcmp(symbol, "cuGetProcAddress_v2") == 0) {
-        fn_cuGetProcAddress_v2_t fn = cuGetProcAddress_v2;
-        memcpy(&out, &fn, sizeof(out));
-        return out;
+    if (g_in_hook > 0) {
+        real_fn(fatCubinHandle, hostFun, deviceFun, deviceName, thread_limit, tid, bid, bDim, gDim, wSize);
+        return;
+    }
+
+    g_in_hook++;
+    ensure_initialized();
+    real_fn(fatCubinHandle, hostFun, deviceFun, deviceName, thread_limit, tid, bid, bDim, gDim, wSize);
+    g_in_hook--;
+}
+SASSKIT_EXPORT_CUDART_VERSIONS(
+    __cudaRegisterFunction,
+    sasskit_cudaRegisterFunction_impl,
+    void,
+    (
+        void **fatCubinHandle,
+        const char *hostFun,
+        char *deviceFun,
+        const char *deviceName,
+        int thread_limit,
+        void *tid,
+        void *bid,
+        void *bDim,
+        void *gDim,
+        int *wSize
+    )
+);
+
+/* =========================================================================
+ * Exported dlsym Interposition (Fast-Path Filtered, Re-entrancy Guarded)
+ * ========================================================================= */
+
+static void maybe_override_dlsym_symbol(const char *symbol, void **pfn) {
+    void *before = *pfn;
+    maybe_override_proc_address(symbol, pfn);
+    if (*pfn != before) {
+        return;
     }
     if (strcmp(symbol, "cudaGetDriverEntryPoint") == 0) {
-        fn_cudaGetDriverEntryPoint_t fn = cudaGetDriverEntryPoint;
-        memcpy(&out, &fn, sizeof(out));
-        return out;
+        fn_cudaGetDriverEntryPoint_t fn = sasskit_cudaGetDriverEntryPoint_impl;
+        memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "cudaGetDriverEntryPoint_ptsz") == 0) {
+        fn_cudaGetDriverEntryPoint_t fn = sasskit_cudaGetDriverEntryPoint_ptsz_impl;
+        memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "cudaGetDriverEntryPointByVersion") == 0) {
+        fn_cudaGetDriverEntryPointByVersion_t fn = sasskit_cudaGetDriverEntryPointByVersion_impl;
+        memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "cudaGetDriverEntryPointByVersion_ptsz") == 0) {
+        fn_cudaGetDriverEntryPointByVersion_t fn = sasskit_cudaGetDriverEntryPointByVersion_ptsz_impl;
+        memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "cudaLibraryLoadData") == 0) {
+        fn_cudaLibraryLoadData_t fn = sasskit_cudaLibraryLoadData_impl;
+        memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "cudaLibraryLoadFromFile") == 0) {
+        fn_cudaLibraryLoadFromFile_t fn = sasskit_cudaLibraryLoadFromFile_impl;
+        memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "__cudaRegisterFatBinary") == 0) {
+        fn_cudaRegisterFatBinary_t fn = sasskit_cudaRegisterFatBinary_impl;
+        memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "__cudaRegisterFatBinaryEnd") == 0) {
+        fn_cudaRegisterFatBinaryEnd_t fn = sasskit_cudaRegisterFatBinaryEnd_impl;
+        memcpy(pfn, &fn, sizeof(*pfn));
+    } else if (strcmp(symbol, "__cudaRegisterFunction") == 0) {
+        fn_cudaRegisterFunction_t fn = sasskit_cudaRegisterFunction_impl;
+        memcpy(pfn, &fn, sizeof(*pfn));
     }
-    if (strcmp(symbol, "cudaGetDriverEntryPoint_ptsz") == 0) {
-        fn_cudaGetDriverEntryPoint_t fn = cudaGetDriverEntryPoint_ptsz;
-        memcpy(&out, &fn, sizeof(out));
-        return out;
+}
+
+/* Intercept dlsym(dlopen("libcuda.so.1" / "libcudart.so.*"), ...) used by
+ * PyTorch 2.x StaticCudaLauncher (torch.compile / Inductor), quack / CuTe-DSL,
+ * libcaffe2_nvrtc, cuBLASLt, cuDNN, ctypes, and Triton. */
+SASSKIT_EXPORT void *dlsym(void *handle, const char *symbol) {
+    fn_dlsym_t real_dlsym = get_real_dlsym();
+    if (__builtin_expect(real_dlsym == NULL, 0)) {
+        return NULL;
     }
-    if (strcmp(symbol, "cudaGetDriverEntryPointByVersion") == 0) {
-        fn_cudaGetDriverEntryPointByVersion_t fn = cudaGetDriverEntryPointByVersion;
-        memcpy(&out, &fn, sizeof(out));
-        return out;
+    /* Immediate bypass for recursive calls inside hook/dlopen and RTLD_NEXT lookups. */
+    if (__builtin_expect(g_in_hook > 0 || handle == RTLD_NEXT, 0)) {
+        return real_dlsym(handle, symbol);
     }
-    if (strcmp(symbol, "cudaGetDriverEntryPointByVersion_ptsz") == 0) {
-        fn_cudaGetDriverEntryPointByVersion_t fn = cudaGetDriverEntryPointByVersion_ptsz;
-        memcpy(&out, &fn, sizeof(out));
-        return out;
+    /* Ultra-fast prefix filter (~1 ns, zero mutex): reject non-CUDA symbols immediately. */
+    unsigned char c0 = (unsigned char)symbol[0];
+    if (__builtin_expect(
+            !((c0 == 'c' && symbol[1] == 'u') ||
+              (c0 == '_' && symbol[1] == '_' && symbol[2] == 'c')),
+            1)) {
+        return real_dlsym(handle, symbol);
     }
-    return sym;
+
+    g_in_hook++;
+    void *sym = real_dlsym(handle, symbol);
+    g_in_hook--;
+    if (sym == NULL) {
+        return NULL;
+    }
+
+    void *out = sym;
+    maybe_override_dlsym_symbol(symbol, &out);
+    return out;
 }

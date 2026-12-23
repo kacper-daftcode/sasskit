@@ -434,12 +434,17 @@ def test_gate1_funnel_and_pipeline_reject_s103_013_tcgen05_regressions() -> None
     g_cubin, _ = bridge.asm_standalone(clean_guard_seed, arch="sm_103a")
     g_funnel = CertificationFunnel(bridge, g_cubin, clean_guard_seed, "rd9_guard_gate1", "sm_103a")
 
-    # S09:- violates Tier-5 @UP0 10c floor -> rejected fail-closed by S103-013 in Gate 1!
+    # S09:- violates Tier-5 @UP0 10c floor -> rejected fail-closed in Gate 1!
+    # With dep_latency_sm103a.json auto-loaded in cubit.legality_report, legality_diff catches
+    # the raw UP0 distance 9 < 10 violation first, and S103-013 also catches it as defense-in-depth.
     bad_guard = clean_guard_seed.replace("[B------:R-:W-:-:S10]", "[B------:R-:W-:-:S09]")
     cert_bg, _ = g_funnel.evaluate_cpu_gates(bad_guard, candidate_id="bad_guard_s09", standalone=True)
     assert cert_bg.accepted is False
     g1_bg = next(g for g in cert_bg.gates if g.gate == "gate1_legality")
-    assert g1_bg.ok is False and "S103-013:tcgen05_ur_up_latency" in g1_bg.detail
+    assert g1_bg.ok is False and "legality_diff REJECTED" in g1_bg.detail and "raw UP0" in g1_bg.detail
+    assert count_rd8_p0_soundness_violations(parse_frozen_sass(bad_guard, arch="sm_103a")[0], "sm_103a") == {
+        "S103-013:tcgen05_ur_up_latency": 1
+    }
 
     # S12:- complies -> passes Gate 1 cleanly!
     ok_guard = clean_guard_seed.replace("[B------:R-:W-:-:S10]", "[B------:R-:W-:-:S12]")
@@ -491,7 +496,31 @@ def test_gate1_funnel_and_pipeline_reject_s103_013_tcgen05_regressions() -> None
     assert pres.final_sass == clean_guard_seed
     assert pres.pass_results[0].applied is False
     assert pres.pass_results[0].rolled_back is True
-    assert "S103-013:tcgen05_ur_up_latency" in pres.pass_results[0].rollback_reason
+    assert "legality_diff" in pres.pass_results[0].rollback_reason and "raw UP0" in pres.pass_results[0].rollback_reason
+
+    # 5. RewritePipeline atomically rolls back S103-013 UMOV hi-word Y=1 hazard (beyond dep_latency_sm103a.json)
+    class _FaultyS103UmovPass:
+        name = "faulty-s103-013-umov-s01-y1"
+        supported_archs = frozenset({"sm_103a"})
+
+        def analyze(self, kernel, plan=None):
+            return [Site(insn_idx=3, end_idx=4, detail="enable Y=1 on UMOV UR7 S01")]
+
+        def apply(self, kernel, sites):
+            return RewriteResult(
+                pass_name=self.name,
+                applied=True,
+                sites_found=1,
+                sites_applied=1,
+                sass_text=kernel.raw_text.replace("[B------:R-:W-:-:S01] UMOV UR7", "[B------:R-:W-:Y:S01] UMOV UR7"),
+                detail="Injected S103-013 UMOV UR7 S01:Y hazard",
+            )
+
+    pres_umov = pipe.run(clean_seed, [_FaultyS103UmovPass()], arch="sm_103a", verify=True)
+    assert pres_umov.final_sass == clean_seed
+    assert pres_umov.pass_results[0].applied is False
+    assert pres_umov.pass_results[0].rolled_back is True
+    assert "S103-013:tcgen05_ur_up_latency" in pres_umov.pass_results[0].rollback_reason
 
 
 # ===========================================================================

@@ -30,10 +30,39 @@ _SM120_ALU_OPS = frozenset({
 })
 _REUSE_MOD_RE = re.compile(r"\.reuse\b", re.IGNORECASE)
 _BRANCH_TARGET_OPS = frozenset({"BRA", "JMP", "CALL", "BSSY", "WARPSYNC"})
+_CFG_OR_SYNC_OPS = frozenset({
+    "BRA",
+    "JMP",
+    "CALL",
+    "RET",
+    "PRET",
+    "BRX",
+    "BRXU",
+    "JMX",
+    "JMXU",
+    "EXIT",
+    "TRAP",
+    "BSSY",
+    "BSYNC",
+    "WARPSYNC",
+    "BAR",
+    "SYNCS",
+    "DEPBAR",
+    "LDGDEPBAR",
+    "MEMBAR",
+    "FENCE",
+    "SETMAXREG",
+    "USETMAXREG",
+})
+_SURGICAL_NOP_SCAVENGE_OPS = frozenset({"UMOV", "R2UR", "NOP"})
 
 
 def _contains_opaque_raw(text: str | None) -> bool:
     return bool(text) and ("__raw__" in text.lower())
+
+
+def _is_opaque_raw_insn(ins: SassInsn) -> bool:
+    return ins.base_op.lower().startswith("__raw__") or "__raw__0x" in ins.raw_line.lower()
 
 
 def _pick_parsed_kernel(kernels: list[KernelIR], kernel_name: str) -> KernelIR | None:
@@ -73,6 +102,52 @@ def _barrier_tuple(ins: SassInsn) -> tuple[int, int | None, int | None] | None:
     return (ins.ctrl.wait_mask, ins.ctrl.read_bar, ins.ctrl.write_bar)
 
 
+def _is_allowed_surgical_in_place_edit(s_ins: SassInsn, c_ins: SassInsn) -> bool:
+    """True iff ``s_ins -> c_ins`` is a barrier-invariant in-place surgical rewrite (not reordering)."""
+    s_op = s_ins.base_op.upper()
+    c_op = c_ins.base_op.upper()
+    if s_op in _CFG_OR_SYNC_OPS or c_op in _CFG_OR_SYNC_OPS:
+        return False
+    s_guard = s_ins.guard.upper() if s_ins.guard else None
+    c_guard = c_ins.guard.upper() if c_ins.guard else None
+    if s_guard != c_guard:
+        return False
+
+    # 1. In-place NOP scavenging for uniform setup (e.g. UMOV L2 policy / R2UR hoist)
+    if s_op == "NOP" and s_guard is None and c_op in _SURGICAL_NOP_SCAVENGE_OPS and c_guard is None:
+        return True
+
+    s_dg = s_ins.dst_gprs()
+    c_dg = c_ins.dst_gprs()
+    s_du = s_ins.dst_ugprs()
+    c_du = c_ins.dst_ugprs()
+
+    # 2. Same base opcode in-place surgical edit (e.g. UMOV immediate, desc[UR] policy,
+    #    FFMA2 UR hoist, STG/LDG cache modifier, LDTM.MAX.STAT)
+    if s_op == c_op:
+        if s_dg or c_dg:
+            if s_dg == c_dg:
+                return True
+            # LDTM ... -> LDTM...MAX.STAT appends a stat destination register while keeping primary dst
+            if s_op == "LDTM" and bool(s_dg) and bool(c_dg) and s_dg[0] == c_dg[0]:
+                return True
+            return False
+        if s_du or c_du:
+            return s_du == c_du
+        # Memory stores / TMA ops without GPR/UR dst (e.g. STG, STS, LDGSTS, UTMALDG, UTMASTG, UTMAREDG):
+        # require identical target address operand[0] so swapping two TMA/store ops is rejected.
+        if s_ins.operands and c_ins.operands:
+            s0 = " ".join(_REUSE_MOD_RE.sub("", s_ins.operands[0]).upper().split())
+            c0 = " ".join(_REUSE_MOD_RE.sub("", c_ins.operands[0]).upper().split())
+            return s0 == c0
+        return False
+
+    # 3. Same-slot opcode substitution preserving exact GPR/UR destination (e.g. LOP3 -> SGXT)
+    if (s_dg or s_du) and s_dg == c_dg and s_du == c_du:
+        return True
+    return False
+
+
 def _verify_opaque_raw_barrier_invariance(
     seed_sass: str,
     cand_sass: str,
@@ -82,9 +157,17 @@ def _verify_opaque_raw_barrier_invariance(
 ) -> tuple[bool, str, list[int]]:
     """Fail-closed invariance check for kernels containing opaque ``__raw__`` words.
 
-    Verifies that no instructions were added, removed, reordered, or semantically altered
-    (except `.reuse` operand hints) and that every instruction's barrier control fields
-    ``(wait_mask, read_bar, write_bar)`` remain 100% identical to ``seed_sass``.
+    Preserves every silicon safety invariant around opaque ``__raw__`` instructions while
+    unblocking barrier-invariant, CFG-preserving, in-place surgical rewrites disjoint from
+    ``__raw__`` (e.g. ``.reuse``, yield polarization, ``UMOV``/``UTMALDG`` L2 policy,
+    NOP-scavenged ``b300-ffma2-ur``, ``LDTM.MAX.STAT``):
+    1. Exact instruction count and CFG/label structure preserved.
+    2. All ``__raw__`` words remain 100% byte-identical at identical indices & control words.
+    3. Every instruction's barrier fields ``(wait_mask, read_bar, write_bar)`` remain 100% identical.
+    4. Within the 16-insn pre-``__raw__`` window (same basic block), NO stall lowering and NO
+       non-``.reuse`` instruction edits are permitted.
+    5. Outside the pre-``__raw__`` window, instruction reordering/permutation is STILL forbidden;
+       only in-place surgical edits preserving destination & non-permutation invariants pass.
     """
     seed_k = _pick_parsed_kernel(parse_frozen_sass(seed_sass, arch=arch), kernel_name)
     cand_k = _pick_parsed_kernel(parse_frozen_sass(cand_sass, arch=arch), kernel_name)
@@ -94,14 +177,25 @@ def _verify_opaque_raw_barrier_invariance(
     if len(seed_k.insns) != len(cand_k.insns):
         return False, "insn_count_changed", []
 
+    # Verify CFG / label structure is 100% preserved
+    seed_cfg = [(b.start, b.end, b.succ) for b in seed_k.blocks]
+    cand_cfg = [(b.start, b.end, b.succ) for b in cand_k.blocks]
+    if seed_cfg != cand_cfg or sorted(seed_k.labels.values()) != sorted(cand_k.labels.values()):
+        return False, "cfg_changed", []
+
     barrier_diffs: list[int] = []
-    order_diffs: list[int] = []
+    raw_mod_diffs: list[int] = []
+    pre_raw_mod_diffs: list[int] = []
+    surgical_mod_idxs: list[int] = []
+    illegal_mod_diffs: list[int] = []
     raw_stall_drops: list[int] = []
-    raw_indices = [
-        i
-        for i, ins in enumerate(seed_k.insns)
-        if ins.base_op.lower().startswith("__raw__") or "__raw__0x" in ins.raw_line.lower()
-    ]
+
+    raw_indices = [i for i, ins in enumerate(seed_k.insns) if _is_opaque_raw_insn(ins)]
+    raw_index_set = set(raw_indices)
+    cand_raw_index_set = {i for i, ins in enumerate(cand_k.insns) if _is_opaque_raw_insn(ins)}
+    if raw_index_set != cand_raw_index_set:
+        return False, "opaque_raw_modified", sorted(raw_index_set ^ cand_raw_index_set)
+
     pre_raw_guarded: set[int] = set()
     for ri in raw_indices:
         r_blk = seed_k.block_of(ri)
@@ -111,13 +205,22 @@ def _verify_opaque_raw_barrier_invariance(
         for pi in range(lo, ri):
             pre_raw_guarded.add(pi)
 
+    seed_sigs = [_insn_signature_for_raw_guard(ins, seed_k.labels) for ins in seed_k.insns]
+    cand_sigs = [_insn_signature_for_raw_guard(ins, cand_k.labels) for ins in cand_k.insns]
+
     for idx, (s_ins, c_ins) in enumerate(zip(seed_k.insns, cand_k.insns)):
-        if _insn_signature_for_raw_guard(s_ins, seed_k.labels) != _insn_signature_for_raw_guard(
-            c_ins, cand_k.labels
-        ):
-            order_diffs.append(idx)
         if _barrier_tuple(s_ins) != _barrier_tuple(c_ins):
             barrier_diffs.append(idx)
+
+        if idx in raw_index_set:
+            if (
+                s_ins.opcode_full.upper() != c_ins.opcode_full.upper()
+                or (s_ins.guard or "").upper() != (c_ins.guard or "").upper()
+                or s_ins.ctrl != c_ins.ctrl
+            ):
+                raw_mod_diffs.append(idx)
+            continue
+
         if (
             idx in pre_raw_guarded
             and s_ins.ctrl is not None
@@ -126,10 +229,31 @@ def _verify_opaque_raw_barrier_invariance(
         ):
             raw_stall_drops.append(idx)
 
+        if seed_sigs[idx] != cand_sigs[idx]:
+            if idx in pre_raw_guarded:
+                pre_raw_mod_diffs.append(idx)
+            elif _is_allowed_surgical_in_place_edit(s_ins, c_ins):
+                surgical_mod_idxs.append(idx)
+            else:
+                illegal_mod_diffs.append(idx)
+
     if barrier_diffs:
         return False, "barrier_changed", barrier_diffs
-    if order_diffs:
-        return False, "insn_reordered_or_modified", order_diffs
+    if raw_mod_diffs:
+        return False, "opaque_raw_modified", raw_mod_diffs
+    if pre_raw_mod_diffs or illegal_mod_diffs:
+        return False, "insn_reordered_or_modified", sorted(set(pre_raw_mod_diffs) | set(illegal_mod_diffs))
+
+    # Reject any reordering / permutation among modified sites (e.g., swapping two instructions)
+    if len(surgical_mod_idxs) >= 2:
+        reordered: list[int] = []
+        for idx in surgical_mod_idxs:
+            c_sig = cand_sigs[idx]
+            if any(seed_sigs[other] == c_sig for other in surgical_mod_idxs if other != idx):
+                reordered.append(idx)
+        if reordered:
+            return False, "insn_reordered_or_modified", reordered
+
     if raw_stall_drops:
         return False, "stall_lowered_before_opaque_raw", raw_stall_drops
     return True, "ok", []

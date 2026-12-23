@@ -1680,3 +1680,241 @@ def test_s103_011_redux_and_r2ur_hazard_positive_and_negative() -> None:
     assert engine.audit_sass(clean, arch="sm_103a").findings == []
 
 
+# ---------------------------------------------------------------------------
+# Wave 1 P0/P1 Regression Tests: Dep Floors, CS2R SRZ, Dedups, S103-003 Gate,
+# COM-001 __raw__/USETMAXREG, COM-002 Prologue STLs, and AuditEngine str dir
+# ---------------------------------------------------------------------------
+
+def test_dep_kind_between_and_stage0_and_branch_floors() -> None:
+    from sasskit.audit.rules_common import _build_dep_lookup, _dep_kind_between, _lookup_floor
+    from sasskit.ir.model import parse_frozen_sass
+
+    sass = """
+.target sm_103a
+.entry dep_floor_k
+    [B0-----:R-:W-:Y:S11] LOP3.LUT P0, R8, R8, 0x1, RZ, 0xc0, !PT ;
+    [B------:R-:W-:Y:S02] NOP ;
+    [B------:R-:W-:Y:S05] BRA !P0, L_end ;
+    [B0-----:R-:W-:Y:S09] UISETP.LT.U32.AND UP2, UPT, UR9, UR25, UPT ;
+    [B------:R-:W-:Y:S05] BRA.U UP2, L_end ;
+    [B------:R-:W-:Y:S09] UIADD3 UR8, UPT, UPT, UR9, 0x10, URZ ;
+    [B------:R-:W-:Y:S01] UTMASTG.2D [UR8], [UR26] ;
+    [B------:R-:W-:-:S13] R2UR UR12, R4 ;
+    [B------:R-:W-:Y:S02] UTCHMMA.16816 tmem[UR12], gdesc[UR16], gdesc[UR18], idesc[UR20] ;
+    [B------:R-:W-:Y:S11] UISETP.LT.AND UP0, UPT, UR6, 0x6, UPT ;
+    [B------:R-:W2:Y:S01] @UP0 SYNCS.EXCH.64 URZ, [UR7+0x34400], UR10 ;
+    [B------:R-:W-:Y:S05] F2FP.BF16.F32.PACK_AB R27, R31, R30 ;
+    [B------:R0:W-:Y:S01] STSM.16.MT88.4 [R8+UR32], R24 ;
+L_end:
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    k = parse_frozen_sass(sass, arch="sm_103a")[0]
+    dep_idx = _build_dep_lookup(
+        None,
+        {
+            "default_alu_floor": 4,
+            "default_guard_floor": 13,
+            "default_uguard_floor": 10,
+            "default_pred_operand_floor": 5,
+            "default_uniform_floor": 6,
+        },
+    )
+
+    # LOP3.LUT P0 -> BRA !P0: pred dep with 13c branch guard floor
+    assert _dep_kind_between(k.insns[0], k.insns[2]) == "pred"
+    assert _lookup_floor(dep_idx, k.insns[0], k.insns[2], "pred") == 13
+
+    # UISETP UP2 -> BRA.U UP2: upred dep with 10c uguard branch floor
+    assert _dep_kind_between(k.insns[3], k.insns[4]) == "upred"
+    assert _lookup_floor(dep_idx, k.insns[3], k.insns[4], "upred") == 10
+
+    # Stage-0 uniform consumer floors: 9c for general uniform ALU/UMOV/ULEA, 13c for R2UR
+    assert _dep_kind_between(k.insns[5], k.insns[6]) == "uniform"
+    assert _lookup_floor(dep_idx, k.insns[5], k.insns[6], "uniform") == 9
+    assert _dep_kind_between(k.insns[7], k.insns[8]) == "uniform"
+    assert _lookup_floor(dep_idx, k.insns[7], k.insns[8], "uniform") == 13
+
+    # UISETP -> @UP0 SYNCS guard floor = 11c on sm_103a
+    assert _dep_kind_between(k.insns[9], k.insns[10]) == "uguard"
+    assert _lookup_floor(dep_idx, k.insns[9], k.insns[10], "uguard") == 11
+
+    # F2FP R27 -> STSM.16.MT88.4 [R8+UR32], R24 (reads R24..R27!)
+    assert _dep_kind_between(k.insns[11], k.insns[12]) == "data"
+
+    # Whole kernel has ZERO false COM-003 over-stall findings!
+    engine = _offline_engine(rules={"COM-003"})
+    assert engine.audit_sass(sass, arch="sm_103a").findings == []
+
+
+def test_com_006_cs2r_srz_zero_init_clean_vs_real_clobber() -> None:
+    engine = _offline_engine(rules={"COM-006"})
+
+    # Clean: R5 was independently defined earlier, then CS2R R4, SRZ intentionally zero-inits
+    # BOTH R4 and R5, and BOTH R4 and R5 are live after -> NOT a clobber (0 FP!).
+    clean_srz = """
+.entry cs2r_srz_clean
+    [B------:R-:W-:-:S01] MOV R5, 0x42 ;
+    [B------:R-:W-:-:S04] IADD3 R8, PT, PT, R5, 0x1, RZ ;
+    [B------:R-:W-:-:S06] CS2R R4, SRZ ;
+    [B------:R-:W-:-:S04] IADD3 R9, PT, PT, R4, R5, RZ ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert engine.audit_sass(clean_srz, arch="sm_103a").findings == []
+
+    # Real clobber: CS2R R4, SRZ where R5 is live across it and R4 is NOT read after!
+    bad_srz = """
+.entry cs2r_srz_clobber
+    [B------:R-:W-:-:S01] MOV R5, 0x42 ;
+    [B------:R-:W-:-:S06] CS2R R4, SRZ ;
+    [B------:R-:W-:-:S04] IADD3 R9, PT, PT, R5, 0x1, RZ ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_bad_srz = engine.audit_sass(bad_srz, arch="sm_103a")
+    assert any(f.metadata.get("trap") == "cs2r_pair_clobber" for f in rep_bad_srz.findings)
+
+    # Real clobber: non-SRZ CS2R (SR_CLOCKLO) still flags when R5 is live across CS2R even if R4 is read!
+    bad_clock = """
+.entry cs2r_clock_clobber
+    [B------:R-:W-:-:S01] MOV R5, 0x42 ;
+    [B------:R-:W-:-:S06] CS2R R4, SR_CLOCKLO ;
+    [B------:R-:W-:-:S04] IADD3 R9, PT, PT, R4, R5, RZ ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_bad_clk = engine.audit_sass(bad_clock, arch="sm_103a")
+    assert any(f.metadata.get("trap") == "cs2r_pair_clobber" for f in rep_bad_clk.findings)
+
+
+def test_s103_004_and_s103_007_nested_loop_dedup_and_engine_dedup() -> None:
+    engine = _offline_engine(rules={"S103-004", "S103-007"})
+
+    # Nested outer + inner loop containing one UTCCP+UTCQMMA, one LDTM+6xFMNMX3, and one 4x STS.128 burst
+    nested = """
+.entry nested_tmem_sts
+L_outer:
+    [B------:R-:W-:Y:S01] IADD3 R30, PT, PT, R30, 0x1, RZ ;
+L_inner:
+    [B------:R-:W-:Y:S02] UTCCP.T.S.4x32dp128bit tmem[UR6], gdesc[UR8] ;
+    [B------:R-:W-:Y:S02] UTCQMMA.16832.F8F8.F32 tmem[UR4], gdesc[UR8], gdesc[UR10], idesc[UR12] ;
+    [B------:R-:W0:Y:S02] LDTM.32x32b.x16 R16, tmem[UR4] ;
+    [B0-----:R-:W-:Y:S02] FMNMX3 R20, R16, R17, R18, !PT ;
+    [B------:R-:W-:Y:S02] FMNMX3 R21, R16, R17, R19, !PT ;
+    [B------:R-:W-:Y:S02] FMNMX3 R22, R20, R21, R18, !PT ;
+    [B------:R-:W-:Y:S02] FMNMX3 R23, R22, R17, R19, !PT ;
+    [B------:R-:W-:Y:S02] FMNMX3 R24, R23, R16, R18, !PT ;
+    [B------:R-:W-:Y:S02] FMNMX3 R25, R24, R17, R19, !PT ;
+    [B------:R0:W-:Y:S04] STS.128 [R10], R4 ;
+    [B------:R0:W-:Y:S04] STS.128 [R10+0x10], R8 ;
+    [B------:R0:W-:Y:S04] STS.128 [R10+0x20], R12 ;
+    [B------:R0:W-:Y:S04] STS.128 [R10+0x30], R16 ;
+    [B------:R-:W-:-:S13] ISETP.LT.AND P0, PT, R2, 0x8, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_inner ;
+    [B------:R-:W-:-:S13] ISETP.LT.AND P1, PT, R30, 0x4, PT ;
+    [B------:R-:W-:-:S05] @P1 BRA L_outer ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep = engine.audit_sass(nested, arch="sm_103a")
+    kinds = [f.metadata.get("kind", f.rule_id) for f in rep.findings]
+    assert kinds.count("utccp_mma_concurrent") == 1
+    assert kinds.count("missing_ldtm_max_stat") == 1
+    assert sum(1 for f in rep.findings if f.rule_id == "S103-007") == 1
+
+
+def test_s103_003_non_softmax_gate_kernel_clean() -> None:
+    engine = _offline_engine(rules={"S103-003"})
+
+    # HBM-bound gate kernel: 400 ALU/LDG ops with only 6 scattered MUFU.EX2 ops (1.5% density,
+    # ~200+ hw_cy/EX2, zero FMNMX/FMNMX3, zero FFMA2) -> must NOT be flagged as Softmax pacing!
+    lines = [".entry hbm_gate_kernel", "L_gate:"]
+    for idx in range(6):
+        lines.append(f"    [B------:R-:W0:Y:S04] MUFU.EX2 R{10 + idx}, R{4 + idx} ;")
+        for _ in range(66):
+            lines.append("    [B------:R-:W-:Y:S03] IADD3 R20, PT, PT, R20, 0x1, RZ ;")
+    lines.extend([
+        "    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R20, RZ, PT ;",
+        "    [B------:R-:W-:-:S05] @P0 BRA L_gate ;",
+        "    [B------:R-:W-:-:S05] EXIT ;",
+        ".endentry",
+    ])
+    assert engine.audit_sass("\n".join(lines) + "\n", arch="sm_103a").findings == []
+
+
+def test_com_001_disables_reg_rescue_on_raw_and_usetmaxreg() -> None:
+    engine = _offline_engine(rules={"COM-001"})
+
+    raw_k = """
+.entry reg_gap_with_raw
+    .regcount 128
+    [B------:R-:W-:-:S01] MOV R0, 0x1 ;
+    __raw__0x008fc8000006000b0000000c0c0b7223 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_raw = engine.audit_sass(raw_k, arch="sm_103a")
+    assert len(rep_raw.findings) == 1
+    assert rep_raw.findings[0].recommended_pass is None
+    assert rep_raw.findings[0].metadata["has_raw_insns"] is True
+    assert "__raw__" in rep_raw.findings[0].detail
+
+    smr_k = """
+.entry reg_gap_with_usetmaxreg
+    .regcount 168
+    [B------:R-:W1:Y:S02] USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x90 ;
+    [B------:R-:W-:-:S01] MOV R0, 0x1 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_smr = engine.audit_sass(smr_k, arch="sm_103a")
+    assert len(rep_smr.findings) == 1
+    assert rep_smr.findings[0].recommended_pass is None
+    assert rep_smr.findings[0].severity in ("info", "low")
+    assert rep_smr.findings[0].metadata["has_usetmaxreg"] is True
+    assert "USETMAXREG" in rep_smr.findings[0].detail
+
+
+def test_com_002_setmaxnreg_prologue_only_stl_not_false_critical() -> None:
+    engine = _offline_engine(rules={"COM-002"})
+
+    # Prologue STLs before USETMAXREG + only read-only LDLs after BAR.SYNC -> NOT CFG-merge trap!
+    clean_prologue_only = """
+.entry ws_const_reload
+    .regcount 128
+    .shared smem[16384]
+    [B------:R0:W-:Y:S02] STL [R1+0x0], R4 ;
+    [B------:R0:W-:Y:S02] STL [R1+0x4], R5 ;
+    [B------:R-:W-:-:S01] USETMAXREG.DEC 0x28 ;
+    [B------:R-:W-:-:S06] BAR.SYNC 0x0 ;
+L_outer:
+    [B------:R-:W0:Y:S02] LDL R4, [R1+0x0] ;
+    [B------:R-:W0:Y:S02] LDL R5, [R1+0x4] ;
+    [B------:R-:W0:Y:S02] LDL R6, [R1+0x0] ;
+    [B------:R-:W0:Y:S02] LDL R7, [R1+0x4] ;
+    [B0-----:R-:W-:Y:S04] IADD3 R8, PT, PT, R4, R5, R6 ;
+    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R8, RZ, PT ;
+    [B------:R-:W-:-:S05] @P0 BRA L_outer ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep = engine.audit_sass(clean_prologue_only, arch="sm_103a")
+    assert not any(f.metadata.get("kind") == "setmaxnreg_cfg_merge_trap" for f in rep.findings)
+
+
+def test_audit_engine_accepts_str_rules_dir_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sasskit.audit.engine import default_rules_dir
+
+    # Passing str rules_dir never throws TypeError on Path / str operations
+    rules_path = str(Path(__file__).resolve().parents[1] / "rules")
+    eng = AuditEngine(rules_dir=rules_path, enabled_rules={"COM-006"})
+    assert isinstance(eng.rules_dir, Path)
+    rep = eng.audit_sass(".entry t\n    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n", arch="sm_103a")
+    assert rep.findings == []
+
+    # SASSKIT_RULES_DIR env var takes priority in default_rules_dir()
+    monkeypatch.setenv("SASSKIT_RULES_DIR", str(tmp_path))
+    assert default_rules_dir() == tmp_path
+
+

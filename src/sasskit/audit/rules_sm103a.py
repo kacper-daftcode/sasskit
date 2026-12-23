@@ -318,16 +318,21 @@ def rule_s103_003_ex2_pacing(ctx: AuditContext) -> list[AuditFinding]:
     # 2. Check hw_cy / EX2 pacing & back-to-back S>=6 EX2 clusters in softmax loops
     spans: list[tuple[tuple[int, int] | None, list[int]]] = []
     if k.loops:
-        for lp in k.loops:
+        # Innermost loops first so nested loops don't duplicate findings
+        ordered_loops = sorted(k.loops, key=lambda lp: (-lp.depth, lp.insn_count, lp.start))
+        for lp in ordered_loops:
             spans.append(((lp.start, lp.end), list(lp.body_insns)))
     else:
         spans.append((None, list(range(k.tail))))
 
+    seen_ex2_sites: set[int] = set()
     for win, idxs in spans:
         ex2_idxs = [
             i for i in idxs if k.insns[i].base_op.upper() == "MUFU" and k.insns[i].has_modifier("EX2")
         ]
         if len(ex2_idxs) < min_ex2:
+            continue
+        if set(ex2_idxs) <= seen_ex2_sites:
             continue
 
         frozen_in_span = [k.insns[i] for i in idxs if k.insns[i].ctrl is not None]
@@ -337,6 +342,25 @@ def rule_s103_003_ex2_pacing(ctx: AuditContext) -> list[AuditFinding]:
         hw_cy = sum(ins.ctrl.hw_stall() for ins in frozen_in_span if ins.ctrl is not None)
         hw_cy_per_ex2 = hw_cy / len(ex2_idxs)
         ffma2_count = sum(1 for i in idxs if k.insns[i].base_op.upper() == "FFMA2")
+
+        # Softmax-loop gate: avoid false positives on HBM-bound gate/activation kernels with
+        # only 4-12 scattered MUFU.EX2 ops in a large loop (high hw_cy/EX2, low EX2 density,
+        # no softmax reduction ops).
+        ex2_density = len(ex2_idxs) / max(1, len(idxs))
+        has_row_max = any(
+            k.insns[i].base_op.upper() in ("FMNMX", "FMNMX3", "CREDUX") for i in idxs
+        )
+        has_rcp = any(
+            k.insns[i].base_op.upper() == "MUFU" and k.insns[i].has_modifier("RCP") for i in idxs
+        )
+        is_softmax_loop = (
+            len(ex2_idxs) >= 16
+            or ex2_density >= 0.03
+            or has_row_max
+            or (has_rcp and ffma2_count > 0)
+        )
+        if not is_softmax_loop:
+            continue
 
         # Count back-to-back S>=6 EX2 clusters
         b2b_s6_idxs: list[int] = []
@@ -355,6 +379,7 @@ def rule_s103_003_ex2_pacing(ctx: AuditContext) -> list[AuditFinding]:
 
         b2b_s6_unique = sorted(set(b2b_s6_idxs))
         if hw_cy_per_ex2 > warn_thresh or b2b_s6_unique:
+            seen_ex2_sites.update(ex2_idxs)
             severity = "high" if (hw_cy_per_ex2 > warn_thresh + 2.0 or len(b2b_s6_unique) >= 4) else "medium"
             findings.append(
                 AuditFinding(
@@ -517,15 +542,21 @@ def rule_s103_004_tmem_cliffs(ctx: AuditContext) -> list[AuditFinding]:
         )
 
     # 3. UTCCP / tcgen05.cp concurrent with UTCHMMA / UTCQMMA
+    # Iterate innermost loops first and deduplicate nested loop findings by site indices.
+    ordered_loops = sorted(k.loops, key=lambda lp: (-lp.depth, lp.insn_count, lp.start))
     spans: list[tuple[tuple[int, int] | None, list[int]]] = (
-        [((lp.start, lp.end), list(lp.body_insns)) for lp in k.loops]
-        if k.loops
+        [((lp.start, lp.end), list(lp.body_insns)) for lp in ordered_loops]
+        if ordered_loops
         else [(None, list(range(k.tail)))]
     )
+    seen_utccp_sites: set[int] = set()
     for win, idxs in spans:
         utccp_idxs = [i for i in idxs if k.insns[i].base_op.upper() == "UTCCP"]
         mma_idxs = [i for i in idxs if k.insns[i].base_op.upper() in ("UTCHMMA", "UTCQMMA")]
         if utccp_idxs and mma_idxs:
+            if set(utccp_idxs) <= seen_utccp_sites:
+                continue
+            seen_utccp_sites.update(utccp_idxs)
             findings.append(
                 AuditFinding(
                     rule_id="S103-004",
@@ -551,6 +582,7 @@ def rule_s103_004_tmem_cliffs(ctx: AuditContext) -> list[AuditFinding]:
             )
 
     # 4. Missing LDTM.MAX.STAT beside heavy FMNMX3
+    seen_ldtm_max_sites: set[int] = set()
     for win, idxs in spans:
         ldtm_idxs = [i for i in idxs if k.insns[i].base_op.upper() == "LDTM"]
         if not ldtm_idxs:
@@ -561,6 +593,9 @@ def rule_s103_004_tmem_cliffs(ctx: AuditContext) -> list[AuditFinding]:
         )
         fmnmx3_idxs = [i for i in idxs if k.insns[i].base_op.upper() == "FMNMX3"]
         if not has_max_stat and len(fmnmx3_idxs) >= fmnmx3_min:
+            if set(ldtm_idxs) <= seen_ldtm_max_sites:
+                continue
+            seen_ldtm_max_sites.update(ldtm_idxs)
             findings.append(
                 AuditFinding(
                     rule_id="S103-004",
@@ -756,13 +791,15 @@ def rule_s103_007_sts128_throttle(ctx: AuditContext) -> list[AuditFinding]:
     throttled_bw = float(cfg.get("throttled_bw_b_per_cy", 112.0))
     full_bw = float(cfg.get("full_bw_b_per_cy", 128.0))
 
+    ordered_loops = sorted(k.loops, key=lambda lp: (-lp.depth, lp.insn_count, lp.start))
     spans: list[tuple[tuple[int, int] | None, set[int]]] = (
-        [((lp.start, lp.end), set(lp.body_insns)) for lp in k.loops]
-        if k.loops
+        [((lp.start, lp.end), set(lp.body_insns)) for lp in ordered_loops]
+        if ordered_loops
         else [(None, set(range(k.tail)))]
     )
 
     findings: list[AuditFinding] = []
+    seen_burst_sites: set[int] = set()
     for win, span_set in spans:
         burst_idxs: list[int] = []
         max_run_len = 0
@@ -798,6 +835,9 @@ def rule_s103_007_sts128_throttle(ctx: AuditContext) -> list[AuditFinding]:
             continue
 
         burst_sorted = sorted(set(burst_idxs))
+        if set(burst_sorted) <= seen_burst_sites:
+            continue
+        seen_burst_sites.update(burst_sorted)
         sts128_cnt = sum(1 for i in burst_sorted if k.insns[i].base_op.upper() == "STS")
         stsm4_cnt = sum(1 for i in burst_sorted if k.insns[i].base_op.upper() == "STSM")
         severity = "high" if (len(burst_sorted) >= 6 or max_run_len >= 4) else "medium"
