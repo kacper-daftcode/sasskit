@@ -1,4 +1,4 @@
-"""B300 (SM103a / SM100a) silicon-law audit rules S103-001 through S103-019 (RD1-RD12)."""
+"""B300 (SM103a / SM100a) silicon-law audit rules S103-001 through S103-019 (RD1-RD13)."""
 
 from __future__ import annotations
 
@@ -848,10 +848,11 @@ def rule_s103_007_sts128_throttle(ctx: AuditContext) -> list[AuditFinding]:
                     f"(STS.128={sts128_cnt}, STSM.*.4={stsm4_cnt}, max_run={max_run_len}). "
                     f"On B300 silicon, back-to-back 128-bit SMEM stores (both .M88.4 & .MT88.4 across "
                     f"all 4 SMEM quadrants 0K..192K, MIO FIFO Q_hw={mio_q_hw}) throttle to 7/8 bank BW "
-                    f"({throttled_bw:.1f} vs {full_bw:.1f} B/cy/SM). Split into 2x STS.64 ({sts64_pj_pct:.2f}% "
-                    f"pJ_tot/B) or 2x STSM.*.2 ({stsm_x2_pj_pct:.2f}% pJ_tot/B, +4c/op through M=24) for "
-                    "+14.28% BW (38.43 vs 33.63 TB/s), or interleave 1:1 with LDS.128 (hides throttle to "
-                    "127.99 B/cy; 0% SM120 throttle, Note #023, RD12 EE-B300-3)."
+                    f"({throttled_bw:.1f} vs {full_bw:.1f} B/cy/SM). Split into 8 B-strided st.volatile 2x STS.64 "
+                    f"({sts64_pj_pct:.2f}% pJ_tot/B, +9.67% solo / +80.51% bit-17 combo; avoid non-volatile "
+                    "ptxas 13.3 coalescing & 16 B-stride 63.1 B/cy bank conflict!) or 2x STSM.*.2 "
+                    f"({stsm_x2_pj_pct:.2f}% pJ_tot/B, +17.79% solo FP32 = 127.79 B/cy @ 2w/SMSP, +65.15% "
+                    "bit-17 combo) or interleave 1:1 with LDS.128 (hides throttle to 127.99 B/cy, Note #023, RD12/RD13)."
                 ),
                 estimated_impact=f"+14.28% SMEM epilogue BW & {sts64_pj_pct:.1f}%..{stsm_x2_pj_pct:.1f}% pJ_tot/B",
                 recommended_pass="forge",
@@ -1248,6 +1249,45 @@ def rule_s103_009_l2_policy_and_ltc256b(ctx: AuditContext) -> list[AuditFinding]
                     "count": len(narrow_stg_idxs),
                     "in_loop": in_loop,
                     "ecc_rmw_cliff_bytes": int(cfg.get("ecc_rmw_cliff_bytes", 32)),
+                },
+            )
+        )
+
+    # 5. RD13 HH-B300-1a: B300 GATHER4 L2::256B -24.07% BW / +26.2..30.9% pJ/B cliff!
+    #    (Use GATHER4_L2_64B for 32 B [-178.9 W / -22.36% pJ/B] & 64 B [3,178.8 GB/s, 237.63 pJ/B, #1 on B300!],
+    #    and GATHER4_NONE/L2_128B for 128 B [6,236 GB/s] & 512 B [7,081 GB/s]!)
+    g4_l256_idxs = [
+        ins.idx
+        for ins in k.insns
+        if ins.guard != "@!PT"
+        and ins.base_op.upper() == "UTMALDG"
+        and ins.has_modifier("GATHER4")
+        and (ins.has_modifier("LTC256B") or ins.has_modifier("L2_256B"))
+    ]
+    if g4_l256_idxs:
+        in_loop = any(k.loop_of(i) is not None for i in g4_l256_idxs)
+        findings.append(
+            AuditFinding(
+                rule_id="S103-009",
+                severity="high" if in_loop else "medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(g4_l256_idxs[0], g4_l256_idxs[-1] + 1),
+                insn_indices=sorted(g4_l256_idxs),
+                title="B300 TMA GATHER4 L2::256B Over-Fetch Cliff (-24.1% BW / +26-31% pJ/B)",
+                detail=(
+                    f"{len(g4_l256_idxs)} B300 UTMALDG.2D.GATHER4 op(s) request L2::256B promotion. "
+                    "On B300 Cold-HBM3e (RD13 HH-B300-1a), L2::256B collapses <=128 B GATHER4 by -24.07% BW "
+                    "& +26.24..+30.89% pJ/B. Switch to GATHER4_L2_64B for 32 B (-178.9 W / -22.36% pJ/B) & "
+                    "64 B (3,178.8 GB/s, 237.63 pJ/B, #1 on B300!), or GATHER4_NONE for 128 B (6,236 GB/s) "
+                    "& 512 B (7,081 GB/s); keep L2::256B strictly gated to >= 256 B dense rows."
+                ),
+                estimated_impact="+24.1% BW / -22..-31% pJ/B via GATHER4_L2_64B (32/64B) or NONE (128B+)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "b300_gather4_l2_256b_cliff",
+                    "count": len(g4_l256_idxs),
+                    "in_loop": in_loop,
                 },
             )
         )
@@ -2301,11 +2341,59 @@ def rule_s103_015_2cta_sb_war_and_alloc(ctx: AuditContext) -> list[AuditFinding]
             )
         )
 
+    # (c) RD13 II-1/II-2: Real tcgen05 kernel (UTCATOMSWS + UTC*MMA) missing relinquish_alloc_permit
+    #     (UVIRTCOUNT.DEALLOC.SMPOOL 0x80) caps residency at 1 CTA/SM instead of 2-4 CTAs/SM!
+    alloc_idxs = [
+        ins.idx for ins in k.insns if ins.guard != "@!PT" and ins.base_op.upper() == "UTCATOMSWS"
+    ]
+    has_tcgen05_mma = any(
+        ins.guard != "@!PT" and ins.base_op.upper() in _SM103A_2CTA_MMA_OPS for ins in k.insns
+    )
+    has_relinquish = any(
+        ins.guard != "@!PT" and ins.base_op.upper() == "UVIRTCOUNT" for ins in k.insns
+    )
+    if alloc_idxs and has_tcgen05_mma and not has_relinquish:
+        findings.append(
+            AuditFinding(
+                rule_id="S103-015",
+                severity="medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(alloc_idxs[0], alloc_idxs[-1] + 1),
+                insn_indices=alloc_idxs,
+                title="B300 tcgen05.alloc Missing relinquish_alloc_permit (UVIRTCOUNT.DEALLOC.SMPOOL)",
+                detail=(
+                    f"{len(alloc_idxs)} UTCATOMSWS TMEM allocation(s) in a tcgen05 MMA kernel omit "
+                    "tcgen05.relinquish_alloc_permit (UVIRTCOUNT.DEALLOC.SMPOOL 0x80). Without "
+                    "relinquish_alloc_permit, hardware caps residency at 1 CTA/SM even when TMEM "
+                    "columns <= 256; emitting it unlocks 1->4 CTAs/SM (128 cols) / 1->2 CTAs/SM "
+                    "(256 cols) for +32.0..+47.6% lean (+32..+89% across baselines, 617 TF BF16 / "
+                    "1,029-1,057 TF FP8, -2.8..-34.2% pJ/FLOP, 0 overhead at G=148, RD13 II-1/II-2)."
+                ),
+                estimated_impact="+32..48% real tcgen05 GEMM throughput (1->2/4 CTAs/SM)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "tcgen05_missing_relinquish_alloc_permit",
+                    "count": len(alloc_idxs),
+                },
+            )
+        )
+
     return findings
 
 
+_RAW_HEX128_B300_RE = re.compile(r"^__raw__0x([0-9a-fA-F]{32})$", re.IGNORECASE)
+
+
+def _is_raw_cs2ur_word(ins: SassInsn) -> bool:
+    m = _RAW_HEX128_B300_RE.match(ins.opcode_full.strip())
+    if not m:
+        return False
+    return (int(m.group(1), 16) & 0xFFF) == 0x8CB
+
+
 def rule_s103_016_sm103a_trap715_guards(ctx: AuditContext) -> list[AuditFinding]:
-    """S103-016: P0 B300 Cross-Arch Trap 715 Guards (17 SM120 UFPU/SIMD + 14 Non-EX2 Packed MUFU + `UF2FP`, RD10/RD11)."""
+    """S103-016: P0 B300 Cross-Arch Trap 715 Guards (17 SM120 UFPU/SIMD + 14 Non-EX2 Packed MUFU + `UF2FP` + `CS2UR` Absent, RD10-RD13)."""
     k = ctx.kernel
     if not k.insns:
         return []
@@ -2314,6 +2402,7 @@ def rule_s103_016_sm103a_trap715_guards(ctx: AuditContext) -> list[AuditFinding]
     mufu_packed_sites: list[dict[str, Any]] = []
     uf2fp_trap_sites: list[dict[str, Any]] = []
     uf2fp_fmt_sites: list[dict[str, Any]] = []
+    cs2ur_sites: list[dict[str, Any]] = []
 
     for ins in k.insns:
         if ins.guard == "@!PT":
@@ -2347,6 +2436,10 @@ def rule_s103_016_sm103a_trap715_guards(ctx: AuditContext) -> list[AuditFinding]
                     })
             if any(ins.has_modifier(m) for m in _SM103A_UF2FP_NON_F16_MODS):
                 uf2fp_fmt_sites.append({"idx": ins.idx, "opcode": ins.opcode_full})
+
+        # 4. RD13 II-11: CS2UR (0x8cb) is SM120-only and ABSENT/ILLEGAL on B300 sm_103a!
+        elif op == "CS2UR" or _is_raw_cs2ur_word(ins):
+            cs2ur_sites.append({"idx": ins.idx, "opcode": ins.opcode_full})
 
     findings: list[AuditFinding] = []
     if ufpu_sites:
@@ -2440,6 +2533,30 @@ def rule_s103_016_sm103a_trap715_guards(ctx: AuditContext) -> list[AuditFinding]
                 estimated_impact="Silent wrong format (executes as FP16) or illegal encoding",
                 recommended_pass=None,
                 metadata={"kind": "uf2fp_non_f16_warning", "count": len(idxs), "opcodes": ops},
+            )
+        )
+
+    if cs2ur_sites:
+        idxs = [int(s["idx"]) for s in cs2ur_sites]
+        ops = sorted({str(s["opcode"]) for s in cs2ur_sites})[:6]
+        findings.append(
+            AuditFinding(
+                rule_id="S103-016",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 B300 CS2UR Absent/Illegal Opcode (SM120-Only 0x8cb)",
+                detail=(
+                    f"{len(idxs)} CS2UR instruction(s) ({', '.join(ops)}) detected on B300 sm_103a. "
+                    "CS2UR (lo12=0x8cb) is SM120-only and DOES NOT EXIST in the sm_103a ISA (RD13 II-11); "
+                    "use CS2R.32 (4c, 2.000/SM) or CS2R.64 (symmetric lo=6/hi=6, 2.000/SM with 0 2-reg tax) "
+                    "or S2UR (34-35c, 0.500/SM) on B300."
+                ),
+                estimated_impact="Fatal Trap 715 (absent opcode on sm_103a)",
+                recommended_pass=None,
+                metadata={"kind": "b300_cs2ur_absent_trap715", "count": len(idxs), "opcodes": ops},
             )
         )
 
@@ -2760,10 +2877,16 @@ def rule_s103_019_tma_smem_128k_partition(ctx: AuditContext) -> list[AuditFindin
 
         if same_part_conflict:
             idxs = sorted({x.idx for x in a_ops[:4]} | {x.idx for x in w_ops[:4]})
+            has_g4_s4 = any(x.has_modifier("GATHER4") or x.has_modifier("SCATTER4") for x in a_ops)
             sm120_note = (
                 " DETECTED SM120 64 KiB (0x10000) split — SM120's 64 KiB cure FAILS COMPLETELY on B300 (delta=0.00 B/cy)!"
                 if sm120_64k_attempted
                 else " NOTE: SM120's 64 KiB (bit 16) cure FAILS COMPLETELY on B300 (delta=0.00 B/cy)!"
+            )
+            rd13_note = (
+                " RD13 verified: GATHER4+STS.128 (+149.9% Warp / +54.3% TOT), SCATTER4+LDSM.x4 (+99.2% Warp / +66.1% TOT), "
+                "real tcgen05 epilogues (+47.9% pure bit-17, +65.2% + 2x STSM.x2, +56.3% R+R, +80.5% LDTM32 + 8 B 2x STS.64); "
+                "align swizzled bases to 256/512/1024 B (0x080 trap)."
             )
             findings.append(
                 AuditFinding(
@@ -2780,7 +2903,7 @@ def rule_s103_019_tma_smem_128k_partition(ctx: AuditContext) -> list[AuditFindin
                         "splits SMEM physically at bit 17 / 128 KiB (0x20000: P0=[0..128K), P1=[128..224K))."
                         f"{sm120_note} Stage TMA and warp tiles across 0x20000 (accounting for static "
                         f"dyn_base) + 2x16 KiB mbar-batching to unlock {gain_str} (OPP G2S+LDS hits "
-                        "217.4/194.1 B/cy = 58.4 TB/s; async warp-spec required, RD12 EE-B300-1)."
+                        f"217.4/194.1 B/cy = 58.4 TB/s; async warp-spec required, RD12/RD13).{rd13_note}"
                     ),
                     estimated_impact=gain_str,
                     recommended_pass=None,
@@ -2790,6 +2913,7 @@ def rule_s103_019_tma_smem_128k_partition(ctx: AuditContext) -> list[AuditFindin
                         "partition_bit": 17,
                         "partition_bytes": part_bytes,
                         "sm120_64k_cure_fails_on_b300": sm120_64k_attempted,
+                        "has_gather4_or_scatter4": has_g4_s4,
                         "async_offsets": a_offs[:16],
                         "warp_offsets": w_offs[:16],
                     },

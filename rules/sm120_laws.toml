@@ -35,6 +35,31 @@ bar_defer_blocking_min_stall = 1 # SM120 cured by MEMBAR.SC.CTA (S06 standard; B
 match_any_base_cy = 17.75        # RD10 Y-SM120-3b: L_net(U) = 17.75 + 11.00 * U (U64: +13.00 * U)
 match_any_per_u_cy = 11.0        # RD10 Y-SM120-3b: Tput(U) = 1 / (8 * U), 15.0x-21.25x energy cliff
 
+# COM-024..COM-027: RD13 (Wave 9: HH/II/JJ) Special-Reg, USETMAXREG, Barrier & TMA P0 Silicon Laws
+cs2r_32_floor = 4                # RD13 JJ-14: CS2R.32 = 4c (3.784 wops/cy/SM, 96.2 pJ_dyn)
+cs2r_64_floor = 6                # RD13 JJ-14: CS2R.64 symmetric lo=6, hi=6 (S=5 STALE on BOTH halves!)
+cs2ur_present = true             # RD13 JJ-14/15: SM120-only 0x8cb (3.784/SM, 31.4/33.6 pJ_dyn = 3.07-3.09x win)
+cs2ur_udp_alu_floor = 4          # RD13 JJ-14: symmetric UR_lo/UR_hi 4c into UDP ALU (UIADD3 bypass)
+cs2ur_non_alu_floor = 6          # RD13 JJ-14: P0 S=4..5 STALE into UMOV UR,UR & MOV R,UR (requires >= 6c!)
+s2r_uni_lat_cy = 25.0            # RD13 JJ-16/17: Uniform Sysreg pipe (0.500/SM, 112.5 pJ_dyn, stall=23c)
+s2r_lane_lat_cy = 27.0           # RD13 JJ-16: SM MIO/LSU pipe w/ LDS (0.500/SM, 297.4-336.3 pJ_dyn, stall=26c)
+s2ur_lat_cy = 35.0               # RD13 JJ-17: +10.0c cross-domain regression (0.500/SM Sysreg, 77.2 pJ_dyn)
+s2r_pipe_wops_per_cy_sm = 0.50
+usetmaxreg_granule = 8           # RD13 JJ-8/10: exact 8-reg granule, zero external RF fragmentation
+usetmaxreg_dec_cy = 60.0         # RD13 JJ-9: dec_net = 60.0c constant
+usetmaxreg_inc_base_cy = 37.0    # RD13 JJ-9: inc_net(Delta) = 37 + ceil(Delta/32) cy (0.00c residual)
+usetmaxreg_inc_step_regs = 32
+usetmaxreg_fail_resolve_cy = 14.0  # RD13 JJ-11: failed TRY_ALLOC resolves UP0 in ~13.5-14c (NO 64.4c backoff!)
+usetmaxreg_3wg_ctapool_cap = 504 # RD13 II-6: hard 3-WG (384-thread) CTAPOOL cap (3x168 = 504; >504 deadlocks!)
+usetmaxreg_spin_leak_w = 44.07   # RD13 JJ-12: +44.07 W sleep / +32.48 W +3.02% slowdown under active FFMA
+bar_controller_arrivals_per_cy_sm = 0.50  # RD13 JJ-3: single SM-centralized barrier controller (16 IDs)
+bar_sync_base_cy = 12.16         # RD13 JJ-2: T_BAR_SYNC(W) = 12.16 + 2.00 * W (3.61-5.75x pJ_tot vs mbarrier)
+bar_sync_per_warp_cy = 2.00
+bar_red_popc_staircase_warps = 4 # RD13 JJ-6: discrete ceil(W/4) SMSP staircase (+9.13c @ W=5, +16.22c @ W=9)
+mbar_expect_tx_max_single_bytes = 1048575  # RD13 HH-B300-2b: 20-bit single-call limit (< 2^20 -> rc=719)
+mbar_expect_tx_max_cum_bytes = 1048576     # signed 21-bit internal tx-count (cumulative > 2^20 -> rc=719)
+tma_smem_min_align_bytes = 128   # RD13 HH-SM120-2f: 128 B align Trap 716 even under SWZ_NONE
+
 # COM-003: Over-stalled ALU / Guard vs Silicon Floor
 overstall_excess_threshold = 4
 default_alu_floor = 4
@@ -132,27 +157,50 @@ gddr7_memutil_pct = 39.0
 min_stores = 1
 
 [s120_008]
-# SM120 P0 ISA Trap 715 Guards (RD10 Y-SM120, X-SM120, RD11 CC-SM120)
+# SM120 P0 ISA Trap 715 Guards (RD10 Y-SM120, X-SM120, RD11 CC-SM120, RD13 HH-SM120)
 # UFHADD/UFHFMA .FTZ/.FMZ, UF2FP non-URZ/.TF32, UFMUL scale=0, UTCATOMSWS/CREDUX/VIADDMNMX/FMNMX3/FFMA2,
-# 8x MUFU.*.F16x2 Trap 715, and 8x MUFU.*.BF16x2 silent FP32-scalar alias.
+# 8x MUFU.*.F16x2 Trap 715, 8x MUFU.*.BF16x2 silent FP32-scalar alias, & UTMALDG.3D.W128 (bit 82=0) Trap 715.
+# Explicitly LIVE on SM120 behind ptxas 13.2: UTMASTG.2D.SCATTER4 (bit 83=1) & UTMAPF.L2.2D.GATHER4 (bit 84=1)!
 forbid_ufh_ftz_fmz = true
 forbid_mufu_f16x2 = true
 warn_mufu_bf16x2_fp32_alias = true
+forbid_utmaldg_w128 = true
+allow_live_scatter4 = true
+allow_live_utmapf_gather4 = true
 
 [s120_009]
-# SM120 Bifurcated L2::128B Policy (RD11 AA-SM120-4B, RD12 GG-P4)
+# SM120 Bifurcated L2::128B Policy (RD11 AA-SM120-4B, RD12 GG-P4, RD13 HH-SM120-2e)
 # Default fetch = 32 B; L2::128B wins +180.7%..+200% on regular strided/transposed streams
 # but regresses -17.3%..-24.0% BW (+20.7%..+32.5% pJ/B, MemU -> 97.6%) on sparse random MoE/KV gathers.
+# RD13: 32 B GATHER4 hits 482.8 GB/s (L2::NONE); L2::64B adds +5.77% pJ/B (MemU 48->96%) & L2::128B adds +21.71% pJ/B!
 default_l2_fetch_bytes = 32
 sparse_bw_regression_pct = -24.0
 sparse_pj_penalty_pct = 32.5
 regular_gain_min_x = 2.10
 regular_gain_max_x = 3.00
+gather4_32b_none_gbs = 482.77
+gather4_32b_l2_64b_pj_pct = 5.77
+gather4_32b_l2_128b_pj_pct = 21.71
 
 [s120_010]
-# SM120 Dual-Half Async TMA SMEM Partition (RD12 EE-SM120-3A, GG-P1)
-# Physical split strictly at bit 16 / 64 KiB (0x10000); async warp-spec required (sync = NULL).
+# SM120 Dual-Half Async TMA SMEM Partition (RD12 EE-SM120-3A, GG-P1, RD13 HH-SM120-2c/4b)
+# Physical split strictly at bit 16 / 64 KiB (0x10000); holds identically for GATHER4 (+96.0% Warp / +63.4% TOT)
+# & LIVE_SCATTER4 (+92.9% Warp / +62.1% TOT). Swizzled bases must align to 256/512/1024 B (0x080 phase-shift trap!).
 smem_partition_bytes = 65536
 smem_partition_bit = 16
 ww_gain_pct = 47.1
 rr_gain_pct = 11.1
+gather4_ww_tot_gain_pct = 63.4
+scatter4_rr_tot_gain_pct = 62.1
+
+[tma]
+# RD13 HH-SM120 Certified TMA Queue, Port, im2col & 7-Swizzle Physics
+syncs_arrive_trans64_tma_slots = 0
+queue_physical_entries = 14      # 8 active + 6 FIFO + 1 front-end issue skid latch (15 unr / 14 loop)
+issue_skid_latch = 1
+gather4_slot_drop_min_row_bytes = 256  # drops 1 slot at >= 256 B (1,024 B/op), NOT 512 B!
+rank3d_plus_slot_drop = 1
+g2s_port_b_per_cy_sm = 31.8
+s2g_port_b_per_cy_sm = 31.8
+im2col_cy_per_pixel = 1.0
+swizzle_cost_pct = 0.0

@@ -38,6 +38,30 @@ credux_r_floor = 10
 match_any_base_cy = 27.38                # RD10 Y-B300-3b: L_net(U) = 27.38 + 11.00 * U (U64: +13.00 * U)
 match_any_per_u_cy = 11.0                # RD10 Y-B300-3b: Tput(U) = 1 / (8 * U), 22.66x energy cliff
 
+# COM-024..COM-027: RD13 (Wave 9: HH/II/JJ) Special-Reg, USETMAXREG, Barrier & TMA P0 Silicon Laws
+cs2r_32_floor = 4                        # RD13 II-13: CS2R.32 = 4c, 2.000 wops/cy/SM (shared INT32 ALU pipe)
+cs2r_64_floor = 6                        # RD13 II-13: CS2R.64 symmetric lo=6, hi=6 (S=5 STALE!), 2.000/SM (0 2-reg tax!)
+cs2ur_present = false                    # RD13 II-11: CS2UR (0x8cb) ABSENT from sm_103a ISA (SM120-only!)
+s2r_uni_lat_cy = 25.0                    # RD13 II-12: Uniform Sysreg pipe (0.500/SM, stall=22c; PoolSz=28c)
+s2r_lane_lat_cy = 32.0                   # RD13 II-12: SM MIO/LSU pipe w/ LDS (0.500/SM, +7c SLOWER than uni; stall=23c!)
+s2ur_lat_cy = 35.0                       # RD13 II-12: 34c UIADD3 / 35c IADD3_R (+9..10c regression, 0.500/SM Sysreg)
+s2r_pipe_wops_per_cy_sm = 0.50
+usetmaxreg_granule = 8                   # RD13 II-6: exact 8-reg granule, zero external RF fragmentation
+usetmaxreg_dec_cy = 53.0                 # RD13 II-7: dec_net = 53.0c flat through N=256
+usetmaxreg_inc_base_cy = 22.0            # RD13 II-7: inc_net(Delta) = 22 + ceil(Delta/32) cy (0.00c residual through N=256!)
+usetmaxreg_inc_step_regs = 32
+usetmaxreg_fail_resolve_cy = 12.5        # RD13 II-8: failed TRY_ALLOC resolves UP0 in ~12-13c (NO 45c backoff!)
+usetmaxreg_3wg_ctapool_cap = 504         # RD13 II-6: hard 3-WG (384-thread) CTAPOOL cap (3x168=504; 4-WG 512/512 fits!)
+usetmaxreg_spin_leak_w = 21.12           # RD13 II-8: +21.12 W (1 CTA) / +29.63 W (2 CTAs) / +13.76 W active FFMA
+bar_controller_arrivals_per_cy_sm = 0.50 # RD13 II-9: single SM-centralized barrier controller (16 IDs, 17.4x K=1..16)
+bar_sync_base_cy = 12.66                 # RD13 II-9: imm 12.66 + 2.00*W vs reg 24.7 + 2.00*W (-12.00c imm win!)
+bar_sync_reg_tax_cy = 12.0
+bar_sync_per_warp_cy = 2.00
+bar_red_popc_staircase_warps = 4         # RD13 II-10: discrete ceil(W/4) SMSP staircase (+9.31c @ W=5, +14.81c @ W=9)
+mbar_expect_tx_max_single_bytes = 1048575  # RD13 HH-B300-2b: 20-bit single-call limit (>= 2^20 -> rc=719)
+mbar_expect_tx_max_cum_bytes = 1048576     # signed 21-bit internal tx-count (cumulative > 2^20 -> rc=719)
+tma_smem_min_align_bytes = 128           # RD13 HH-B300-1g: 128 B align Trap 716 even under SWZ_NONE
+
 # COM-003: Over-stalled ALU / Guard vs Silicon Floor (dep_latency_sm103a.json)
 overstall_excess_threshold = 4
 default_alu_floor = 4
@@ -157,6 +181,8 @@ pc128_crossing_offsets = [96, 112]  # 0x60, 0x70 loop-header crossing slots (hig
 
 [s103_009]
 # B300 L2 Promotion Inversion (128 B default, LTC128B NULL, LTC64B shrinks to 64 B), LTC256B, bare .NA/.CS, & 32 B ECC RMW
+# RD13 HH-B300-1a & II-5: GATHER4_L2_64B saves -178.9 W / -22.36% pJ/B @ 32 B & is #1 @ 64 B (3,178.8 GB/s, 237.63 pJ/B);
+# GATHER4 L2::256B collapses -24.07% BW (+26.2..30.9% pJ/B)! Real LDG.E.LTC64B: +49.73% PagedKV / +45.30% FP8 MoE!
 bare_widths = ["64", "128"]
 default_l2_fetch_bytes = 128
 ltc256b_bw_penalty_pct = -37.0
@@ -164,6 +190,14 @@ ltc64b_power_savings_w = 153.6
 ltc64b_open_row_gain_pct = 47.39
 ltc64b_open_row_pj_reduction_pct = -33.27
 ltc64b_sparse_pj_reduction_pct = -17.27
+gather4_l2_64b_32b_pj_pct = -22.36
+gather4_l2_64b_32b_power_save_w = -178.9
+gather4_l2_64b_64b_gbs = 3178.8
+gather4_l2_64b_64b_pj_b = 237.63
+gather4_none_128b_gbs = 6236.0
+gather4_l2_256b_bw_penalty_pct = -24.07
+ltc64b_real_pagedkv_gain_pct = 49.73
+ltc64b_real_fp8_moe_gain_pct = 45.30
 na_energy_multiplier = 3.44
 na_memutil_pct = 63.7
 cs_energy_multiplier = 2.28
@@ -208,15 +242,20 @@ y0_required_stall_min = 12
 require_utcbar_before_ldtm = true
 
 [s103_015]
-# B300 P0 cta_group::2 sB WAR Heisenbug (200/200 bare-metal, 0/200 memcheck!) & multi-warp UTCATOMSWS.2CTA Trap 719 (RD10 X6/X10)
+# B300 P0 cta_group::2 sB WAR Heisenbug (200/200 bare-metal, 0/200 memcheck!), multi-warp UTCATOMSWS.2CTA Trap 719 (RD10 X6/X10),
+# & RD13 II-1/II-2 tcgen05.relinquish_alloc_permit (UVIRTCOUNT.DEALLOC.SMPOOL 0x80: 1->4/2 CTAs/SM, +32-48% lean / 617 TF BF16 / 1,029-1,057 TF FP8).
 require_multicast_utcbar_2cta = true
 require_single_warp_utcatomsws_2cta = true
+require_relinquish_alloc_permit = true
 
 [s103_016]
-# B300 P0 Cross-Arch Trap 715 Guards: 17 SM120 consumer UFPU/SIMD opcodes + 14 non-EX2 packed MUFU + UF2FP non-URZ (RD10 Y1a/1b, RD11 CC2b)
+# B300 P0 Cross-Arch Trap 715 Guards: 17 SM120 consumer UFPU/SIMD opcodes + 14 non-EX2 packed MUFU + UF2FP non-URZ (RD10/RD11)
+# + RD13 II-11 CS2UR (0x8cb) absent/illegal guard (SM120-only!). UTMALDG.3D.W128 is LIVE on B300!
 forbid_sm120_consumer_ufpu = true
 forbid_non_ex2_packed_mufu = true
 uf2fp_fp16_only = true
+forbid_cs2ur = true
+allow_live_w128 = true
 
 [s103_017]
 # B300 P0 NVFP4 cvt.rs.e2m1x4 0x00ff00ff PRNG bias bug ((r16<<16)|r16 -> +1.938e-3), odd-lane rho(k), & zero-PRMT .RN fusion (RD11 CC1a-1c)
@@ -228,9 +267,30 @@ rn_fusion_lookahead = 12
 bra_min_stall = 4
 
 [s103_019]
-# B300 Dual-Half Async TMA SMEM Partition (RD12 EE-B300-1.1..1.4)
+# B300 Dual-Half Async TMA SMEM Partition (RD12 EE-B300-1.1..1.4, RD13 HH-B300-1e & II-3/II-4)
 # Physical split strictly at bit 17 / 128 KiB (0x20000); SM120's 64 KiB cure FAILS completely (0.00 B/cy)!
+# RD13 real epilogue payoffs: +47.93% W+W bit-17, +65.15% + 2x STSM.x2, +56.30% R+R, +80.51% LDTM32 + 8 B 2x STS.64!
 smem_partition_bytes = 131072
 smem_partition_bit = 17
 same_g2s_sts_peak_b_cy = 191.6
 opp_g2s_lds_peak_b_cy = 217.4
+gather4_ww_tot_gain_pct = 54.3
+scatter4_rr_tot_gain_pct = 66.1
+real_ww_bit17_gain_pct = 47.93
+real_ww_stsm_x2_combo_gain_pct = 65.15
+real_rr_bit17_gain_pct = 56.30
+real_ldtm32_sts64_combo_gain_pct = 80.51
+
+[tma]
+# RD13 HH-B300 Certified TMA Queue, 4x G2S Port, W128, im2col & 7-Swizzle Physics
+syncs_arrive_trans64_tma_slots = 0
+tma2d_queue_slots = 128
+gather4_queue_slots_min = 120    # 120-122 slots (480-488 concurrent rows/SM)
+gather4_queue_slots_max = 122
+g2s_port_b_per_cy_sm = 125.9     # 4x SM120 (4:1 G2S:S2G), 1 row/cy * min(box_w, 128 B)
+s2g_port_b_per_cy_sm = 31.9
+im2col_cy_per_pixel = 1.0
+oob100_c128_gbs = 23904.7        # 23.90 TB/s (24.44 pJ/B) at C=128 B (1.72x vs 14.08 TB/s at C=64 B)
+w128_l2_gbs = 18940.6
+w128_hbm3e_gbs = 7224.9
+swizzle_cost_pct = 0.0

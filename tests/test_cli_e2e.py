@@ -139,7 +139,7 @@ def test_cli_help_lists_all_9_subcommands_with_zero_stubs() -> None:
         "harvest-laws",
     ):
         assert sub in proc.stdout
-    assert "52-rule" in proc.stdout
+    assert "56-rule" in proc.stdout
     assert "31-rule" not in proc.stdout
     assert "scheduled for Wave 2+" not in proc.stdout
 

@@ -39,8 +39,10 @@ _NO_GPR_DST_OPS = frozenset({
     "UMEMSETS",
     "UTMASTG",
     "UTMALDG",
+    "UTMAPF",
     "UTMACCTL",
     "UTMACMDFLUSH",
+    "UVIRTCOUNT",
     "UBLKCP",
     "UBLKPF",
     "UBLKRED",
@@ -523,7 +525,7 @@ class SassInsn:
         if not self.operands:
             return ()
         out: list[int] = []
-        if self.base_op in ("UISETP", "UFSETP", "UPLOP3", "VOTEU", "UIADD3", "UIMAD", "ULOP3"):
+        if self.base_op in ("UISETP", "UFSETP", "UPLOP3", "VOTEU", "UIADD3", "UIMAD", "ULOP3", "USETMAXREG"):
             for op in self.operands[:3]:
                 up = _extract_leading_upred(op)
                 if up is not None and up not in out:

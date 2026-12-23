@@ -890,9 +890,9 @@ L_k:
     assert ws_path in cand_dirs and root_ws_path in cand_dirs
     assert cand_dirs.index(ws_path) < cand_dirs.index(root_ws_path)
 
-    # SK-P2-1: ldtm_16x256b_cliff updated to 2.78x & 52-rule RD1-RD12 engine docstring
-    # (RD8 +4, RD9 +3, RD10+RD11+RD12 +14: COM-019..023, S120-008..010, S103-014..019)
+    # SK-P2-1: ldtm_16x256b_cliff updated to 2.78x & 56-rule RD1-RD13 engine docstring
+    # (RD8 +4, RD9 +3, RD10+RD11+RD12 +14, RD13 +4: COM-024..027)
     l103 = load_laws("sm_103a")
     assert l103["s103_004"]["ldtm_16x256b_cliff"] == pytest.approx(2.78)
-    assert "52 Blackwell" in (AuditEngine.__doc__ or "")
-    assert "RD1-RD12" in (AuditEngine.__doc__ or "")
+    assert "56 Blackwell" in (AuditEngine.__doc__ or "")
+    assert "RD1-RD13" in (AuditEngine.__doc__ or "")

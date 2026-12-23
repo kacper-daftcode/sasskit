@@ -1,4 +1,4 @@
-"""Static silicon-law audit engine (52 Blackwell rules across SM120 and B300/SM103a, RD1-RD12)."""
+"""Static silicon-law audit engine (56 Blackwell rules across SM120 and B300/SM103a, RD1-RD13)."""
 
 from sasskit.audit.engine import (
     AuditContext,

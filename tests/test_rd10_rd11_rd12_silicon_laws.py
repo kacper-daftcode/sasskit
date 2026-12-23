@@ -74,10 +74,10 @@ def _offline_engine(*, rules: set[str] | None = None) -> AuditEngine:
 
 
 def test_rd10_rd11_rd12_rule_registry_and_toml_laws() -> None:
-    assert len(COMMON_RULES) == 23
+    assert len(COMMON_RULES) == 27
     assert len(SM120_RULES) == 10
     assert len(SM103A_RULES) == 19
-    assert len(COMMON_RULES) + len(SM120_RULES) + len(SM103A_RULES) == 52
+    assert len(COMMON_RULES) + len(SM120_RULES) + len(SM103A_RULES) == 56
 
     common_ids = {rid for rid, _ in COMMON_RULES}
     sm120_ids = {rid for rid, _ in SM120_RULES}

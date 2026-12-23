@@ -142,10 +142,14 @@ class PhysicsDVFSParams:
     l2_ef_tc_thrash_penalty: float = 0.45
     shadow_theft_alpha: float = 0.14
     gov_tdp_blend: float = 0.35
+    # RD13 Wave 9 certified parameters (backwards-compatible defaults for calibrated JSON models)
+    usetmaxreg_spin_leak_w: float = 44.07
+    usetmaxreg_spin_slowdown_frac: float = 0.0302
+    tma_g2s_port_b_per_cy: float = 31.8
 
     @classmethod
     def b300_default(cls) -> "PhysicsDVFSParams":
-        """RedTeam-R certified B300 SXM6 AC (``sm_103a``, 148 SMs, 1,100 W TDP) parameters."""
+        """RedTeam-R + RD13 certified B300 SXM6 AC (``sm_103a``, 148 SMs, 1,100 W TDP) parameters."""
         return cls(
             arch="sm103a",
             p_cap_w=1100.0,
@@ -167,6 +171,9 @@ class PhysicsDVFSParams:
             tcgen05_cadence_cy=64.0,
             b300_ldg_na_bypass_penalty=0.055,
             b300_mufu_bf16x2_penalty=-0.105,  # RD11 CC-B300-2e: +11.12% FA Serial throughput flip (-40.5..-55.5% pJ_dyn)
+            usetmaxreg_spin_leak_w=21.12,     # RD13 II-8: +21.12 W (1 CTA) / +29.63 W (2 CTAs) / +13.76 W active FFMA
+            usetmaxreg_spin_slowdown_frac=0.015,
+            tma_g2s_port_b_per_cy=125.9,      # RD13 HH-B300-3c: 4x SM120 (4:1 G2S:S2G), 1 row/cy * min(box_w, 128 B)
         )
 
     def p_base_w(self, temp_c: float, f_mhz: float) -> float:
@@ -319,7 +326,9 @@ class PhysicsDVFSPredictor(BasePredictor):
         occ_factor = (1.0 / max(0.05, hide_eff)) ** occ_exp
 
         core_cy = eff_cy * shfl_y0_factor * hmma_y1_factor * drain_factor * occ_factor
-        eff_cy = core_cy * tc_interlock_factor * l2_ef_factor * ldg_na_factor * mufu_bf16x2_factor
+        spin_cnt = feats.get("c_usetmaxreg_ungated_spin_count", 0.0)
+        spin_slow_factor = (1.0 + p.usetmaxreg_spin_slowdown_frac) if spin_cnt > 0.5 else 1.0
+        eff_cy = core_cy * tc_interlock_factor * l2_ef_factor * ldg_na_factor * mufu_bf16x2_factor * spin_slow_factor
 
         raw_total_pj = max(1.0, feats["t_total_pj_dyn_k"] * 1000.0)
         core_pj = raw_total_pj * max(0.0, 1.0 - mem_share)
@@ -351,6 +360,8 @@ class PhysicsDVFSPredictor(BasePredictor):
         else:
             pj_per_cy = (core_pj + mem_pj + p.shadow_theft_alpha * shadow_pj) / core_cy
             p_dyn_boost = pj_per_cy * p.pj_to_watts_scale * occ_pwr
+        if spin_cnt > 0.5:
+            p_dyn_boost += float(feats.get("t_usetmaxreg_spin_leak_w", p.usetmaxreg_spin_leak_w))
 
         steady = feats["h_regime_steady"]
         gov = feats["h_gov_fast"]
@@ -1024,3 +1035,98 @@ def allow_s1_sched_occupancy_boost(
     clock_tax_log = math.log(max(f0, 1.0) / max(f1, 1.0))
     cycle_gain_log = -math.log(max(1.0 - float(est_cycle_gain_frac), 0.25))
     return (cycle_gain_log - clock_tax_log) > 0.005
+
+
+def predict_b300_tcgen05_relinquish_payoff(
+    tmem_cols: int,
+    *,
+    regcount: int = 128,
+    warps_per_cta: int = 4,
+    shared_bytes: int = 49152,
+    cluster_size: int = 1,
+    grid_ctas: int = 592,
+) -> dict[str, Any]:
+    """RD13 Front II-1/II-2 real B300 ``tcgen05.relinquish_alloc_permit`` occupancy & throughput model.
+
+    Models ``UVIRTCOUNT.DEALLOC.SMPOOL 0x80`` unlocking ``1 -> 4 CTAs/SM`` (128 cols) and
+    ``1 -> 2 CTAs/SM`` (256 cols) across B300's 148 SMs (+32.0..+47.6% lean / +32.3..+88.7% full,
+    617.4 TF BF16 / 1,028.5-1,057.4 TF FP8 TDP ceiling, 0 overhead at G=148).
+    """
+    from sasskit.physics.features import B300_TCGEN05_PRODUCTION_PAYOFFS, compute_blackwell_occupancy
+
+    c_base, w_base, _ = compute_blackwell_occupancy(
+        regcount, warps_per_cta, shared_bytes, arch="sm_103a", cluster_size=cluster_size,
+        tmem_cols=tmem_cols, relinquishes_tmem_permit=False,
+    )
+    c_rel, w_rel, _ = compute_blackwell_occupancy(
+        regcount, warps_per_cta, shared_bytes, arch="sm_103a", cluster_size=cluster_size,
+        tmem_cols=tmem_cols, relinquishes_tmem_permit=True,
+    )
+    eff_ctas_rel = min(c_rel, max(1, int(grid_ctas) // 148))
+    if eff_ctas_rel <= c_base:
+        gain_pct = 0.0
+        pj_delta_pct = 0.0
+    elif eff_ctas_rel >= 4:
+        gain_pct = 47.6
+        pj_delta_pct = -25.71
+    else:
+        gain_pct = 32.0
+        pj_delta_pct = -12.5
+    pay = B300_TCGEN05_PRODUCTION_PAYOFFS["relinquish_alloc_permit"]
+    return {
+        "ctas_per_sm_base": c_base,
+        "ctas_per_sm_relinquish": c_rel,
+        "effective_ctas_per_sm": eff_ctas_rel,
+        "warps_per_sm_base": w_base,
+        "warps_per_sm_relinquish": w_rel,
+        "predicted_gain_pct": gain_pct,
+        "predicted_pj_flop_pct": pj_delta_pct,
+        "bf16_tdp_ceiling_tflops": pay["bf16_tdp_tflops"],
+        "fp8_tdp_ceiling_tflops": pay["fp8_tdp_tflops_sustained"],
+    }
+
+
+def predict_b300_bit17_epilogue_payoff(
+    *,
+    cross_128k: bool,
+    use_stsm_x2: bool = False,
+    use_sts64_8b: bool = False,
+    direction: str = "W+W",
+    warps_per_smsp: int = 2,
+) -> dict[str, Any]:
+    """RD13 Front II-3/II-4 certified B300 ``bit-17 / 128 KiB`` + ``2x STSM.x2`` / ``8 B 2x STS.64`` model."""
+    from sasskit.physics.features import B300_TCGEN05_PRODUCTION_PAYOFFS
+
+    ep = B300_TCGEN05_PRODUCTION_PAYOFFS["bit17_cross_half_epilogue"]
+    dir_u = direction.strip().upper()
+    if not cross_128k:
+        if use_stsm_x2 and warps_per_smsp >= ep["solo_stsm_x2_min_warps_per_smsp"]:
+            return {"bw_gain_pct": ep["solo_stsm_x2_gain_pct"], "pj_b_pct": -7.43, "peak_b_cy_sm": ep["solo_stsm_x2_b_cy"]}
+        if use_sts64_8b:
+            return {"bw_gain_pct": ep["solo_sts64_8b_gain_pct"], "pj_b_pct": -4.11, "peak_b_cy_sm": 118.9}
+        return {"bw_gain_pct": 0.0, "pj_b_pct": 0.0, "peak_b_cy_sm": 108.5}
+
+    if dir_u == "R+R":
+        return {"bw_gain_pct": ep["rr_gain_pct"], "pj_b_pct": ep["rr_pj_b_pct"], "partition_bit": 17}
+    if use_sts64_8b:
+        return {"bw_gain_pct": ep["ldtm32_sts64_combo_gain_pct"], "pj_b_pct": ep["ldtm32_sts64_combo_pj_b_pct"], "partition_bit": 17}
+    if use_stsm_x2 and warps_per_smsp >= ep["solo_stsm_x2_min_warps_per_smsp"]:
+        return {"bw_gain_pct": ep["ww_stsm_x2_combo_gain_pct"], "pj_b_pct": ep["ww_stsm_x2_combo_pj_b_pct"], "partition_bit": 17}
+    return {"bw_gain_pct": ep["ww_pure_gain_pct"], "pj_b_pct": ep["ww_pure_pj_b_pct"], "partition_bit": 17}
+
+
+def predict_b300_ltc64b_payoff(pattern: str = "open_row_pagedkv") -> dict[str, Any]:
+    """RD13 Front II-5 certified real 8.000 GiB Cold-HBM3e ``LDG.E.LTC64B`` vs ``LTC128B`` (NULL) model."""
+    from sasskit.physics.features import B300_TCGEN05_PRODUCTION_PAYOFFS
+
+    lt = B300_TCGEN05_PRODUCTION_PAYOFFS["ldg_ltc64b_cold_hbm3e"]
+    p = pattern.strip().lower()
+    if p == "open_row_pagedkv":
+        return {"bw_gain_pct": lt["pagedkv_open_row_gain_pct"], "pj_b_pct": lt["pagedkv_open_row_pj_b_pct"], "power_delta_w": 0.0, "ltc128b_is_null": True}
+    if p == "open_row_fp8_moe":
+        return {"bw_gain_pct": lt["fp8_moe_open_row_gain_pct"], "pj_b_pct": lt["fp8_moe_open_row_pj_b_pct"], "power_delta_w": 0.0, "ltc128b_is_null": True}
+    if p == "cross_row_pagedkv":
+        return {"bw_gain_pct": 0.0, "pj_b_pct": lt["cross_row_pagedkv_pj_b_pct"], "power_delta_w": lt["cross_row_pagedkv_power_save_w"], "ltc128b_is_null": True}
+    if p == "cross_row_fp8_moe":
+        return {"bw_gain_pct": 0.0, "pj_b_pct": lt["cross_row_fp8_moe_pj_b_pct"], "power_delta_w": lt["cross_row_fp8_moe_power_save_w"], "ltc128b_is_null": True}
+    raise ValueError(f"Unknown LTC64B access pattern: {pattern!r}")

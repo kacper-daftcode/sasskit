@@ -1,4 +1,4 @@
-"""SM120 (GB202 / RTX 5090 / PRO 6000) silicon-law audit rules S120-001 through S120-010 (RD1-RD12)."""
+"""SM120 (GB202 / RTX 5090 / PRO 6000) silicon-law audit rules S120-001 through S120-010 (RD1-RD13)."""
 
 from __future__ import annotations
 
@@ -827,8 +827,27 @@ def _extract_static_smem_offsets(
     return offsets
 
 
+_RAW_HEX128_RE = re.compile(r"^__raw__0x([0-9a-fA-F]{32})$", re.IGNORECASE)
+
+
+def _is_raw_sm120_w128_word(ins: SassInsn) -> bool:
+    """True for raw 128-bit ``UTMALDG.3D.W128`` word (``lo12=0x3b4, dims[81:79]=2, bit 83=1, bit 82=0``)."""
+    m = _RAW_HEX128_RE.match(ins.opcode_full.strip())
+    if not m:
+        return False
+    word = int(m.group(1), 16)
+    lo = word & ((1 << 64) - 1)
+    hi = word >> 64
+    return (
+        (lo & 0xFFF) == 0x3B4
+        and ((hi >> 15) & 0x7) == 2
+        and ((hi >> 19) & 1) == 1
+        and ((hi >> 18) & 1) == 0
+    )
+
+
 def rule_s120_008_isa_trap715_guards(ctx: AuditContext) -> list[AuditFinding]:
-    """S120-008: P0 SM120 ISA Trap 715 & `MUFU.*.BF16x2` Silent-Alias Guards (RD10 Y1/X5, RD11 CC2b)."""
+    """S120-008: P0 SM120 ISA Trap 715 & `MUFU.*.BF16x2` Silent-Alias Guards (RD10 Y1/X5, RD11 CC2b, RD13 HH-1d)."""
     k = ctx.kernel
     if not k.insns:
         return []
@@ -839,6 +858,7 @@ def rule_s120_008_isa_trap715_guards(ctx: AuditContext) -> list[AuditFinding]:
     unsupported_op_sites: list[dict[str, Any]] = []
     mufu_f16x2_idxs: list[int] = []
     mufu_bf16x2_idxs: list[int] = []
+    w128_trap_idxs: list[int] = []
 
     for ins in k.insns:
         if ins.guard == "@!PT":
@@ -882,6 +902,14 @@ def rule_s120_008_isa_trap715_guards(ctx: AuditContext) -> list[AuditFinding]:
                 mufu_f16x2_idxs.append(ins.idx)
             elif ins.has_modifier("BF16X2"):
                 mufu_bf16x2_idxs.append(ins.idx)
+
+        # 7. RD13 HH-SM120-1d: UTMALDG.3D.W128 (0x3b4, bit 82=0, decodes INVALID2) -> Trap 715 on SM120!
+        #    (Note: UTMASTG.2D.SCATTER4 [bit 83=1], UTMAPF.L2.2D.GATHER4 [bit 84=1], & UTMALDG.3D.W [bit 82=1] ARE LIVE!)
+        elif (
+            op == "UTMALDG"
+            and (ins.has_modifier("W128") or (ins.has_modifier("3D") and ins.has_modifier("INVALID2")))
+        ) or _is_raw_sm120_w128_word(ins):
+            w128_trap_idxs.append(ins.idx)
 
     findings: list[AuditFinding] = []
     if ufh_ftz_idxs:
@@ -1018,14 +1046,39 @@ def rule_s120_008_isa_trap715_guards(ctx: AuditContext) -> list[AuditFinding]:
             )
         )
 
+    if w128_trap_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="S120-008",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(w128_trap_idxs[0], w128_trap_idxs[-1] + 1),
+                insn_indices=w128_trap_idxs,
+                title="P0 SM120 UTMALDG.3D.W128 Unconditional Trap 715 (B300-Exclusive Engine)",
+                detail=(
+                    f"{len(w128_trap_idxs)} UTMALDG.3D.W128 (0x3b4, bit 82=0 / INVALID2) instruction(s) "
+                    "detected on SM120. UTMALDG.3D.W128 is B300/SM100-exclusive and unconditionally "
+                    "throws CUDA_ERROR_ILLEGAL_INSTRUCTION (715) on SM120 under both MODE_W & MODE_W128 "
+                    "(RD13 HH-SM120-1d; use legal UTMALDG.3D.W [bit 82=1]. Note: UTMASTG.2D.SCATTER4 "
+                    "[bit 83=1] & UTMAPF.L2.2D.GATHER4 [bit 84=1] ARE 100% LIVE on SM120!)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "sm120_utmaldg_w128_trap715", "count": len(w128_trap_idxs)},
+            )
+        )
+
     return findings
 
 
 def rule_s120_009_bifurcated_l2_128b(ctx: AuditContext) -> list[AuditFinding]:
-    """S120-009: SM120 Bifurcated `L2::128B` Policy (`32 B` Default vs Sparse Random Gather Trap, RD11 AA-4B, RD12 GG-P4)."""
+    """S120-009: SM120 Bifurcated `L2::128B` Policy (`32 B` Default, Sparse Gather Trap, & `GATHER4` `L2::64B`/`128B` Traps, RD11-RD13)."""
     k = ctx.kernel
     if not k.insns:
         return []
+
+    findings: list[AuditFinding] = []
 
     ltc128_loads = [
         ins
@@ -1034,9 +1087,6 @@ def rule_s120_009_bifurcated_l2_128b(ctx: AuditContext) -> list[AuditFinding]:
         and ins.base_op.upper() == "LDG"
         and ins.has_modifier("LTC128B")
     ]
-    if not ltc128_loads:
-        return []
-
     # Detect indirect/sparse gather pattern: address GPR of LDG.*.LTC128B is fed by a prior LDG/LDS/ATOM
     # in the same block or loop (MoE / sparse KV gather where L2::128B loses -17.3..-24.0% BW & +20.7..+32.5% pJ/B!)
     indirect_idxs: list[int] = []
@@ -1059,36 +1109,76 @@ def rule_s120_009_bifurcated_l2_128b(ctx: AuditContext) -> list[AuditFinding]:
         if addr_gprs & tainted:
             indirect_idxs.append(ins.idx)
 
-    if not indirect_idxs:
-        return []
-
-    in_loop = any(k.loop_of(i) is not None for i in indirect_idxs)
-    return [
-        AuditFinding(
-            rule_id="S120-009",
-            severity="high" if in_loop else "medium",
-            arch=ctx.arch,
-            kernel=k.name,
-            window=(indirect_idxs[0], indirect_idxs[-1] + 1),
-            insn_indices=sorted(indirect_idxs),
-            title="SM120 LDG.*.LTC128B on Sparse/Indirect Gather (-17.3..-24.0% BW Trap)",
-            detail=(
-                f"{len(indirect_idxs)} indirect/sparse LDG.*.LTC128B gather(s) detected on SM120. "
-                "SM120 defaults to 32 B L2 fetches: while LTC128B accelerates regular strided/transposed "
-                "cold streams 2.10-3.00x (+180.7%), on sparse zero-reuse random MoE/KV gathers "
-                "(TrueRand32) it over-fetches 4x sectors, regressing -17.3%..-24.0% BW and "
-                "+20.7%..+32.5% pJ/B (MemU 33% -> 97.6%, RD11 AA-SM120-4B, RD12 GG-P4). Drop .LTC128B "
-                "on sparse gathers (and prefer LDG.E.NA over LDG.E.STRONG.GPU for +12.7% BW)."
-            ),
-            estimated_impact="+17.3..24.0% BW / -20.7..32.5% pJ/B by dropping LTC128B on sparse gathers",
-            recommended_pass=None,
-            metadata={
-                "kind": "sm120_sparse_ltc128b_trap",
-                "count": len(indirect_idxs),
-                "in_loop": in_loop,
-            },
+    if indirect_idxs:
+        in_loop = any(k.loop_of(i) is not None for i in indirect_idxs)
+        findings.append(
+            AuditFinding(
+                rule_id="S120-009",
+                severity="high" if in_loop else "medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(indirect_idxs[0], indirect_idxs[-1] + 1),
+                insn_indices=sorted(indirect_idxs),
+                title="SM120 LDG.*.LTC128B on Sparse/Indirect Gather (-17.3..-24.0% BW Trap)",
+                detail=(
+                    f"{len(indirect_idxs)} indirect/sparse LDG.*.LTC128B gather(s) detected on SM120. "
+                    "SM120 defaults to 32 B L2 fetches: while LTC128B accelerates regular strided/transposed "
+                    "cold streams 2.10-3.00x (+180.7%), on sparse zero-reuse random MoE/KV gathers "
+                    "(TrueRand32) it over-fetches 4x sectors, regressing -17.3%..-24.0% BW and "
+                    "+20.7%..+32.5% pJ/B (MemU 33% -> 97.6%, RD11 AA-SM120-4B, RD12 GG-P4). Drop .LTC128B "
+                    "on sparse gathers (and prefer LDG.E.NA over LDG.E.STRONG.GPU for +12.7% BW)."
+                ),
+                estimated_impact="+17.3..24.0% BW / -20.7..32.5% pJ/B by dropping LTC128B on sparse gathers",
+                recommended_pass=None,
+                metadata={
+                    "kind": "sm120_sparse_ltc128b_trap",
+                    "count": len(indirect_idxs),
+                    "in_loop": in_loop,
+                },
+            )
         )
-    ]
+
+    # RD13 HH-SM120-2e: SM120 GATHER4 L2::64B (+5.77% pJ/B, MemU 48.2%->95.9%) & L2::128B (-7.74% BW, +21.71% pJ/B) traps
+    g4_promo_sites: list[dict[str, Any]] = []
+    for ins in k.insns:
+        if ins.guard == "@!PT" or ins.base_op.upper() != "UTMALDG" or not ins.has_modifier("GATHER4"):
+            continue
+        if ins.has_modifier("LTC128B") or ins.has_modifier("L2_128B"):
+            g4_promo_sites.append({"idx": ins.idx, "opcode": ins.opcode_full, "promo": "L2::128B", "pj_pct": 21.71})
+        elif ins.has_modifier("LTC64B") or ins.has_modifier("L2_64B"):
+            g4_promo_sites.append({"idx": ins.idx, "opcode": ins.opcode_full, "promo": "L2::64B", "pj_pct": 5.77})
+
+    if g4_promo_sites:
+        idxs = [int(s["idx"]) for s in g4_promo_sites]
+        has_128 = any(s["promo"] == "L2::128B" for s in g4_promo_sites)
+        findings.append(
+            AuditFinding(
+                rule_id="S120-009",
+                severity="high" if has_128 else "medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="SM120 TMA GATHER4 L2::{64B,128B} Promotion Energy/BW Trap",
+                detail=(
+                    f"{len(g4_promo_sites)} SM120 UTMALDG.2D.GATHER4 op(s) request L2::64B or L2::128B "
+                    "promotion. Unlike B300's GATHER4_L2_64B shrink win (-22.4% pJ/B), SM120 defaults to "
+                    "32 B fetches: on random 32 B Cold-GDDR7 GATHER4 (482.8 GB/s NONE), L2::64B doubles "
+                    "MemU (48.2%->95.9%) and inflates pJ/B +5.77%, while L2::128B degrades -7.74% BW and "
+                    "+21.71% pJ/B (MemU->99.6%, RD13 HH-SM120-2e). Use L2::NONE on SM120 GATHER4 (or "
+                    "LDGSTS/LDG_CG at 32 B [618.7 GB/s]; use GATHER4 at >= 128 B [1,776-1,961 GB/s])."
+                ),
+                estimated_impact="-5.77%..-21.71% pJ/B by switching SM120 GATHER4 to L2::NONE",
+                recommended_pass=None,
+                metadata={
+                    "kind": "sm120_gather4_l2_promo_trap",
+                    "count": len(g4_promo_sites),
+                    "sites": g4_promo_sites[:16],
+                },
+            )
+        )
+
+    return findings
 
 
 def rule_s120_010_tma_smem_64k_partition(ctx: AuditContext) -> list[AuditFinding]:
@@ -1160,6 +1250,14 @@ def rule_s120_010_tma_smem_64k_partition(ctx: AuditContext) -> list[AuditFinding
 
         if same_half_conflict:
             idxs = sorted({x.idx for x in a_ops[:4]} | {x.idx for x in w_ops[:4]})
+            has_g4_s4 = any(x.has_modifier("GATHER4") or x.has_modifier("SCATTER4") for x in a_ops)
+            g4_note = (
+                " Holds identically for GATHER4+STS.128 (+96.0% Warp / +63.4% TOT) & "
+                "LIVE_SCATTER4+LDSM.x4 (+92.9% Warp / +62.1% TOT); align swizzled bases to 256/512/1024 B "
+                "to prevent 0x080 phase-shift corruption (RD13 HH-SM120-2c/4b)."
+                if has_g4_s4
+                else " Also applies to GATHER4/SCATTER4 (+62-63% TOT); align swizzled bases to 256/512/1024 B (0x080 trap)."
+            )
             findings.append(
                 AuditFinding(
                     rule_id="S120-010",
@@ -1175,7 +1273,7 @@ def rule_s120_010_tma_smem_64k_partition(ctx: AuditContext) -> list[AuditFinding
                         "splits SMEM physically at bit 16 / 64 KiB (0x10000) into two independent "
                         f"TMA/LDGSTS arbiters: stage TMA and warp tiles on opposite sides of 0x10000 "
                         f"for {gain_str} (opposite-direction W+R needs no split; async warp-spec "
-                        "required — sync __syncthreads() is -0.01% NULL, RD12 EE-SM120-3A / GG-P1)."
+                        f"required — sync __syncthreads() is -0.01% NULL, RD12 EE-SM120-3A / GG-P1).{g4_note}"
                     ),
                     estimated_impact=gain_str,
                     recommended_pass=None,
@@ -1184,6 +1282,7 @@ def rule_s120_010_tma_smem_64k_partition(ctx: AuditContext) -> list[AuditFinding
                         "direction": direction,
                         "partition_bit": 16,
                         "partition_bytes": part_bytes,
+                        "has_gather4_or_scatter4": has_g4_s4,
                         "async_offsets": a_offs[:16],
                         "warp_offsets": w_offs[:16],
                     },

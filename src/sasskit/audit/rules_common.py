@@ -1,4 +1,4 @@
-"""Common silicon-law audit rules COM-001 through COM-023 (all Blackwell targets, RD1-RD12)."""
+"""Common silicon-law audit rules COM-001 through COM-027 (all Blackwell targets, RD1-RD13)."""
 
 from __future__ import annotations
 
@@ -4845,11 +4845,1463 @@ def rule_com_023_ucgabar_relaxed(ctx: AuditContext) -> list[AuditFinding]:
     ]
 
 
+# ---------------------------------------------------------------------------
+# RD13 (Wave 9: HH/II/JJ): CS2R.64/CS2UR Stale-Read (COM-024), USETMAXREG
+# Spin Leak & 3-WG 504 Cap (COM-025), BAR 0 / 20-Bit expect_tx / POPC (COM-026),
+# and TMA P0 Hardware Traps & 0x080 Swizzle Alignment (COM-027)
+# ---------------------------------------------------------------------------
+
+_CS2UR_UDP_ALU_BYPASS_OPS = frozenset({
+    "UIADD3", "UIMAD", "ULOP3", "USHF", "ULEA", "UISETP", "UFSETP",
+    "UPLOP3", "UFLO", "UPOPC", "USEL", "UPRMT", "USGXT", "UFFMA",
+    "UFMUL", "UFADD", "UFHADD", "UFHFMA", "UIMNMX", "UVIMNMX",
+    "UFMNMX", "UVIADD", "UIADD", "UBREV", "UF2FP", "UFSEL",
+    "UFSET", "UFRND", "UF2I", "UF2IP", "UI2F", "UI2FP",
+})
+_STALL_CHAIN_STOP_OPS = frozenset({
+    "BAR", "BSYNC", "WARPSYNC", "CALL", "RET", "EXIT", "TRAP",
+})
+_NTID_DIRECTIVE_RE = re.compile(
+    r"^\.(?:reqntid|maxntid|ntid|launch_bounds)\s+(.+)$", re.IGNORECASE
+)
+_NTID_COMMENT_RE = re.compile(
+    r"(?:EIATTR_REQNTID|reqntid|maxntid|blockDim)\s*[=:(]\s*(\d+)(?:\s*[,xX]\s*(\d+))?(?:\s*[,xX]\s*(\d+))?",
+    re.IGNORECASE,
+)
+_TMA_SWIZZLE_DIRECTIVE_RE = re.compile(
+    r"(?:tma_swizzle|swizzle(?:_mode)?)\s*[=:\s]\s*(SWZ_NONE|SWZ_32B|SWZ_64B|SWZ_128B|ATOM_32B_FLIP_8B|ATOM_32B|ATOM_64B|FLIP_8B)\b",
+    re.IGNORECASE,
+)
+_TMA_BOXDIM_RE = re.compile(
+    r"(?:\.tma_boxdim\s+(\d+)\s*,\s*(\d+)|boxDim\s*\[\s*1\s*\]\s*=\s*(\d+)|bdim1\s*=\s*(\d+))",
+    re.IGNORECASE,
+)
+_SIGNED_INT_RE = re.compile(r"^[+-]?(?:0x[0-9a-fA-F]+|\d+)$")
+_TMA_SMEM_OFF_RE = re.compile(r"\[\s*([^\]]+)\s*\]")
+
+# Certified RD13 7-mode TMA swizzle hardware involutions & minimum period alignments
+TMA_SWIZZLE_MIN_ALIGN: dict[str, int] = {
+    "SWZ_NONE": 128,
+    "SWZ_32B": 256,
+    "SWZ_64B": 512,
+    "SWZ_128B": 1024,
+    "ATOM_32B": 512,
+    "ATOM_32B_FLIP_8B": 512,
+    "FLIP_8B": 512,
+    "ATOM_64B": 256,
+}
+
+
+def tma_swizzle_physical_addr(addr: int, swizzle_mode: str) -> int:
+    """Exact RD13 closed-form physical TMA swizzle involution ``f(A)`` on absolute CTA SMEM address ``A``."""
+    m = swizzle_mode.strip().upper()
+    a = int(addr)
+    if m == "SWZ_NONE":
+        return a
+    if m == "SWZ_32B":
+        return a ^ ((a & 0x080) >> 3)
+    if m == "SWZ_64B":
+        return a ^ ((a & 0x180) >> 3)
+    if m == "SWZ_128B":
+        return a ^ ((a & 0x380) >> 3)
+    if m == "ATOM_32B":
+        return a ^ ((a & 0x180) >> 2)
+    if m in ("ATOM_32B_FLIP_8B", "FLIP_8B"):
+        return a ^ ((a & 0x180) >> 2) ^ ((a & 0x080) >> 4)
+    if m == "ATOM_64B":
+        return a ^ ((a & 0x080) >> 1)
+    raise ValueError(f"Unknown TMA swizzle mode: {swizzle_mode!r}")
+
+
+def validate_tma_gather4_scatter4_boxdim(box_dim_1: int) -> bool:
+    """Return True iff ``boxDim[1] == 1`` (required by GATHER4 & SCATTER4; ``!= 1`` traps ``rc=715``)."""
+    return int(box_dim_1) == 1
+
+
+def validate_tma_swizzle_alignment(
+    smem_phys_addr: int,
+    swizzle_mode: str,
+    *,
+    direction: str = "G2S",
+) -> dict[str, Any]:
+    """Validate TMA SMEM alignment, direction legality, and ``0x080`` swizzle phase-shift (RD13 HH)."""
+    mode = swizzle_mode.strip().upper()
+    if mode == "FLIP_8B":
+        mode = "ATOM_32B_FLIP_8B"
+    if mode not in TMA_SWIZZLE_MIN_ALIGN:
+        raise ValueError(f"Unknown TMA swizzle mode: {swizzle_mode!r}")
+    dir_u = direction.strip().upper()
+    addr = int(smem_phys_addr)
+    req_align = TMA_SWIZZLE_MIN_ALIGN[mode]
+
+    if addr % 128 != 0:
+        return {
+            "ok": False,
+            "trap": "tma_smem_align_128b_trap716",
+            "cuda_rc": 716,
+            "swizzle_mode": mode,
+            "direction": dir_u,
+            "smem_addr": addr,
+            "required_align_bytes": req_align,
+            "detail": f"SMEM address 0x{addr:x} is not 128 B-aligned (unconditional rc=716 even under SWZ_NONE).",
+        }
+    if mode == "ATOM_32B_FLIP_8B" and dir_u == "S2G":
+        return {
+            "ok": False,
+            "trap": "tma_flip8b_s2g_trap715",
+            "cuda_rc": 715,
+            "swizzle_mode": mode,
+            "direction": dir_u,
+            "smem_addr": addr,
+            "required_align_bytes": req_align,
+            "detail": "ATOM_32B_FLIP_8B is illegal for UTMASTG (S2G) and traps rc=715 on SM120 & B300.",
+        }
+    if mode == "ATOM_64B" and dir_u == "G2S":
+        return {
+            "ok": False,
+            "trap": "tma_atom64b_g2s_trap715",
+            "cuda_rc": 715,
+            "swizzle_mode": mode,
+            "direction": dir_u,
+            "smem_addr": addr,
+            "required_align_bytes": req_align,
+            "detail": "ATOM_64B is illegal for UTMALDG (G2S) and traps rc=715 on SM120 & B300.",
+        }
+    if addr % req_align != 0:
+        return {
+            "ok": False,
+            "trap": "tma_swizzle_0x080_phase_shift",
+            "cuda_rc": 0,
+            "swizzle_mode": mode,
+            "direction": dir_u,
+            "smem_addr": addr,
+            "required_align_bytes": req_align,
+            "swizzled_base": tma_swizzle_physical_addr(addr, mode),
+            "detail": (
+                f"SMEM base 0x{addr:x} is 128 B-aligned but violates {mode}'s {req_align} B "
+                "absolute-SMEM swizzle period (0x080 phase-shift trap: 0 trap, 100% silent corruption!)."
+            ),
+        }
+    return {
+        "ok": True,
+        "trap": None,
+        "cuda_rc": 0,
+        "swizzle_mode": mode,
+        "direction": dir_u,
+        "smem_addr": addr,
+        "required_align_bytes": req_align,
+        "swizzled_base": tma_swizzle_physical_addr(addr, mode),
+        "detail": "OK",
+    }
+
+
+def _parse_signed_int_tok(tok: str) -> int | None:
+    s = tok.strip()
+    if not _SIGNED_INT_RE.match(s):
+        return None
+    try:
+        return int(s, 0)
+    except ValueError:
+        return None
+
+
+def _extract_kernel_thread_count(k: KernelIR) -> int | None:
+    """Extract CTA thread count from `.reqntid` / `.maxntid` / `.launch_bounds` directives or comments."""
+    for d in k.directives:
+        m = _NTID_DIRECTIVE_RE.match(d.strip().rstrip(";"))
+        if m:
+            nums = [int(x, 0) for x in re.findall(r"0x[0-9a-fA-F]+|\d+", m.group(1))]
+            if nums:
+                prod = 1
+                for v in nums[:3]:
+                    prod *= max(1, v)
+                return prod
+    m_c = _NTID_COMMENT_RE.search(k.raw_text or "")
+    if m_c:
+        prod = int(m_c.group(1))
+        if m_c.group(2):
+            prod *= int(m_c.group(2))
+        if m_c.group(3):
+            prod *= int(m_c.group(3))
+        return prod
+    return None
+
+
+def _parse_bar_insn(
+    ins: SassInsn,
+    r_const: dict[int, int],
+    ur_const: dict[int, int],
+) -> dict[str, Any] | None:
+    """Parse `BAR.{SYNC,ARV,ARRIVE,RED.POPC,RED.AND,RED.OR}` operands into structured fields."""
+    if ins.guard == "@!PT" or ins.base_op.upper() != "BAR":
+        return None
+    if ins.has_modifier("RED"):
+        if ins.has_modifier("POPC"):
+            kind = "RED_POPC"
+        elif ins.has_modifier("AND"):
+            kind = "RED_AND"
+        elif ins.has_modifier("OR"):
+            kind = "RED_OR"
+        else:
+            kind = "RED"
+        ops = list(ins.operands)
+        # Trailing operand on BAR.RED.* is predicate [!]P0..P6 / PT
+        if ops and _is_pred_token(ops[-1]):
+            ops = ops[:-1]
+        if len(ops) == 1:
+            id_tok, cnt_tok = ops[0].strip(), None
+        elif len(ops) == 2:
+            id_tok, cnt_tok = ops[0].strip(), ops[1].strip()
+        elif len(ops) >= 3:
+            id_tok, cnt_tok = ops[1].strip(), ops[2].strip()
+        else:
+            return None
+    elif ins.has_modifier("ARV") or ins.has_modifier("ARRIVE"):
+        kind = "ARV"
+        if not ins.operands:
+            return None
+        id_tok = ins.operands[0].strip()
+        cnt_tok = ins.operands[1].strip() if len(ins.operands) >= 2 else None
+    else:
+        kind = "SYNC"
+        if not ins.operands:
+            return None
+        id_tok = ins.operands[0].strip()
+        cnt_tok = ins.operands[1].strip() if len(ins.operands) >= 2 else None
+
+    def _resolve_val(tok: str | None) -> tuple[int | None, bool]:
+        if tok is None:
+            return None, False
+        t = tok.strip()
+        v = _parse_signed_int_tok(t)
+        if v is not None:
+            return v, False
+        tu = t.upper()
+        if tu in ("RZ", "URZ"):
+            return 0, True
+        m_u = re.fullmatch(r"UR(\d+)", tu)
+        if m_u:
+            return ur_const.get(int(m_u.group(1))), True
+        m_r = re.fullmatch(r"R(\d+)", tu)
+        if m_r:
+            return r_const.get(int(m_r.group(1))), True
+        return None, False
+
+    bar_id, id_is_reg = _resolve_val(id_tok)
+    cnt_val, cnt_is_reg = _resolve_val(cnt_tok)
+    return {
+        "kind": kind,
+        "bar_id": bar_id,
+        "bar_id_tok": id_tok,
+        "id_is_reg": id_is_reg,
+        "count": cnt_val,
+        "count_tok": cnt_tok,
+        "count_is_reg": cnt_is_reg,
+    }
+
+
+def rule_com_024_cs2r64_and_cs2ur_stale_read(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-024: P0 `CS2R.64` Symmetric `lo=6/hi=6` (`S<=5`) & SM120 `CS2UR.32/64` (`S=4..5` into `UMOV`/`MOV R,UR`) Stale-Read Guard (RD13 JJ-14, II-13)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("common", {})
+    cs2r_32_floor = int(cfg.get("cs2r_32_floor", 4))
+    cs2r_64_floor = int(cfg.get("cs2r_64_floor", 6))
+    cs2ur_udp_floor = int(cfg.get("cs2ur_udp_alu_floor", 4))
+    cs2ur_non_alu_floor = int(cfg.get("cs2ur_non_alu_floor", 6))
+    is_b300 = canonical_arch(ctx.arch) in SM103A_FAMILY
+
+    blk_ranges = [(blk.start, blk.end) for blk in k.blocks] if k.blocks else [(0, len(k.insns))]
+
+    cs2r64_hazards: list[dict[str, Any]] = []
+    cs2r32_hazards: list[dict[str, Any]] = []
+    cs2ur_hazards: list[dict[str, Any]] = []
+
+    for b_start, b_end in blk_ranges:
+        for i in range(b_start, b_end):
+            ins = k.insns[i]
+            if ins.guard == "@!PT" or ins.ctrl is None:
+                continue
+            op = ins.base_op.upper()
+
+            if op == "CS2R":
+                is_32 = ins.has_modifier("32")
+                dsts = ins.dst_gprs()
+                if not dsts:
+                    continue
+                rd_lo = min(dsts)
+                live_regs = {rd_lo} if is_32 else set(dsts)
+                req = cs2r_32_floor if is_32 else cs2r_64_floor
+
+                acc_cy = 0
+                for j in range(i + 1, b_end):
+                    prev = k.insns[j - 1]
+                    acc_cy += prev.ctrl.stall if prev.ctrl is not None else 1
+                    if acc_cy >= req:
+                        break
+                    cons = k.insns[j]
+                    if cons.guard == "@!PT":
+                        continue
+                    c_op = cons.base_op.upper()
+                    if c_op in _STALL_CHAIN_STOP_OPS:
+                        break
+                    hits = live_regs & set(cons.src_gprs())
+                    if hits:
+                        if is_32:
+                            half = "lo"
+                        else:
+                            has_lo = rd_lo in hits
+                            has_hi = (rd_lo + 1) in hits
+                            half = "both" if (has_lo and has_hi) else ("lo" if has_lo else "hi")
+                        rec = {
+                            "producer_idx": i,
+                            "consumer_idx": j,
+                            "producer_op": ins.opcode_full,
+                            "consumer_op": cons.opcode_full,
+                            "regs": [f"R{r}" for r in sorted(hits)],
+                            "half": half,
+                            "have_cycles": acc_cy,
+                            "required_cycles": req,
+                        }
+                        if is_32:
+                            cs2r32_hazards.append(rec)
+                        else:
+                            cs2r64_hazards.append(rec)
+                    gp = cons.guard_pred()
+                    is_uncond = gp is None or gp[0] in ("PT", "UPT")
+                    if is_uncond:
+                        live_regs -= set(cons.dst_gprs())
+                        if not live_regs:
+                            break
+
+            elif op == "CS2UR" and not is_b300:
+                is_32 = ins.has_modifier("32")
+                dsts = ins.dst_ugprs()
+                if not dsts:
+                    continue
+                urd_lo = min(dsts)
+                live_urs = {urd_lo} if is_32 else set(dsts)
+
+                acc_cy = 0
+                for j in range(i + 1, b_end):
+                    prev = k.insns[j - 1]
+                    acc_cy += prev.ctrl.stall if prev.ctrl is not None else 1
+                    if acc_cy >= cs2ur_non_alu_floor:
+                        break
+                    cons = k.insns[j]
+                    if cons.guard == "@!PT":
+                        continue
+                    c_op = cons.base_op.upper()
+                    if c_op in _STALL_CHAIN_STOP_OPS:
+                        break
+                    hits = live_urs & _consumer_read_ugprs(cons)
+                    if hits:
+                        is_udp_alu = c_op in _CS2UR_UDP_ALU_BYPASS_OPS
+                        req = cs2ur_udp_floor if is_udp_alu else cs2ur_non_alu_floor
+                        if acc_cy < req:
+                            if is_32:
+                                half = "lo"
+                            else:
+                                has_lo = urd_lo in hits
+                                has_hi = (urd_lo + 1) in hits
+                                half = "both" if (has_lo and has_hi) else ("lo" if has_lo else "hi")
+                            cs2ur_hazards.append({
+                                "producer_idx": i,
+                                "consumer_idx": j,
+                                "producer_op": ins.opcode_full,
+                                "consumer_op": cons.opcode_full,
+                                "consumer_pipe": "udp_alu_bypass" if is_udp_alu else "non_alu_umov_or_mov_r_ur",
+                                "regs": [f"UR{u}" for u in sorted(hits)],
+                                "half": half,
+                                "have_cycles": acc_cy,
+                                "required_cycles": req,
+                            })
+                    gp = cons.guard_pred()
+                    is_uncond = gp is None or gp[0] in ("PT", "UPT")
+                    if is_uncond:
+                        live_urs -= set(cons.dst_ugprs())
+                        if not live_urs:
+                            break
+
+    findings: list[AuditFinding] = []
+    if cs2r64_hazards:
+        idxs = sorted({idx for h in cs2r64_hazards for idx in (int(h["producer_idx"]), int(h["consumer_idx"]))})
+        s0 = cs2r64_hazards[0]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-024",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 CS2R.64 Symmetric lo=6/hi=6 Stale-Read Hazard (S <= 5)",
+                detail=(
+                    f"{len(cs2r64_hazards)} 64-bit CS2R -> consumer edge(s) violate Blackwell's symmetric "
+                    f"lo={cs2r_64_floor}c / hi={cs2r_64_floor}c latency floor (e.g. insn {s0['producer_idx']} "
+                    f"{s0['producer_op']} -> insn {s0['consumer_idx']} {s0['consumer_op']} on "
+                    f"{','.join(s0['regs'])} [{s0['half']}]: have={s0['have_cycles']}c < {cs2r_64_floor}c). "
+                    "On BOTH SM120 and B300 (RD13 JJ-14, II-13), BOTH R_lo (Rd) and R_hi (Rd+1) read "
+                    "STALE at S=1..5 across MOV, IADD3, and LOP3 (Y=0/1); enforce stall >= 6c (or use CS2R.32 at 4c)."
+                ),
+                estimated_impact="Correctness / silent stale 64-bit CS2R timer/sysreg read",
+                recommended_pass="tune",
+                metadata={
+                    "kind": "cs2r64_stale_read",
+                    "hazard_count": len(cs2r64_hazards),
+                    "required_cycles": cs2r_64_floor,
+                    "hazards": cs2r64_hazards[:32],
+                },
+            )
+        )
+
+    if cs2r32_hazards:
+        idxs = sorted({idx for h in cs2r32_hazards for idx in (int(h["producer_idx"]), int(h["consumer_idx"]))})
+        s0 = cs2r32_hazards[0]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-024",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title=f"P0 CS2R.32 Stale-Read Hazard (S < {cs2r_32_floor})",
+                detail=(
+                    f"{len(cs2r32_hazards)} CS2R.32 -> consumer edge(s) violate Blackwell's {cs2r_32_floor}c "
+                    f"latency floor (e.g. insn {s0['producer_idx']} -> insn {s0['consumer_idx']}: "
+                    f"have={s0['have_cycles']}c < {cs2r_32_floor}c; RD13 JJ-14, II-13)."
+                ),
+                estimated_impact="Correctness / silent stale CS2R.32 read",
+                recommended_pass="tune",
+                metadata={
+                    "kind": "cs2r32_stale_read",
+                    "hazard_count": len(cs2r32_hazards),
+                    "required_cycles": cs2r_32_floor,
+                    "hazards": cs2r32_hazards[:32],
+                },
+            )
+        )
+
+    if cs2ur_hazards:
+        idxs = sorted({idx for h in cs2ur_hazards for idx in (int(h["producer_idx"]), int(h["consumer_idx"]))})
+        s0 = cs2ur_hazards[0]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-024",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 SM120 CS2UR.32/64 Consumer-Pipe Stale-Read Hazard (S=4..5 into UMOV/MOV R,UR)",
+                detail=(
+                    f"{len(cs2ur_hazards)} CS2UR -> consumer edge(s) violate SM120's consumer-pipe-dependent "
+                    f"stall floor (e.g. insn {s0['producer_idx']} {s0['producer_op']} -> insn "
+                    f"{s0['consumer_idx']} {s0['consumer_op']} on {','.join(s0['regs'])} [{s0['half']}, "
+                    f"{s0['consumer_pipe']}]: have={s0['have_cycles']}c < {s0['required_cycles']}c). "
+                    "On SM120 (RD13 JJ-14), CS2UR.32/64 is 100% symmetric (UR_lo == UR_hi): 4c into UDP "
+                    "ALU bypass (UIADD3), but STALE at S=4,5 -> requires >= 6c into non-bypass UMOV UR,UR "
+                    "and cross-domain MOV R,UR (note: CS2UR is SM120-only and absent on B300)."
+                ),
+                estimated_impact="Correctness / silent stale uniform sysreg read",
+                recommended_pass="tune",
+                metadata={
+                    "kind": "cs2ur_stale_read",
+                    "hazard_count": len(cs2ur_hazards),
+                    "udp_alu_floor": cs2ur_udp_floor,
+                    "non_alu_floor": cs2ur_non_alu_floor,
+                    "hazards": cs2ur_hazards[:32],
+                },
+            )
+        )
+
+    return findings
+
+
+def _parse_usetmaxreg_target(ins: SassInsn) -> tuple[str, int | None]:
+    """Parse ``USETMAXREG.{DEALLOC,DEC,TRY_ALLOC,INC}`` -> ``(kind, target_regs_or_None)``."""
+    if ins.has_modifier("TRY_ALLOC") or ins.has_modifier("INC"):
+        kind = "try_alloc"
+    elif ins.has_modifier("DEALLOC") or ins.has_modifier("DEC"):
+        kind = "dealloc"
+    else:
+        kind = "other"
+    target: int | None = None
+    for tok in reversed(ins.operands):
+        v = _parse_signed_int_tok(tok)
+        if v is not None and v >= 0:
+            target = v
+            break
+    return kind, target
+
+
+def rule_com_025_usetmaxreg_spin_and_3wg_cap(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-025: P0 Ungated `USETMAXREG.TRY_ALLOC` Spin-Wait Leak (`+21-44 W`) & `3-WG CTAPOOL = 504` Cap (RD13 JJ-8..12, II-6..8)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    smr_insns = [
+        ins
+        for ins in k.insns
+        if ins.guard != "@!PT" and ins.base_op.upper() in ("USETMAXREG", "SETMAXREG")
+    ]
+    if not smr_insns:
+        return []
+
+    cfg = ctx.laws.get("common", {})
+    cap_3wg = int(cfg.get("usetmaxreg_3wg_ctapool_cap", 504))
+    granule = int(cfg.get("usetmaxreg_granule", 8))
+    is_b300 = canonical_arch(ctx.arch) in SM103A_FAMILY
+    ur_const, r_const = _collect_static_reg_consts(k)
+
+    def _is_full_cta_bar0(ins: SassInsn) -> bool:
+        b = _parse_bar_insn(ins, r_const, ur_const)
+        return b is not None and b["kind"] == "SYNC" and b["bar_id"] == 0 and b["count_tok"] is None
+
+    def _is_producer_consumer_gate(ins: SassInsn) -> bool:
+        op = ins.base_op.upper()
+        if op == "BAR":
+            b = _parse_bar_insn(ins, r_const, ur_const)
+            if b is None:
+                return False
+            if b["kind"] == "ARV":
+                return True
+            if b["bar_id"] is not None and b["bar_id"] != 0:
+                return True
+            if b["bar_id"] is None and b["bar_id_tok"]:
+                # Dynamic named barrier register
+                return True
+            return False
+        if op == "SYNCS":
+            # Non-ARRIVE SYNCS wait (PHASECHK / WAIT / TRYWAIT) gates consumer warpgroup
+            return not (ins.has_modifier("ARRIVE") and not ins.has_modifier("PHASECHK") and not ins.has_modifier("TRYWAIT"))
+        return False
+
+    def _in_spin_loop(idx: int) -> bool:
+        if k.loop_of(idx) is not None:
+            return True
+        blk = k.block_of(idx)
+        end = min(blk.end if blk is not None else len(k.insns), idx + 6)
+        for j in range(idx + 1, end):
+            nj = k.insns[j]
+            if nj.base_op.upper() == "BRA":
+                tgt = nj.branch_target_label()
+                if tgt and tgt in k.labels and k.labels[tgt] <= idx:
+                    return True
+                if nj.has_modifier("U"):
+                    return True
+        return False
+
+    # (a) Forward CFG dataflow: is USETMAXREG.TRY_ALLOC / INC reachable from entry or full-CTA BAR.SYNC 0
+    #     WITHOUT passing through a producer-consumer named BAR / SYNCS gate?
+    ungated_sites: list[dict[str, Any]] = []
+    if k.blocks:
+        num_b = len(k.blocks)
+        ung_in = [False] * num_b
+        ung_out = [False] * num_b
+        ung_in[0] = True
+        changed = True
+        while changed:
+            changed = False
+            for blk in k.blocks:
+                b = blk.id
+                u = ung_in[b]
+                for i in range(blk.start, blk.end):
+                    ins = k.insns[i]
+                    if ins.guard == "@!PT":
+                        continue
+                    if _is_full_cta_bar0(ins):
+                        u = True
+                    elif _is_producer_consumer_gate(ins):
+                        u = False
+                if u != ung_out[b]:
+                    ung_out[b] = u
+                    changed = True
+                if u:
+                    for succ in blk.succ:
+                        if 0 <= succ < num_b and not ung_in[succ]:
+                            ung_in[succ] = True
+                            changed = True
+
+        for blk in k.blocks:
+            u = ung_in[blk.id]
+            for i in range(blk.start, blk.end):
+                ins = k.insns[i]
+                if ins.guard == "@!PT":
+                    continue
+                if _is_full_cta_bar0(ins):
+                    u = True
+                elif _is_producer_consumer_gate(ins):
+                    u = False
+                elif ins.base_op.upper() in ("USETMAXREG", "SETMAXREG"):
+                    kind, tgt_r = _parse_usetmaxreg_target(ins)
+                    if kind == "try_alloc" and u:
+                        ungated_sites.append({
+                            "idx": i,
+                            "opcode": ins.opcode_full,
+                            "target_regs": tgt_r,
+                            "in_spin_loop": _in_spin_loop(i),
+                        })
+    else:
+        u = True
+        for ins in k.insns:
+            if ins.guard == "@!PT":
+                continue
+            if _is_full_cta_bar0(ins):
+                u = True
+            elif _is_producer_consumer_gate(ins):
+                u = False
+            elif ins.base_op.upper() in ("USETMAXREG", "SETMAXREG"):
+                kind, tgt_r = _parse_usetmaxreg_target(ins)
+                if kind == "try_alloc" and u:
+                    ungated_sites.append({
+                        "idx": ins.idx,
+                        "opcode": ins.opcode_full,
+                        "target_regs": tgt_r,
+                        "in_spin_loop": _in_spin_loop(ins.idx),
+                    })
+
+    findings: list[AuditFinding] = []
+    if ungated_sites:
+        idxs = [int(s["idx"]) for s in ungated_sites]
+        any_spin = any(bool(s["in_spin_loop"]) for s in ungated_sites)
+        leak_str = (
+            "+21.12 W (1 CTA) / +29.63 W (2 CTAs) / +13.76 W active FFMA (failed TRY_ALLOC ~12-13c)"
+            if is_b300
+            else "+44.07 W sleep / +32.48 W + +3.02% compute slowdown under active FFMA (failed TRY_ALLOC ~13.5-14c)"
+        )
+        findings.append(
+            AuditFinding(
+                rule_id="COM-025",
+                severity="critical" if any_spin else "high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 Ungated USETMAXREG.TRY_ALLOC Spin-Wait Power Leak (+21-44 W)",
+                detail=(
+                    f"{len(ungated_sites)} USETMAXREG.TRY_ALLOC/INC site(s) are reachable from kernel "
+                    "entry or a full-CTA BAR.SYNC 0 (__syncthreads()) without a preceding named "
+                    "BAR.ARRIVE/BAR.SYNC (BAR 1..15) or SYNCS mbarrier gate after producer DEALLOC. "
+                    f"ptxas lowers setmaxnreg.inc to a tight BRA.U !UP0 loop with ZERO NANOSLEEP "
+                    f"({leak_str}; RD13 JJ-11/12, II-8). Gate consumer setmaxnreg.inc behind a single "
+                    "named BAR.ARRIVE (post-DEALLOC) + BAR.SYNC (non-0 barrier ID)."
+                ),
+                estimated_impact=f"Eliminates {leak_str}",
+                recommended_pass=None,
+                metadata={
+                    "kind": "usetmaxreg_ungated_spin_leak",
+                    "count": len(ungated_sites),
+                    "in_spin_loop": any_spin,
+                    "sites": ungated_sites[:32],
+                },
+            )
+        )
+
+    # (b) P0 3-WG (384-thread) CTAPOOL = 504 hard cap (4-WG 512/512 fits cleanly!)
+    threads = _extract_kernel_thread_count(k)
+    if threads == 384:
+        deallocs: list[tuple[int, int]] = []
+        inc_allocs: list[tuple[int, int]] = []
+        all_targets: list[tuple[int, str, int]] = []
+        for ins in smr_insns:
+            kind, tgt = _parse_usetmaxreg_target(ins)
+            if tgt is None:
+                continue
+            rounded = _round_up_granule(tgt, granule)
+            all_targets.append((ins.idx, kind, rounded))
+            if kind == "dealloc":
+                deallocs.append((ins.idx, rounded))
+            elif kind == "try_alloc":
+                inc_allocs.append((ins.idx, rounded))
+
+        regcount_g = _round_up_granule(k.regcount, granule) if (k.regcount is not None and k.regcount > 0) else None
+        pool_sum: int | None = None
+        cap_reason = ""
+        cap_idxs: list[int] = [ins.idx for ins in smr_insns]
+
+        if len(all_targets) >= 3:
+            # 3+ explicit WG register target directives (e.g. 160 + 176 + 176 = 512 > 504)
+            chosen = all_targets[:3]
+            if deallocs and len(inc_allocs) >= 2:
+                chosen = [(deallocs[0][0], "dealloc", deallocs[0][1]), (inc_allocs[0][0], "try_alloc", inc_allocs[0][1]), (inc_allocs[1][0], "try_alloc", inc_allocs[1][1])]
+            s_val = sum(r for _, _, r in chosen)
+            if s_val > cap_3wg:
+                pool_sum = s_val
+                cap_idxs = [idx for idx, _, _ in chosen]
+                cap_reason = f"3-WG target sum {'+'.join(str(r) for _, _, r in chosen)} = {s_val} > {cap_3wg}"
+        elif len(deallocs) == 1 and len(inc_allocs) == 1:
+            d_idx, d_r = deallocs[0]
+            a_idx, a_r = inc_allocs[0]
+            if regcount_g is not None and (d_r + a_r + regcount_g) > cap_3wg:
+                pool_sum = d_r + a_r + regcount_g
+                cap_idxs = [d_idx, a_idx]
+                cap_reason = f"3-WG sum dec({d_r}) + inc({a_r}) + launch({regcount_g}) = {pool_sum} > {cap_3wg}"
+            elif (d_r + 2 * a_r) > cap_3wg and (regcount_g is None or a_r > regcount_g):
+                pool_sum = d_r + 2 * a_r
+                cap_idxs = [d_idx, a_idx]
+                cap_reason = f"3-WG 1-producer+2-consumer sum dec({d_r}) + 2*inc({a_r}) = {pool_sum} > {cap_3wg}"
+        elif regcount_g is not None and (3 * regcount_g) > cap_3wg:
+            pool_sum = 3 * regcount_g
+            cap_reason = f"3-WG launch regcount 3 * {regcount_g} = {pool_sum} > {cap_3wg}"
+
+        if pool_sum is not None:
+            findings.append(
+                AuditFinding(
+                    rule_id="COM-025",
+                    severity="critical",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(min(cap_idxs), max(cap_idxs) + 1),
+                    insn_indices=sorted(set(cap_idxs)),
+                    title=f"P0 3-WG CTAPOOL = {cap_3wg} Hard Cap Exceeded ({pool_sum} > {cap_3wg} Deadlock)",
+                    detail=(
+                        f"384-thread (3-warpgroup) USETMAXREG kernel exceeds hardware CTAPOOL cap "
+                        f"({cap_reason}). On Blackwell (RD13 II-6), 3-WG CTAs cap total allocated "
+                        f"regs/thread-sum strictly at {cap_3wg} (3x168, 8-reg granule, stranding 8 regs/thd; "
+                        "e.g. (160,176,176)=512 silently deadlocks forever in TRY_ALLOC, while 4-WG 512/512 fits!). "
+                        f"Keep 3-WG 8-reg-rounded sums <= {cap_3wg} (e.g. 40 + 232 + 232 = 504)."
+                    ),
+                    estimated_impact="Fatal infinite TRY_ALLOC hardware deadlock",
+                    recommended_pass=None,
+                    metadata={
+                        "kind": "usetmaxreg_3wg_ctapool_504_deadlock",
+                        "threads": threads,
+                        "pool_sum": pool_sum,
+                        "cap": cap_3wg,
+                        "reason": cap_reason,
+                        "count": 1,
+                    },
+                )
+            )
+
+    return findings
+
+
+def rule_com_026_bar0_partial_mbar_tx_and_popc(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-026: P0 `BAR 0` Partial-Count Trap 715, 20-Bit `mbarrier.expect_tx` (`rc=719`), SM120 `mbarrier` Traps, & `BAR.RED.POPC` 4-Warp Staircase (RD13 JJ-2..6, HH-B300-2b, II-9..10)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("common", {})
+    max_single_tx = int(cfg.get("mbar_expect_tx_max_single_bytes", (1 << 20) - 1))
+    max_cum_tx = int(cfg.get("mbar_expect_tx_max_cum_bytes", 1 << 20))
+    is_b300 = canonical_arch(ctx.arch) in SM103A_FAMILY
+    is_sm120 = canonical_arch(ctx.arch) in SM120_FAMILY
+
+    ur_const, r_const = _collect_static_reg_consts(k)
+    threads = _extract_kernel_thread_count(k)
+    findings: list[AuditFinding] = []
+
+    # (a) BAR 0 partial-count Trap 715, BAR.RED.POPC 4-warp SMSP staircase, & B300 reg-count BAR.SYNC
+    full_cta_bar0_idxs: list[int] = []
+    counted_bar0_sites: list[dict[str, Any]] = []
+    popc_cliff_sites: list[dict[str, Any]] = []
+    b300_reg_bar_idxs: list[int] = []
+
+    for ins in k.insns:
+        b = _parse_bar_insn(ins, r_const, ur_const)
+        if b is None:
+            continue
+        if b["kind"] == "SYNC" and b["bar_id"] == 0 and b["count_tok"] is None:
+            full_cta_bar0_idxs.append(ins.idx)
+        elif b["bar_id"] == 0 and b["count_tok"] is not None:
+            is_partial = (threads is None) or (b["count"] is None) or (b["count"] < threads)
+            if is_partial:
+                counted_bar0_sites.append({
+                    "idx": ins.idx,
+                    "opcode": ins.opcode_full,
+                    "kind": b["kind"],
+                    "count": b["count"],
+                    "count_tok": b["count_tok"],
+                })
+
+        if b["kind"] == "RED_POPC" and b["count"] is not None and b["count"] > 0:
+            warps = (b["count"] + 31) // 32
+            if warps > 4 and (warps % 4) != 0:
+                tier = (warps + 3) // 4
+                popc_cliff_sites.append({
+                    "idx": ins.idx,
+                    "opcode": ins.opcode_full,
+                    "threads": b["count"],
+                    "warps": warps,
+                    "smsp_tier": tier,
+                })
+
+        if is_b300 and b["kind"] == "SYNC" and b["count_is_reg"]:
+            b300_reg_bar_idxs.append(ins.idx)
+
+    if counted_bar0_sites and (
+        full_cta_bar0_idxs
+        or (threads is not None and any(s["count"] is not None and s["count"] < threads for s in counted_bar0_sites))
+    ):
+        all_idxs = sorted(full_cta_bar0_idxs + [int(s["idx"]) for s in counted_bar0_sites])
+        findings.append(
+            AuditFinding(
+                rule_id="COM-026",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(all_idxs[0], all_idxs[-1] + 1),
+                insn_indices=all_idxs,
+                title="P0 BAR 0 Partial-Count Collision With __syncthreads() (Trap 715)",
+                detail=(
+                    f"{len(counted_bar0_sites)} partial-count BAR 0 instruction(s) collide with "
+                    f"Barrier 0 ({len(full_cta_bar0_idxs)} full-CTA BAR.SYNC 0 site(s), threads={threads}). "
+                    "On BOTH SM120 and B300 (RD13 JJ-2, II-9), using partial-count BAR.{SYNC,RED,ARV} on "
+                    "Barrier 0 alongside __syncthreads() throws CUDA_ERROR_ILLEGAL_INSTRUCTION (715) "
+                    "whenever subgroups exit asynchronously; reserve BAR 0 strictly for full-CTA "
+                    "__syncthreads() and assign subgroup barriers to BAR 1..15."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "bar0_partial_count_trap715",
+                    "count": len(counted_bar0_sites),
+                    "full_cta_bar0_indices": full_cta_bar0_idxs,
+                    "sites": counted_bar0_sites[:32],
+                },
+            )
+        )
+
+    # (b) 20-bit mbarrier.expect_tx overflow Trap 719 (single >= 2^20 or cumulative > 2^20)
+    def _extract_syncs_tx_bytes(ins: SassInsn) -> int | None:
+        if ins.guard == "@!PT" or ins.base_op.upper() != "SYNCS":
+            return None
+        if not (ins.has_modifier("TRANS64") or ins.has_modifier("EXPECT_TX")):
+            return None
+        if ins.has_modifier("PHASECHK") or ins.has_modifier("TRYWAIT") or ins.has_modifier("WAIT"):
+            return None
+        if not (ins.has_modifier("ARRIVE") or ins.has_modifier("EXPECT_TX")):
+            return None
+        for tok in reversed(ins.operands):
+            t = tok.strip()
+            if "[" in t or _is_pred_token(t):
+                continue
+            v = _parse_signed_int_tok(t)
+            if v is not None:
+                return v
+            tu = t.upper()
+            m_u = re.fullmatch(r"UR(\d+)", tu)
+            if m_u:
+                return ur_const.get(int(m_u.group(1)))
+            m_r = re.fullmatch(r"R(\d+)", tu)
+            if m_r:
+                return r_const.get(int(m_r.group(1)))
+            break
+        return None
+
+    single_tx_sites: list[dict[str, Any]] = []
+    cum_tx_sites: list[dict[str, Any]] = []
+    blk_ranges = [(blk.start, blk.end) for blk in k.blocks] if k.blocks else [(0, len(k.insns))]
+
+    for b_start, b_end in blk_ranges:
+        cum_bytes = 0
+        cum_idxs: list[int] = []
+        reported_cum = False
+        for i in range(b_start, b_end):
+            ins = k.insns[i]
+            if ins.guard == "@!PT":
+                continue
+            op = ins.base_op.upper()
+            if op == "SYNCS" and (ins.has_modifier("PHASECHK") or ins.has_modifier("TRYWAIT") or ins.has_modifier("WAIT")):
+                cum_bytes = 0
+                cum_idxs = []
+                reported_cum = False
+                continue
+            if op == "BAR" and ins.has_modifier("SYNC"):
+                cum_bytes = 0
+                cum_idxs = []
+                reported_cum = False
+                continue
+            tx = _extract_syncs_tx_bytes(ins)
+            if tx is not None and tx > 0:
+                if tx > max_single_tx:
+                    single_tx_sites.append({"idx": i, "opcode": ins.opcode_full, "tx_bytes": tx})
+                cum_bytes += tx
+                cum_idxs.append(i)
+                if cum_bytes > max_cum_tx and not reported_cum:
+                    cum_tx_sites.append({
+                        "indices": list(cum_idxs),
+                        "cumulative_bytes": cum_bytes,
+                        "call_count": len(cum_idxs),
+                    })
+                    reported_cum = True
+
+    if single_tx_sites:
+        idxs = [int(s["idx"]) for s in single_tx_sites]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-026",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 20-Bit mbarrier.expect_tx Overflow (>= 2^20 B -> Trap 719)",
+                detail=(
+                    f"{len(single_tx_sites)} SYNCS.ARRIVE.TRANS64 expect_tx call(s) request >= 2^20 B "
+                    f"(e.g. {single_tx_sites[0]['tx_bytes']:,} B at insn {single_tx_sites[0]['idx']}). "
+                    "Blackwell mbarrier.expect_tx uses a 20-bit single-call byte counter (max 1,048,575 B); "
+                    "tx_bytes >= 1,048,576 (0x100000) deterministically traps CUDA_ERROR_LAUNCH_FAILED (719, RD13 HH-B300-2b)."
+                ),
+                estimated_impact="Fatal Trap 719 (CUDA_ERROR_LAUNCH_FAILED)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "mbar_expect_tx_20bit_trap719",
+                    "count": len(single_tx_sites),
+                    "max_single_bytes": max_single_tx,
+                    "sites": single_tx_sites[:32],
+                },
+            )
+        )
+
+    if cum_tx_sites and not single_tx_sites:
+        all_c = sorted({idx for s in cum_tx_sites for idx in s["indices"]})
+        findings.append(
+            AuditFinding(
+                rule_id="COM-026",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(all_c[0], all_c[-1] + 1),
+                insn_indices=all_c,
+                title="P0 Cumulative mbarrier.expect_tx Exceeds Signed 21-Bit Limit (> 2^20 B -> Trap 719)",
+                detail=(
+                    f"{len(cum_tx_sites)} unwaited expect_tx burst(s) accumulate > 2^20 B "
+                    f"(e.g. {cum_tx_sites[0]['cumulative_bytes']:,} B across {cum_tx_sites[0]['call_count']} calls). "
+                    "Blackwell's internal signed 21-bit tx-count [-2^20, 2^20-1] traps rc=719 above 1,048,576 B "
+                    "(e.g. N=129 x 8,192 B; RD13 HH-B300-2b). Keep cumulative outstanding tx_bytes <= 1,048,576 B."
+                ),
+                estimated_impact="Fatal Trap 719 (CUDA_ERROR_LAUNCH_FAILED)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "mbar_expect_tx_20bit_cumulative_trap719",
+                    "count": len(cum_tx_sites),
+                    "max_cum_bytes": max_cum_tx,
+                    "sites": cum_tx_sites[:16],
+                },
+            )
+        )
+
+    # (c) SM120 NANOSLEEP.SYNCS (+25.1 W) & mbarrier.test_wait livelock (W=32, 5,038c)
+    if is_sm120:
+        ns_syncs = [
+            ins.idx
+            for ins in k.insns
+            if ins.guard != "@!PT" and ins.base_op.upper() == "NANOSLEEP" and ins.has_modifier("SYNCS")
+        ]
+        if ns_syncs:
+            findings.append(
+                AuditFinding(
+                    rule_id="COM-026",
+                    severity="high",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(ns_syncs[0], ns_syncs[-1] + 1),
+                    insn_indices=ns_syncs,
+                    title="SM120 NANOSLEEP.SYNCS mbarrier Timeout Hint Power Trap (+25.1 W)",
+                    detail=(
+                        f"{len(ns_syncs)} NANOSLEEP.SYNCS instruction(s) detected on SM120. On SM120 "
+                        "(RD13 JJ-4), adding a timeout hint to mbarrier.try_wait worsens power by +25.1 W "
+                        "(252.4 W, 7.66x pJ_tot / 18.11x pJ_dyn worse than BAR.SYNC); drop the timeout hint "
+                        "or use hardware BAR.SYNC."
+                    ),
+                    estimated_impact="-25.1 W / up to 7.66x lower pJ_tot",
+                    recommended_pass=None,
+                    metadata={"kind": "sm120_nanosleep_syncs_power_trap", "count": len(ns_syncs)},
+                )
+            )
+
+        test_wait_loop = [
+            ins.idx
+            for ins in k.insns
+            if ins.guard != "@!PT"
+            and ins.base_op.upper() == "SYNCS"
+            and ins.has_modifier("PHASECHK")
+            and not ins.has_modifier("TRYWAIT")
+            and k.loop_of(ins.idx) is not None
+        ]
+        if test_wait_loop:
+            findings.append(
+                AuditFinding(
+                    rule_id="COM-026",
+                    severity="medium",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(test_wait_loop[0], test_wait_loop[-1] + 1),
+                    insn_indices=test_wait_loop,
+                    title="SM120 mbarrier.test_wait.parity Spin-Loop Livelock Risk at W=32 (5,038c)",
+                    detail=(
+                        f"{len(test_wait_loop)} SYNCS.PHASECHK (non-TRYWAIT test_wait) polling loop(s) "
+                        "detected on SM120. At W=32 on SM120 (RD13 JJ-4), mbarrier.test_wait spin livelocks "
+                        "at 5,038 cy; use hardware BAR.SYNC or mbarrier.try_wait without timeout."
+                    ),
+                    estimated_impact="Avoids 5,038c W=32 livelock on SM120",
+                    recommended_pass=None,
+                    metadata={"kind": "sm120_mbar_test_wait_livelock", "count": len(test_wait_loop)},
+                )
+            )
+
+    # (d) BAR.RED.POPC 4-warp SMSP staircase, pure-warp mbarrier energy advisory, & B300 reg-count BAR.SYNC
+    if popc_cliff_sites:
+        idxs = [int(s["idx"]) for s in popc_cliff_sites]
+        s0 = popc_cliff_sites[0]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-026",
+                severity="medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="BAR.RED.POPC 4-Warp SMSP-Occupancy Staircase Crossing (ceil(W/4))",
+                detail=(
+                    f"{len(popc_cliff_sites)} BAR.RED.POPC site(s) synchronize a non-multiple-of-4 warp count "
+                    f"(e.g. {s0['threads']} threads = W={s0['warps']} warps -> SMSP tier {s0['smsp_tier']}). "
+                    "On BOTH SM120 and B300 (RD13 JJ-6, II-10), BAR.RED.POPC follows a discrete 4-warp "
+                    "SMSP-occupancy staircase (+9.13/+9.31c at W=4->5, +16.22/+14.81c at W=8->9, "
+                    "+10.98..12.30c at 12->13/16->17/24->25; flat +2.0c/W inside each tier). Align "
+                    "warpgroups to multiples of 4 warps (128 threads); note BAR.RED.POPC beats optimal "
+                    "VOTE+ATOMS/VOTE+STS+REDUX by 4.86-5.33x pJ_dyn (-152..-158 W SM120 / -107.6 W B300)."
+                ),
+                estimated_impact="Avoids +9..16c discrete SMSP staircase jumps",
+                recommended_pass=None,
+                metadata={"kind": "bar_red_popc_4warp_staircase", "count": len(popc_cliff_sites), "sites": popc_cliff_sites[:16]},
+            )
+        )
+
+    syncs_arr = [
+        ins.idx
+        for ins in k.insns
+        if ins.guard != "@!PT" and ins.base_op.upper() == "SYNCS" and ins.has_modifier("ARRIVE") and not ins.has_modifier("TRANS64")
+    ]
+    syncs_wait = [
+        ins.idx
+        for ins in k.insns
+        if ins.guard != "@!PT" and ins.base_op.upper() == "SYNCS" and (ins.has_modifier("PHASECHK") or ins.has_modifier("TRYWAIT") or ins.has_modifier("WAIT"))
+    ]
+    has_async_engine = any(
+        ins.base_op.upper() in ("UTMALDG", "UTMASTG", "UBLKCP", "UBLKRED", "UTCBAR", "UTCCP", "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA")
+        for ins in k.insns
+    )
+    if syncs_arr and syncs_wait and not has_async_engine:
+        all_m = sorted(set(syncs_arr + syncs_wait))
+        ratio_str = "3.99x pJ_tot (-10.95 W)" if is_b300 else "3.61-5.75x pJ_tot / 4.97-11.57x pJ_dyn (-10..-51 W)"
+        findings.append(
+            AuditFinding(
+                rule_id="COM-026",
+                severity="medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(all_m[0], all_m[-1] + 1),
+                insn_indices=all_m,
+                title="Pure Warp-to-Warp mbarrier Sync (Prefer Hardware BAR.SYNC: 4-12x Energy Win)",
+                detail=(
+                    f"Detected {len(syncs_arr)} SYNCS.ARRIVE + {len(syncs_wait)} SYNCS wait site(s) "
+                    "without TMA/tcgen05 async transactions. For pure warp-to-warp CTA synchronization, "
+                    f"hardware BAR.SYNC saves {ratio_str} over mbarrier and clock-gates -24.6..-25.9 W "
+                    "below active NOP/NANOSLEEP(0) (0.50 warp arr/cy/SM controller across 16 IDs, RD13 JJ-4, II-9)."
+                ),
+                estimated_impact=f"{ratio_str} energy savings via hardware BAR.SYNC",
+                recommended_pass=None,
+                metadata={"kind": "mbar_pure_warp_energy_advisory", "arrive_count": len(syncs_arr), "wait_count": len(syncs_wait)},
+            )
+        )
+
+    if b300_reg_bar_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="COM-026",
+                severity="low",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(b300_reg_bar_idxs[0], b300_reg_bar_idxs[-1] + 1),
+                insn_indices=b300_reg_bar_idxs,
+                title="B300 Register-Count BAR.SYNC (+12.0c Penalty vs Immediate Count)",
+                detail=(
+                    f"{len(b300_reg_bar_idxs)} B300 BAR.SYNC instruction(s) pass a register thread count "
+                    "(24.7 + 2*W cy) instead of an immediate thread count (12.66 + 2*W cy). Switching to "
+                    "compile-time immediate count saves exact -12.00 cycles per barrier (RD13 II-9)."
+                ),
+                estimated_impact="-12.00 cycles per B300 BAR.SYNC",
+                recommended_pass=None,
+                metadata={"kind": "b300_bar_sync_reg_count_tax", "count": len(b300_reg_bar_idxs)},
+            )
+        )
+
+    return findings
+
+
+def _detect_tma_swizzle_mode(ins: SassInsn, kernel_swizzle: str | None) -> str | None:
+    """Detect TMA swizzle mode from instruction modifiers or kernel-level annotation."""
+    for mod_name in ("ATOM_32B_FLIP_8B", "FLIP_8B", "ATOM_64B", "ATOM_32B", "SWZ_128B", "SWZ_64B", "SWZ_32B", "SWZ_NONE"):
+        if ins.has_modifier(mod_name) or ins.has_modifier_substr(mod_name):
+            return "ATOM_32B_FLIP_8B" if mod_name == "FLIP_8B" else mod_name
+    return kernel_swizzle
+
+
+def _resolve_tma_smem_addrs(
+    ins: SassInsn,
+    r_const: dict[int, int],
+    ur_const: dict[int, int],
+) -> list[int]:
+    """Resolve static SMEM addresses (< 256 KiB) referenced by bracketed operands of a TMA op."""
+    addrs: list[int] = []
+    for tok in ins.operands:
+        s = tok.strip()
+        if "[" not in s or s.lower().startswith(("c[", "desc[", "gdesc[", "idesc[", "tmem[")):
+            continue
+        m_br = _TMA_SMEM_OFF_RE.search(s)
+        if not m_br:
+            continue
+        inner = m_br.group(1).strip()
+        # Case 1: pure literal [0x480]
+        lit = _parse_signed_int_tok(inner)
+        if lit is not None and 0 <= lit < 0x40000:
+            addrs.append(lit)
+            continue
+        # Case 2: [reg +/- imm] or [reg]
+        m_off = re.search(r"([+-])\s*(0x[0-9a-fA-F]+|\d+)\s*$", inner)
+        imm = 0
+        reg_part = inner
+        if m_off:
+            v = int(m_off.group(2), 0)
+            imm = -v if m_off.group(1) == "-" else v
+            reg_part = inner[: m_off.start()].strip()
+        regs = re.findall(r"\b(U?R\d+|U?RZ)\b", reg_part.upper())
+        if regs:
+            all_known = True
+            base_v = 0
+            for rt in regs:
+                if rt in ("RZ", "URZ"):
+                    continue
+                if rt.startswith("UR"):
+                    u = int(rt[2:])
+                    if u in ur_const:
+                        base_v += ur_const[u]
+                    else:
+                        all_known = False
+                else:
+                    r = int(rt[1:])
+                    if r in r_const:
+                        base_v += r_const[r]
+                    else:
+                        all_known = False
+            if all_known:
+                eff = base_v + imm
+                if 0 <= eff < 0x40000:
+                    addrs.append(eff)
+            elif m_off and 0 <= imm < 0x40000:
+                addrs.append(imm)
+    return addrs
+
+
+def rule_com_027_tma_p0_traps_and_swizzle_align(ctx: AuditContext) -> list[AuditFinding]:
+    """COM-027: P0 TMA Traps (`boxDim[1]!=1`, `UTMASTG`/`SCATTER4` `r<0`, `128 B` SMEM Align, `0x080` Swizzle Phase-Shift, Illegal Swizzle Dir, RD13 HH)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    tma_insns = [
+        ins
+        for ins in k.insns
+        if ins.guard != "@!PT" and ins.base_op.upper() in ("UTMALDG", "UTMASTG", "UTMAPF")
+    ]
+    if not tma_insns:
+        return []
+
+    ur_const, r_const = _collect_static_reg_consts(k)
+    has_ldsm_stsm = any(
+        ins.guard != "@!PT" and ins.base_op.upper() in ("LDSM", "STSM") for ins in k.insns
+    )
+
+    kernel_swizzle: str | None = None
+    m_swz = _TMA_SWIZZLE_DIRECTIVE_RE.search(k.raw_text or "")
+    if m_swz:
+        swz_tok = m_swz.group(1).upper()
+        kernel_swizzle = "ATOM_32B_FLIP_8B" if swz_tok == "FLIP_8B" else swz_tok
+
+    findings: list[AuditFinding] = []
+    align128_sites: list[dict[str, Any]] = []
+    phase080_crit_sites: list[dict[str, Any]] = []
+    phase080_adv_sites: list[dict[str, Any]] = []
+    flip8b_s2g_idxs: list[int] = []
+    atom64b_g2s_idxs: list[int] = []
+    neg_store_sites: list[dict[str, Any]] = []
+
+    has_g4_s4 = any(
+        ins.has_modifier("GATHER4") or ins.has_modifier("SCATTER4") for ins in tma_insns
+    )
+
+    # 1. GATHER4 / SCATTER4 boxDim[1] != 1 Trap 715
+    if has_g4_s4:
+        bad_bdim1: list[int] = []
+        for m_b in _TMA_BOXDIM_RE.finditer(k.raw_text or ""):
+            val_s = m_b.group(2) or m_b.group(3) or m_b.group(4)
+            if val_s is not None:
+                v = int(val_s, 0)
+                if not validate_tma_gather4_scatter4_boxdim(v):
+                    bad_bdim1.append(v)
+        if bad_bdim1:
+            g4s4_idxs = [
+                ins.idx for ins in tma_insns if ins.has_modifier("GATHER4") or ins.has_modifier("SCATTER4")
+            ]
+            findings.append(
+                AuditFinding(
+                    rule_id="COM-027",
+                    severity="critical",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(g4s4_idxs[0], g4s4_idxs[-1] + 1),
+                    insn_indices=g4s4_idxs,
+                    title="P0 TMA GATHER4/SCATTER4 boxDim[1] != 1 Unconditional Trap 715",
+                    detail=(
+                        f"GATHER4/SCATTER4 kernel specifies boxDim[1]={bad_bdim1[0]} (must be strictly 1). "
+                        "cuTensorMapEncodeTiled silently returns CUDA_SUCCESS for boxDim[1] > 1, but "
+                        "hardware UTMALDG.2D.GATHER4 & UTMASTG.2D.SCATTER4 unconditionally trap "
+                        "CUDA_ERROR_ILLEGAL_INSTRUCTION (715) on BOTH SM120 and B300 (RD13 HH-SM120-2f, HH-B300-1g)."
+                    ),
+                    estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                    recommended_pass=None,
+                    metadata={
+                        "kind": "tma_gather4_scatter4_boxdim1_trap715",
+                        "count": len(g4s4_idxs),
+                        "box_dim_1_values": bad_bdim1,
+                    },
+                )
+            )
+
+    for ins in tma_insns:
+        op = ins.base_op.upper()
+        if op == "UTMAPF":
+            continue
+        direction = "S2G" if op == "UTMASTG" else "G2S"
+        swz_mode = _detect_tma_swizzle_mode(ins, kernel_swizzle)
+
+        # 2. Illegal swizzle directions (FLIP_8B S2G -> 715, ATOM_64B G2S -> 715)
+        if direction == "S2G" and swz_mode == "ATOM_32B_FLIP_8B":
+            flip8b_s2g_idxs.append(ins.idx)
+        elif direction == "G2S" and swz_mode == "ATOM_64B":
+            atom64b_g2s_idxs.append(ins.idx)
+
+        # 3 & 4. 128 B SMEM align Trap 716 & 0x080 absolute-SMEM swizzle phase-shift
+        for addr in _resolve_tma_smem_addrs(ins, r_const, ur_const):
+            if addr % 128 != 0:
+                align128_sites.append({
+                    "idx": ins.idx,
+                    "opcode": ins.opcode_full,
+                    "smem_addr": addr,
+                    "mod_128": addr % 128,
+                })
+            elif swz_mode is not None:
+                req = TMA_SWIZZLE_MIN_ALIGN.get(swz_mode, 128)
+                if addr % req != 0:
+                    phase080_crit_sites.append({
+                        "idx": ins.idx,
+                        "opcode": ins.opcode_full,
+                        "smem_addr": addr,
+                        "swizzle_mode": swz_mode,
+                        "required_align_bytes": req,
+                    })
+            elif (addr & 0x80) != 0 and has_ldsm_stsm:
+                phase080_adv_sites.append({
+                    "idx": ins.idx,
+                    "opcode": ins.opcode_full,
+                    "smem_addr": addr,
+                })
+
+        # 5. UTMASTG / UTMASTG.2D.SCATTER4 negative coordinate (r < 0 / x < 0 -> Trap 715)
+        if op == "UTMASTG":
+            for tok in ins.operands:
+                t = tok.strip()
+                if t.lower().startswith(("desc[", "gdesc[", "c[", "tmem[")):
+                    continue
+                if "[" in t:
+                    continue
+                lit = _parse_signed_int_tok(t)
+                if lit is not None and (lit < 0 or lit >= 0x80000000):
+                    neg_store_sites.append({
+                        "idx": ins.idx,
+                        "opcode": ins.opcode_full,
+                        "operand": t,
+                        "coord_val": lit - 0x100000000 if lit >= 0x80000000 else lit,
+                    })
+                    break
+                tu = t.upper()
+                m_u = re.fullmatch(r"UR(\d+)", tu)
+                if m_u:
+                    v = ur_const.get(int(m_u.group(1)))
+                    if v is not None and v >= 0x80000000:
+                        neg_store_sites.append({
+                            "idx": ins.idx,
+                            "opcode": ins.opcode_full,
+                            "operand": t,
+                            "coord_val": v - 0x100000000,
+                        })
+                        break
+                m_r = re.fullmatch(r"R(\d+)", tu)
+                if m_r:
+                    v = r_const.get(int(m_r.group(1)))
+                    if v is not None and v >= 0x80000000:
+                        neg_store_sites.append({
+                            "idx": ins.idx,
+                            "opcode": ins.opcode_full,
+                            "operand": t,
+                            "coord_val": v - 0x100000000,
+                        })
+                        break
+
+    if align128_sites:
+        idxs = sorted({int(s["idx"]) for s in align128_sites})
+        findings.append(
+            AuditFinding(
+                rule_id="COM-027",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 TMA SMEM Address Not 128 B-Aligned (Trap 716 Even Under SWZ_NONE)",
+                detail=(
+                    f"{len(align128_sites)} TMA instruction(s) target a non-128 B-aligned SMEM address "
+                    f"(e.g. 0x{align128_sites[0]['smem_addr']:x} at insn {align128_sites[0]['idx']}). "
+                    "All 4 TMA engines (UTMALDG.2D, GATHER4, UTMASTG.2D, SCATTER4) require strict "
+                    "smem_addr % 128 == 0 even under SWZ_NONE, throwing Trap 716 (+16/+32/+64 B) on BOTH "
+                    "SM120 and B300 (RD13 HH-SM120-2f, HH-B300-1g)."
+                ),
+                estimated_impact="Fatal Trap 716 (CUDA_ERROR_MISALIGNED_ADDRESS)",
+                recommended_pass=None,
+                metadata={"kind": "tma_smem_align_128b_trap716", "count": len(align128_sites), "sites": align128_sites[:32]},
+            )
+        )
+
+    if phase080_crit_sites:
+        idxs = sorted({int(s["idx"]) for s in phase080_crit_sites})
+        s0 = phase080_crit_sites[0]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-027",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 TMA 0x080 Absolute-SMEM Swizzle Phase-Shift Corruption Trap",
+                detail=(
+                    f"{len(phase080_crit_sites)} swizzled TMA site(s) use a 128 B-aligned SMEM base that "
+                    f"misses full swizzle-period alignment (e.g. 0x{s0['smem_addr']:x} under {s0['swizzle_mode']} "
+                    f"requires {s0['required_align_bytes']} B alignment at insn {s0['idx']}). Hardware TMA "
+                    "swizzles on ABSOLUTE CTA SMEM address A (0x080 shift throws NO trap 716 yet causes "
+                    "100% silent data corruption across all 6 non-NONE modes; align bases to 256 B "
+                    "[SWZ_32B/ATOM_64B], 512 B [SWZ_64B/ATOM_32B/FLIP_8B], or 1,024 B [SWZ_128B], RD13 HH)."
+                ),
+                estimated_impact="Correctness / 100% silent swizzle corruption (no hardware trap)",
+                recommended_pass=None,
+                metadata={"kind": "tma_swizzle_0x080_phase_shift", "count": len(phase080_crit_sites), "sites": phase080_crit_sites[:32]},
+            )
+        )
+    elif phase080_adv_sites:
+        idxs = sorted({int(s["idx"]) for s in phase080_adv_sites})
+        findings.append(
+            AuditFinding(
+                rule_id="COM-027",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="TMA Odd-128 B (0x080) SMEM Base Phase-Shift Risk Under Swizzled LDSM/STSM",
+                detail=(
+                    f"{len(phase080_adv_sites)} TMA site(s) land on an odd 128 B SMEM offset "
+                    f"(e.g. 0x{phase080_adv_sites[0]['smem_addr']:x}) alongside LDSM/STSM. A single 8 B "
+                    "mbarrier placed before __align__(128) SMEM shifts the tile to 0x080 and causes "
+                    "100% silent corruption under any swizzle mode (align to 256/512/1,024 B, RD13 HH)."
+                ),
+                estimated_impact="100% silent swizzle corruption if descriptor is non-NONE",
+                recommended_pass=None,
+                metadata={"kind": "tma_swizzle_0x080_phase_shift_advisory", "count": len(phase080_adv_sites), "sites": phase080_adv_sites[:32]},
+            )
+        )
+
+    if neg_store_sites:
+        idxs = sorted({int(s["idx"]) for s in neg_store_sites})
+        s0 = neg_store_sites[0]
+        findings.append(
+            AuditFinding(
+                rule_id="COM-027",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 UTMASTG / SCATTER4 Negative Coordinate (r < 0 / x < 0) Trap 715",
+                detail=(
+                    f"{len(neg_store_sites)} UTMASTG/SCATTER4 store(s) pass a negative coordinate "
+                    f"({s0['operand']}={s0['coord_val']} at insn {s0['idx']}). While positive OOB rows "
+                    "r >= NROWS silently drop (rc=0), ANY negative store coordinate (r < 0 or x < 0) "
+                    "unconditionally throws CUDA_ERROR_ILLEGAL_INSTRUCTION (715) on BOTH SM120 and B300 "
+                    "(RD13 HH-SM120-2f, HH-B300-1g). Clamp/predicate all TMA store coordinates >= 0."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "tma_store_neg_coord_trap715", "count": len(neg_store_sites), "sites": neg_store_sites[:32]},
+            )
+        )
+
+    if flip8b_s2g_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="COM-027",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(flip8b_s2g_idxs[0], flip8b_s2g_idxs[-1] + 1),
+                insn_indices=flip8b_s2g_idxs,
+                title="P0 TMA ATOM_32B_FLIP_8B Illegal on UTMASTG (S2G Trap 715)",
+                detail=(
+                    f"{len(flip8b_s2g_idxs)} UTMASTG instruction(s) use ATOM_32B_FLIP_8B swizzle, "
+                    "which is legal for G2S (UTMALDG) ONLY and traps rc=715 on S2G on SM120 & B300 (RD13 HH)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "tma_flip8b_s2g_trap715", "count": len(flip8b_s2g_idxs)},
+            )
+        )
+
+    if atom64b_g2s_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="COM-027",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(atom64b_g2s_idxs[0], atom64b_g2s_idxs[-1] + 1),
+                insn_indices=atom64b_g2s_idxs,
+                title="P0 TMA ATOM_64B Illegal on UTMALDG (G2S Trap 715)",
+                detail=(
+                    f"{len(atom64b_g2s_idxs)} UTMALDG instruction(s) use ATOM_64B swizzle, "
+                    "which is legal for S2G (UTMASTG) ONLY and traps rc=715 on G2S on SM120 & B300 (RD13 HH)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "tma_atom64b_g2s_trap715", "count": len(atom64b_g2s_idxs)},
+            )
+        )
+
+    return findings
+
+
 def count_rd8_p0_soundness_violations(kernel: KernelIR, arch: str) -> dict[str, int]:
-    """Count critical RD8/RD9/RD10/RD11/RD12 P0 silicon soundness violations on ``kernel``.
+    """Count critical RD8-RD13 P0 silicon soundness violations on ``kernel``.
 
     Used fail-closed by Gate 1 (`CertificationFunnel._check_gate1` & `RewritePipeline`)
-    to block any schedule or rewrite that introduces a new P0 hardware corruption bug or Trap 715/719:
+    to block any schedule or rewrite that introduces a new P0 hardware corruption bug or Trap 715/716/719:
       - ``COM-014`` critical: ``[Wx:Y:S01] -> [Bx]`` (0% pass), ``DEPBAR.LE S<4`` (12.5-55% fail),
         ``S2UR`` missing ``write_bar``, ``R2UR`` Tier-3 Stage-0 ``12c(Y=0)``.
       - ``COM-015`` critical: single-buffered ``LDGSTS.E.BYPASS`` SMEM WAW across ``DEPBAR.LE k>=1``.
@@ -4857,12 +6309,19 @@ def count_rd8_p0_soundness_violations(kernel: KernelIR, arch: str) -> dict[str, 
       - ``COM-008`` critical (B300): ``BAR.SYNC.DEFER_BLOCKING`` ``stall < 8`` (8,101c bypass even with MEMBAR!).
       - ``COM-019`` critical: ``CCTL.E.RML2`` reachable from dirty global writes (100% silent data loss).
       - ``COM-020`` critical: ``UMEMSETS.64`` non-``URZ`` / remote-CTA Trap 715 & missing ``FENCE.VIEW.ASYNC.S``.
-      - ``S120-008`` critical (SM120): SM120 ISA Trap 715 guards (``UFHADD/UFHFMA .FTZ/.FMZ``, ``UF2FP`` non-``URZ``,
-        ``UTCATOMSWS``/``CREDUX``/``FFMA2``/``MUFU.*.F16x2``).
+      - ``COM-024`` critical (RD13): ``CS2R.64`` symmetric ``lo=6/hi=6`` ``S<=5`` stale read (both chips) &
+        SM120 ``CS2UR.32/64`` ``S<6`` into ``UMOV``/``MOV R,UR`` (``S<4`` into ``UIADD3``).
+      - ``COM-025`` critical (RD13): ungated ``USETMAXREG.TRY_ALLOC`` spin-wait leak (``+21-44 W``) & ``3-WG CTAPOOL > 504`` deadlock.
+      - ``COM-026`` critical (RD13): ``BAR 0`` partial-count Trap 715 & 20-bit ``mbarrier.expect_tx`` (``>= 2^20``) Trap 719.
+      - ``COM-027`` critical (RD13): TMA ``boxDim[1]!=1`` Trap 715, ``UTMASTG``/``SCATTER4`` ``r<0`` Trap 715,
+        ``128 B`` SMEM align Trap 716, ``0x080`` swizzle phase-shift, & ``FLIP_8B`` S2G / ``ATOM_64B`` G2S Trap 715.
+      - ``S120-008`` critical (SM120): SM120 ISA Trap 715 guards (incl. RD13 ``UTMALDG.3D.W128`` Trap 715;
+        live ``UTMASTG.2D.SCATTER4`` & ``UTMAPF.L2.2D.GATHER4`` whitelisted).
       - ``S103-013`` critical (B300): ``tcgen05`` 5-tier UR/UP latency floor + strict ``Y=0`` at ``S>=12``.
       - ``S103-014`` critical (B300): ``UTCCP -> LDTM`` RAW without ``UTCBAR``.
       - ``S103-015`` critical (B300): ``cta_group::2`` ``sB`` WAR & multi-warp ``UTCATOMSWS.2CTA`` Trap 719.
-      - ``S103-016`` critical (B300): 17 SM120 UFPU/SIMD opcodes + 14 non-``EX2`` packed ``MUFU`` + ``UF2FP`` non-``URZ`` Trap 715.
+      - ``S103-016`` critical (B300): 17 SM120 UFPU/SIMD opcodes + 14 non-``EX2`` packed ``MUFU`` + ``UF2FP`` non-``URZ`` +
+        RD13 ``CS2UR`` absent/illegal Trap 715.
       - ``S103-017`` critical (B300): NVFP4 ``cvt.rs.e2m1x4`` ``0x00ff00ff`` dup-16 PRNG bias bug.
       - ``S103-018`` critical (B300): ``BRA`` / ``BRA.U`` ``stall < 4`` wrong-path speculative fetch hazard.
     """
@@ -4894,6 +6353,18 @@ def count_rd8_p0_soundness_violations(kernel: KernelIR, arch: str) -> dict[str, 
     for f in rule_com_020_umemsets_hazards(ctx):
         if f.severity == "critical":
             _add(f"COM-020:{f.metadata.get('kind', 'umemsets')}", f)
+    for f in rule_com_024_cs2r64_and_cs2ur_stale_read(ctx):
+        if f.severity == "critical":
+            _add(f"COM-024:{f.metadata.get('kind', 'cs2r_stale_read')}", f)
+    for f in rule_com_025_usetmaxreg_spin_and_3wg_cap(ctx):
+        if f.severity == "critical" or f.metadata.get("kind") == "usetmaxreg_ungated_spin_leak":
+            _add(f"COM-025:{f.metadata.get('kind', 'usetmaxreg')}", f)
+    for f in rule_com_026_bar0_partial_mbar_tx_and_popc(ctx):
+        if f.severity == "critical":
+            _add(f"COM-026:{f.metadata.get('kind', 'bar_mbar')}", f)
+    for f in rule_com_027_tma_p0_traps_and_swizzle_align(ctx):
+        if f.severity == "critical":
+            _add(f"COM-027:{f.metadata.get('kind', 'tma_p0')}", f)
 
     if canon in SM120_FAMILY:
         from sasskit.audit.rules_sm120 import rule_s120_008_isa_trap715_guards
@@ -4968,4 +6439,8 @@ COMMON_RULES = (
     ("COM-021", rule_com_021_match_any_cliff),
     ("COM-022", rule_com_022_atoms_popc_cliff_and_cast_spin),
     ("COM-023", rule_com_023_ucgabar_relaxed),
+    ("COM-024", rule_com_024_cs2r64_and_cs2ur_stale_read),
+    ("COM-025", rule_com_025_usetmaxreg_spin_and_3wg_cap),
+    ("COM-026", rule_com_026_bar0_partial_mbar_tx_and_popc),
+    ("COM-027", rule_com_027_tma_p0_traps_and_swizzle_align),
 )
