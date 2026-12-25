@@ -3635,6 +3635,21 @@ def _extract_lds_addr_gprs(ins: SassInsn) -> set[int]:
     return out
 
 
+# In-order MIO-LSU instructions sharing the unified MIO FIFO with LDS:
+# an unconditional subsequent op in this set arming read_bar/write_bar drains
+# all earlier LDS address reads from the MIO FIFO once waited on (B<x>).
+_INORDER_MIO_LSU_OPS = frozenset({
+    "LDS", "LDSM", "STS", "STSM", "LDG", "STG", "LDL", "STL",
+})
+
+
+def _is_unconditional_insn(ins: SassInsn) -> bool:
+    if ins.guard is None:
+        return True
+    gp = ins.guard_pred()
+    return gp is not None and gp[0] in ("PT", "UPT") and not gp[1]
+
+
 def rule_com_016_lds_addr_post_fifo_war(ctx: AuditContext) -> list[AuditFinding]:
     """COM-016: Bare `LDS` (`read_bar is None`) Post-FIFO Address GPR WAR Hazard on SM120 & B300 (#028)."""
     k = ctx.kernel
@@ -3688,6 +3703,9 @@ def rule_com_016_lds_addr_post_fifo_war(ctx: AuditContext) -> list[AuditFinding]
                     addr_gprs = _extract_lds_addr_gprs(ins)
                     if addr_gprs:
                         wb = ins.ctrl.write_bar
+                        # Track own write_bar PLUS any read_bar/write_bar armed by subsequent
+                        # unconditional in-order MIO-LSU ops (MIO batch coalescing).
+                        tracked_bars: set[int] = {wb} if wb is not None else set()
                         elapsed_cy = 0
                         for j in range(i + 1, b_end):
                             prev = k.insns[j - 1]
@@ -3695,17 +3713,23 @@ def rule_com_016_lds_addr_post_fifo_war(ctx: AuditContext) -> list[AuditFinding]
                             nj = k.insns[j]
                             if nj.guard == "@!PT":
                                 continue
-                            # Waiting on LDS's own write_bar drains LDS before nj executes -> safe
-                            if (
-                                wb is not None
-                                and nj.ctrl is not None
-                                and (nj.ctrl.wait_mask & (1 << wb))
+                            # Waiting on own write_bar or any coalesced later in-order MIO
+                            # read_bar/write_bar proves LDS already read its address GPR -> safe
+                            if nj.ctrl is not None and any(
+                                nj.ctrl.wait_mask & (1 << b) for b in tracked_bars
                             ):
                                 break
-                            if nj.base_op.upper() in ("EXIT", "RET"):
+                            nj_op = nj.base_op.upper()
+                            if nj_op == "DEPBAR":
+                                dp = _parse_depbar_le(nj)
+                                if dp is not None and dp[1] == 0 and dp[0] in tracked_bars:
+                                    break
+                            if nj_op in ("EXIT", "RET"):
                                 break
                             clobbered = sorted(addr_gprs & set(nj.dst_gprs()))
-                            if clobbered:
+                            # A later LDS/LDSM sits behind this LDS in the same in-order MIO
+                            # FIFO and only writes back its destination ~20c later -> no WAR!
+                            if clobbered and nj_op not in ("LDS", "LDSM"):
                                 has_slow = any(
                                     mop in _SLOW_MIO_FIFO_OPS for _, mop in seen_mio
                                 ) or (
@@ -3729,6 +3753,16 @@ def rule_com_016_lds_addr_post_fifo_war(ctx: AuditContext) -> list[AuditFinding]
                                 offending.add(i)
                                 offending.add(j)
                                 break
+                            # Subsequent unconditional in-order MIO-LSU op coalesces barrier tracking
+                            if (
+                                nj_op in _INORDER_MIO_LSU_OPS
+                                and nj.ctrl is not None
+                                and _is_unconditional_insn(nj)
+                            ):
+                                if nj.ctrl.read_bar is not None:
+                                    tracked_bars.add(nj.ctrl.read_bar)
+                                if nj.ctrl.write_bar is not None:
+                                    tracked_bars.add(nj.ctrl.write_bar)
 
             if op in _MIO_FIFO_OPS:
                 seen_mio.append((i, op))

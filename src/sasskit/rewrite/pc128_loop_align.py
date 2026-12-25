@@ -43,8 +43,12 @@ from sasskit.rewrite.pipeline import (
     try_encode,
 )
 
-_PC_SENSITIVE_OPS = frozenset({"CALL", "RET", "PRET", "BRX", "BRXU", "JMX", "JMXU", "LEPC"})
+_PC_SENSITIVE_OPS = frozenset({
+    "CALL", "RET", "PRET", "BRX", "BRXU", "JMX", "JMXU", "LEPC",
+    "BSSY", "PBK", "PCNT",
+})
 _BRANCH_OPS = frozenset({"BRA", "JMP"})
+_TARGET_SHIFT_OPS = _BRANCH_OPS | frozenset({"BSSY", "PBK", "PCNT"})
 _CROSSING_OFFSETS = frozenset({0x60, 0x70})
 _INSN_BYTES = 16
 _SM120_L0_BYTES = 4336
@@ -128,14 +132,18 @@ def _collect_backward_branch_loops(kernel: KernelIR) -> list[_LoopSpan]:
 
 
 def _scan_branch_targets(kernel: KernelIR) -> tuple[bool, list[tuple[int, int]]]:
-    """Inspect branch targets; return ``(all_adjustable, [(insn_idx, abs_hex_addr), ...])``."""
+    """Inspect branch & reconvergence targets; return ``(all_adjustable, [(insn_idx, abs_hex_addr), ...])``."""
     abs_hex_branches: list[tuple[int, int]] = []
     for ins in kernel.insns:
-        if ins.base_op.upper() not in _BRANCH_OPS or not ins.operands:
+        op_up = ins.base_op.upper()
+        if op_up not in _TARGET_SHIFT_OPS or not ins.operands:
             continue
         tgt = ins.operands[-1].strip()
         if tgt in kernel.labels:
             continue
+        if op_up in ("BSSY", "PBK", "PCNT"):
+            # Numeric or unresolved reconvergence / break / continue target -> fail closed
+            return (False, [])
         if _ABS_HEX_TARGET_RE.match(tgt):
             abs_hex_branches.append((ins.idx, int(tgt, 16)))
             continue
@@ -230,8 +238,9 @@ class Pc128LoopAlignPass:
 
             r_head = (128 - pc_mod) // _INSN_BYTES if crossing_header else 0
             head_insns = [
-                kernel.insns[lp.body_insns[j]]
-                for j in range(min(r_head, len(lp.body_insns)))
+                kernel.insns[lp.header + j]
+                for j in range(r_head)
+                if 0 <= lp.header + j < len(kernel.insns)
             ]
             head_stall_sum = sum(
                 (x.ctrl.stall if x.ctrl is not None else 1) for x in head_insns

@@ -15,9 +15,12 @@ this pass rewrites every safely-splittable ``STS.128`` in the burst:
     [@P] STS.64  [base+off+8], R_{k+2} ;
 
 Fail-closed safety invariants (Gate-0 / Gate-1 compliant):
-- Refuses kernels containing PC-sensitive ops (``CALL``/``RET``/``BRX``/``JMX``/``LEPC``),
-  opaque ``__raw__`` instructions, or non-symbolic numeric branch targets (since splitting
-  1 instruction into 2 shifts subsequent instruction PCs).
+- Fail-closed on any architecture outside ``("sm_103a", "sm_100a")`` (never runs on
+  ``"auto"``, ``"unknown"``, ``"sm_120"``, or ``"sm_120a"``).
+- Refuses kernels containing PC-sensitive ops (``CALL``/``RET``/``PRET``/``BRX``/``JMX``/
+  ``LEPC``/``BSSY``/``PBK``/``PCNT``), opaque ``__raw__`` instructions, or non-symbolic
+  numeric branch/reconvergence targets (since splitting 1 instruction into 2 shifts
+  subsequent instruction PCs).
 - Exempts ``1:1`` ``LDS``/``LDSM`` + ``STS`` interleaves (breaks burst run immediately).
 - Refuses indirect / dynamic-index SMEM addressing (e.g. ``[R2+UR4]``, ``[R2.64]``,
   ``[R2+R3]``, ``desc[...]``), unaligned offsets (``off % 16 != 0``), and 24-bit offset
@@ -28,10 +31,14 @@ Fail-closed safety invariants (Gate-0 / Gate-1 compliant):
 - Refuses ordered/atomic store modifiers (``.STRONG``, ``.RELEASE``, ``.ACQUIRE``,
   ``.MMIO``, ``.E``).
 - Preserves guard predicates on both stores, keeps inline labels on store #1 only, puts
-  ``wait_mask`` on store #1, preserves ``read_bar`` (and ``write_bar``) on BOTH stores
-  for sound WAR protection, preserves total stall distance ``>= orig_stall``, avoids
-  ``Wx:Y:S01`` hazards, maintains ``Y=0`` for ``S >= 12`` (0 OPEX), and verifies both
-  emitted ``STS.64`` instructions via ``cubit.encode``.
+  ``wait_mask`` on store #1 (no ``read_bar``/``write_bar``), and arms ``read_bar`` /
+  ``write_bar`` ONLY on store #2 (in-order MIO drains store #1 before store #2 completes,
+  preserving exact 1x scoreboard count). Still fails closed if ``read_bar``/``write_bar``
+  is referenced by ``DEPBAR.LE`` with a tight count (``imm > 0``) or if the burst risks
+  exceeding the 54-op scoreboard capacity. Preserves total stall distance ``>= orig_stall``,
+  avoids ``Wx:Y:S01`` hazards, maintains ``Y=0`` for ``S >= 12`` (0 OPEX), and verifies
+  both emitted ``STS.64`` instructions via ``cubit.encode`` (keyed by base register class
+  ``R`` vs ``UR``).
 """
 
 from __future__ import annotations
@@ -52,7 +59,11 @@ from sasskit.rewrite.pipeline import (
     try_encode,
 )
 
-_PC_SENSITIVE_OPS = frozenset({"CALL", "RET", "PRET", "BRX", "BRXU", "JMX", "JMXU", "LEPC"})
+_PC_SENSITIVE_OPS = frozenset({
+    "CALL", "RET", "PRET", "BRX", "BRXU", "JMX", "JMXU", "LEPC",
+    "BSSY", "PBK", "PCNT",
+})
+_NUMERIC_TARGET_OPS = frozenset({"BRA", "JMP", "BSSY", "PBK", "PCNT"})
 _BURST_BREAK_OPS = frozenset({
     "BAR", "SYNCS", "DEPBAR", "MEMBAR", "FENCE", "WARPSYNC", "BSYNC", "BSSY",
     "BRA", "JMP", "EXIT", "RET", "TRAP", "CALL", "ERRBAR", "CGAERRBAR",
@@ -63,9 +74,11 @@ _DIRECT_SMEM_ADDR_RE = re.compile(
 )
 _PLAIN_DATA_GPR_RE = re.compile(r"^R(\d+)(?:\.reuse)?$")
 _NUMERIC_BRANCH_RE = re.compile(r"^[+-]?(?:0x[0-9a-fA-F]+|\d+)$")
+_SB_TOKEN_RE = re.compile(r"^SB([0-5])$", re.IGNORECASE)
 _SMEM_OFF_MIN = -0x800000
 _SMEM_OFF_MAX = 0x7FFFFF
 _DEFAULT_Q_HW = 14
+_SB_CAPACITY = 54
 
 
 def _is_128b_smem_store(ins: SassInsn) -> bool:
@@ -81,14 +94,82 @@ def _is_128b_smem_store(ins: SassInsn) -> bool:
 
 
 def _has_numeric_branch_target(kernel: KernelIR) -> bool:
-    """Fail-closed check: True if any BRA/JMP uses a raw numeric target instead of a label."""
+    """Fail-closed check: True if any BRA/JMP/BSSY/PBK/PCNT uses a raw numeric target instead of a label."""
     for ins in kernel.insns:
-        if ins.base_op.upper() not in ("BRA", "JMP") or not ins.operands:
+        if ins.base_op.upper() not in _NUMERIC_TARGET_OPS or not ins.operands:
             continue
         tgt = ins.operands[-1].strip()
         if _NUMERIC_BRANCH_RE.match(tgt):
             return True
     return False
+
+
+def _depbar_le_tight_sbs(kernel: KernelIR) -> set[int]:
+    """Return scoreboard indices ``0..5`` referenced by ``DEPBAR.LE`` with a tight count (``imm > 0``)."""
+    tight: set[int] = set()
+    for ins in kernel.insns:
+        if ins.guard == "@!PT" or ins.base_op.upper() != "DEPBAR":
+            continue
+        if not ins.has_modifier("LE") and len(ins.operands) < 2:
+            continue
+        if len(ins.operands) < 2:
+            return set(range(6))
+        m_sb = _SB_TOKEN_RE.match(ins.operands[0].strip())
+        if not m_sb:
+            return set(range(6))
+        sb = int(m_sb.group(1))
+        try:
+            imm = int(ins.operands[1].strip(), 0)
+        except ValueError:
+            tight.add(sb)
+            continue
+        if imm > 0:
+            tight.add(sb)
+    return tight
+
+
+def _block_sb_segment_totals(kernel: KernelIR, b_start: int, b_end: int) -> dict[tuple[int, int], int]:
+    """Map ``(insn_idx, sb)`` -> total unwaited ops on ``sb`` in its straight-line wait segment."""
+    seg_indices: list[list[int]] = [[] for _ in range(6)]
+    totals: dict[tuple[int, int], int] = {}
+
+    def _flush(sb: int) -> None:
+        idxs = seg_indices[sb]
+        if not idxs:
+            return
+        cnt = len(idxs)
+        for ii in idxs:
+            totals[(ii, sb)] = cnt
+        idxs.clear()
+
+    for idx in range(b_start, b_end):
+        ins = kernel.insns[idx]
+        if ins.guard == "@!PT":
+            continue
+        if ins.ctrl is not None:
+            for sb in range(6):
+                if ins.ctrl.wait_mask & (1 << sb):
+                    _flush(sb)
+        if ins.base_op.upper() == "DEPBAR" and len(ins.operands) >= 2:
+            m_sb = _SB_TOKEN_RE.match(ins.operands[0].strip())
+            if m_sb:
+                try:
+                    if int(ins.operands[1].strip(), 0) == 0:
+                        _flush(int(m_sb.group(1)))
+                except ValueError:
+                    pass
+        if ins.ctrl is not None:
+            armed: set[int] = set()
+            if ins.ctrl.read_bar is not None and 0 <= ins.ctrl.read_bar < 6:
+                armed.add(ins.ctrl.read_bar)
+            if ins.ctrl.write_bar is not None and 0 <= ins.ctrl.write_bar < 6:
+                armed.add(ins.ctrl.write_bar)
+            for sb in armed:
+                seg_indices[sb].append(idx)
+
+    for sb in range(6):
+        _flush(sb)
+    return totals
 
 
 def _parse_direct_aligned_smem_addr(operand: str) -> tuple[str, int, str, str] | None:
@@ -151,19 +232,25 @@ def _parse_quad_data_gpr(operand: str, *, regcount: int | None) -> int | None:
 
 
 def _split_ctrl_words(ctrl: ControlWord | None) -> tuple[ControlWord | None, ControlWord | None]:
-    """Build sound ``(ctrl_lo, ctrl_hi)`` control words for split ``2x STS.64``."""
+    """Build sound ``(ctrl_lo, ctrl_hi)`` control words for split ``2x STS.64``.
+
+    Keep ``wait_mask`` on Store 1 (with no ``read_bar``/``write_bar``), and arm
+    ``read_bar``/``write_bar`` ONLY on Store 2. Because the MIO store queue drains
+    strictly in-order, Store 1 completes before Store 2 retires, preserving the exact
+    1x scoreboard count while maintaining full WAR/WAW protection.
+    """
     if ctrl is None:
         return (None, None)
-    # First STS.64: drains original wait_mask, arms read_bar/write_bar, avoids Wx:Y:S01 hazard
-    y1 = False if ctrl.write_bar is not None else True
+    # First STS.64: drains original wait_mask, arms NO read_bar/write_bar
     c1 = ControlWord(
         wait_mask=ctrl.wait_mask,
-        read_bar=ctrl.read_bar,
-        write_bar=ctrl.write_bar,
-        yield_flag=y1,
+        read_bar=None,
+        write_bar=None,
+        yield_flag=True,
         stall=1,
     )
-    # Second STS.64: preserves read_bar/write_bar for sound WAR protection & preserves stall >= orig
+    # Second STS.64: arms read_bar/write_bar ONLY here (1x SB count), preserves stall >= orig,
+    # avoids Wx:Y:S01 hazard and OPEX (S >= 12 -> Y=0)
     s2 = max(1, ctrl.stall)
     y2 = False if (s2 >= 12 or (ctrl.write_bar is not None and s2 == 1)) else ctrl.yield_flag
     c2 = ControlWord(
@@ -201,7 +288,7 @@ class B300StsmX2SplitPass:
             return []
 
         canon = canonical_arch(kernel.arch)
-        if canon not in ("auto", "unknown") and canon not in self.supported_archs:
+        if canon not in self.supported_archs:
             return []
 
         # Fail closed: splitting 1 insn into 2 shifts subsequent instruction byte offsets
@@ -214,6 +301,8 @@ class B300StsmX2SplitPass:
         if _has_numeric_branch_target(kernel):
             return []
 
+        tight_depbar_sbs = _depbar_le_tight_sbs(kernel)
+
         active_end = kernel.tail if kernel.tail > 0 else len(kernel.insns)
         blk_ranges = (
             [(blk.start, min(blk.end, active_end)) for blk in kernel.blocks if blk.start < active_end]
@@ -222,8 +311,9 @@ class B300StsmX2SplitPass:
         )
 
         # 1. Detect un-interleaved STS.128 / STSM.x4 bursts strictly exceeding Q_hw
-        offending_bursts: list[list[int]] = []
+        offending_bursts: list[tuple[list[int], dict[tuple[int, int], int]]] = []
         for b_start, b_end in blk_ranges:
+            sb_totals = _block_sb_segment_totals(kernel, b_start, b_end)
             cur_run: list[int] = []
             gap = 0
             for idx in range(b_start, b_end):
@@ -233,7 +323,7 @@ class B300StsmX2SplitPass:
                         cur_run.append(idx)
                     else:
                         if len(cur_run) > self.q_hw:
-                            offending_bursts.append(cur_run)
+                            offending_bursts.append((cur_run, sb_totals))
                         cur_run = [idx]
                     gap = 0
                 else:
@@ -246,31 +336,36 @@ class B300StsmX2SplitPass:
                     )
                     if is_lds_break or op_up in _BURST_BREAK_OPS:
                         if len(cur_run) > self.q_hw:
-                            offending_bursts.append(cur_run)
+                            offending_bursts.append((cur_run, sb_totals))
                         cur_run = []
                         gap = 0
                     elif cur_run:
                         gap += 1
                         if gap > self.max_gap:
                             if len(cur_run) > self.q_hw:
-                                offending_bursts.append(cur_run)
+                                offending_bursts.append((cur_run, sb_totals))
                             cur_run = []
                             gap = 0
             if len(cur_run) > self.q_hw:
-                offending_bursts.append(cur_run)
+                offending_bursts.append((cur_run, sb_totals))
 
         if not offending_bursts:
             return []
 
-        # 2. Validate every splittable STS.128 inside offending bursts (fail-closed per site)
+        # 2. Validate every splittable STS.128 inside offending bursts (fail-closed per site/burst)
         sites: list[Site] = []
         enc_cache: dict[tuple[str | None, str, tuple[str, ...]], bool] = {}
 
-        for burst in offending_bursts:
+        for burst, sb_totals in offending_bursts:
             burst_len = len(burst)
             stsm4_in_burst = sum(
                 1 for i in burst if kernel.insns[i].base_op.upper() == "STSM"
             )
+            sts128_in_burst = burst_len - stsm4_in_burst
+            # Fail-closed if splitting this burst risks exceeding the 54-op hardware capacity
+            if stsm4_in_burst + 2 * sts128_in_burst > _SB_CAPACITY:
+                continue
+
             for idx in burst:
                 ins = kernel.insns[idx]
                 # Only STS.128 is locally splittable (STSM.x4 has lane-varying matrix addresses)
@@ -280,6 +375,18 @@ class B300StsmX2SplitPass:
                     continue
                 if any(ins.has_modifier(m) for m in _UNSAFE_STORE_MODS):
                     continue
+                # Fail-closed if read_bar/write_bar is referenced by DEPBAR.LE with tight count
+                # or sits in a scoreboard segment already exceeding 54 unwaited ops
+                if ins.ctrl is not None:
+                    armed_sbs = [
+                        sb
+                        for sb in (ins.ctrl.read_bar, ins.ctrl.write_bar)
+                        if sb is not None
+                    ]
+                    if any(sb in tight_depbar_sbs for sb in armed_sbs):
+                        continue
+                    if any(sb_totals.get((idx, sb), 0) > _SB_CAPACITY for sb in armed_sbs):
+                        continue
 
                 addr_parsed = _parse_direct_aligned_smem_addr(ins.operands[0])
                 if addr_parsed is None:
@@ -294,15 +401,17 @@ class B300StsmX2SplitPass:
                 new_opcode = f"{ins.base_op}.{'.'.join(new_mods)}"
                 ops1 = (addr1, f"R{r_k}")
                 ops2 = (addr2, f"R{r_k + 2}")
+                base_cls = "UR" if base_reg.startswith("UR") else "R"
 
                 ok_both = True
                 for cand_ops in (ops1, ops2):
-                    # Cache encode check by structural shape
+                    # Cache encode check by structural shape (including base register class R vs UR)
+                    has_imm = "+" in cand_ops[0] or "-" in cand_ops[0]
                     shape_key = (
                         ins.guard,
                         new_opcode,
                         (
-                            "[BASE+IMM]" if ("+" in cand_ops[0] or "-" in cand_ops[0]) else "[BASE]",
+                            f"[{base_cls}+IMM]" if has_imm else f"[{base_cls}]",
                             "R",
                         ),
                     )

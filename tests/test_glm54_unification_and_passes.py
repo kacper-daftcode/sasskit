@@ -180,10 +180,12 @@ def test_b300_stsm_x2_split_splits_burst_over_q_hw_and_preserves_soundness() -> 
     assert s0.operands == ("[R2]", "R4")
     assert s1.operands == ("[R2+0x8]", "R6")
     assert "L_burst" in s0.label_before and not s1.label_before
-    # Control-word soundness: wait_mask on #1 only, read_bar on BOTH, stall sum >= orig (1 + 4 >= 4)
+    # Control-word soundness (RT3A-04): wait_mask on #1 ONLY, read_bar/write_bar on #2 ONLY
+    # (in-order MIO preserves exact 1x scoreboard count), stall sum >= orig (1 + 4 >= 4)
     assert s0.ctrl is not None and s1.ctrl is not None
     assert s0.ctrl.wait_mask == 1 and s1.ctrl.wait_mask == 0
-    assert s0.ctrl.read_bar == 1 and s1.ctrl.read_bar == 1
+    assert s0.ctrl.read_bar is None and s0.ctrl.write_bar is None
+    assert s1.ctrl.read_bar == 1 and s1.ctrl.write_bar is None
     assert s0.ctrl.stall == 1 and s1.ctrl.stall == 4
 
     # Second split pair: [R2+0x10], R8 & [R2+0x18], R10
@@ -201,7 +203,7 @@ def test_b300_stsm_x2_split_splits_burst_over_q_hw_and_preserves_soundness() -> 
 
 
 def test_b300_stsm_x2_split_control_word_wx_y_s01_and_opex_guards() -> None:
-    # S12 with W2 must never produce W2:Y:S01 or S12 with Y=1 (OPEX)
+    # S12 with W2: Store 1 has no read_bar/write_bar; Store 2 keeps R0/W2 with Y=0 (0 OPEX)
     sass = _make_sts128_burst(15, ctrl="[B------:R0:W2:-:S12]")
     k = parse_frozen_sass(sass, arch="sm_103a")[0]
     p = B300StsmX2SplitPass(bridge=_offline_bridge())
@@ -210,9 +212,26 @@ def test_b300_stsm_x2_split_control_word_wx_y_s01_and_opex_guards() -> None:
     k_out = parse_frozen_sass(res.sass_text, arch="sm_103a")[0]
     sts64 = [ins for ins in k_out.insns if ins.base_op == "STS" and ins.has_modifier("64")]
     assert len(sts64) == 30
-    assert sts64[0].ctrl is not None and sts64[0].ctrl.write_bar == 2 and sts64[0].ctrl.yield_flag is False
-    assert sts64[1].ctrl is not None and sts64[1].ctrl.stall == 12 and sts64[1].ctrl.yield_flag is False
+    assert sts64[0].ctrl is not None and sts64[0].ctrl.read_bar is None and sts64[0].ctrl.write_bar is None
+    assert (
+        sts64[1].ctrl is not None
+        and sts64[1].ctrl.read_bar == 0
+        and sts64[1].ctrl.write_bar == 2
+        and sts64[1].ctrl.stall == 12
+        and sts64[1].ctrl.yield_flag is False
+    )
     assert count_rd8_p0_soundness_violations(k_out, "sm_103a") == {}
+
+    # S01 with W2:Y must clear Y=0 on Store 2 to avoid W2:Y:S01 hazard
+    sass_s01 = _make_sts128_burst(15, ctrl="[B------:R0:W2:Y:S01]")
+    k_s01 = parse_frozen_sass(sass_s01, arch="sm_103a")[0]
+    res_s01 = p.apply(k_s01, p.analyze(k_s01))
+    assert res_s01.applied is True
+    k_s01_out = parse_frozen_sass(res_s01.sass_text, arch="sm_103a")[0]
+    sts64_s01 = [ins for ins in k_s01_out.insns if ins.base_op == "STS" and ins.has_modifier("64")]
+    assert sts64_s01[0].ctrl is not None and sts64_s01[0].ctrl.write_bar is None
+    assert sts64_s01[1].ctrl is not None and sts64_s01[1].ctrl.write_bar == 2 and sts64_s01[1].ctrl.yield_flag is False
+    assert count_rd8_p0_soundness_violations(k_s01_out, "sm_103a") == {}
 
 
 def test_b300_stsm_x2_split_threshold_1to1_lds_exemption_and_mixed_stsm4() -> None:
@@ -782,4 +801,483 @@ L_top:
     out_b300_txt = out_b300.read_text(encoding="utf-8")
     assert "LDG.E.LTC64B.128" in out_b300_txt
     assert ":S04] @P0 BRA L_top ;" in out_b300_txt
+
+
+# ===========================================================================
+# 6. Red-Team-3A P0/P1 Regression Tests (RT3A-04, 05, 06, 09, 10, 11, 12, 13)
+# ===========================================================================
+
+
+def test_rt3a_04_b300_stsm_x2_split_barriers_depbar_54_reconv_enc_cache_and_arch() -> None:
+    import types
+
+    from sasskit.rewrite.b300_stsm_x2_split import (
+        _PC_SENSITIVE_OPS,
+        _has_numeric_branch_target,
+        _split_ctrl_words,
+    )
+    from sasskit.ir.model import ControlWord
+
+    # 1. _split_ctrl_words: wait_mask on Store 1 only, read_bar/write_bar on Store 2 only (1x SB count)
+    c1, c2 = _split_ctrl_words(ControlWord(wait_mask=0b101, read_bar=1, write_bar=2, yield_flag=True, stall=4))
+    assert c1 is not None and c2 is not None
+    assert c1.wait_mask == 0b101 and c1.read_bar is None and c1.write_bar is None
+    assert c2.wait_mask == 0 and c2.read_bar == 1 and c2.write_bar == 2 and c2.stall == 4
+
+    # 2. Fail-closed if read_bar/write_bar referenced by DEPBAR.LE with tight count (imm > 0)
+    p = B300StsmX2SplitPass(bridge=_offline_bridge())
+    tight_depbar_sass = _make_sts128_burst(16, ctrl="[B------:R1:W-:Y:S04]").replace(
+        "EXIT ;",
+        "DEPBAR.LE SB1, 0x1 ;\n    [B-1----:R-:W-:-:S05] EXIT ;",
+    )
+    assert p.analyze(parse_frozen_sass(tight_depbar_sass, arch="sm_103a")[0]) == []
+
+    # DEPBAR.LE with imm == 0 (full drain) is NOT tight -> still splits cleanly
+    drain_depbar_sass = _make_sts128_burst(16, ctrl="[B------:R1:W-:Y:S04]").replace(
+        "EXIT ;",
+        "DEPBAR.LE SB1, 0x0 ;\n    [B-1----:R-:W-:-:S05] EXIT ;",
+    )
+    assert len(p.analyze(parse_frozen_sass(drain_depbar_sass, arch="sm_103a")[0])) == 16
+
+    # 3. Fail-closed if burst risks exceeding 54-op hardware capacity (e.g. 28 STS.128 -> 56 > 54)
+    k_28 = parse_frozen_sass(_make_sts128_burst(28, ctrl="[B------:R0:W-:Y:S04]"), arch="sm_103a")[0]
+    assert p.analyze(k_28) == []
+
+    # Also fail-closed if prior unwaited SB0 ops + burst exceed 54 in the same segment
+    lines_sb = [".entry prior_sb_overflow", "    .regcount 64"]
+    for i in range(40):
+        lines_sb.append(f"    [B------:R-:W0:Y:S01] LDG.E R4, [R2+0x{i * 4:x}] ;")
+    for i in range(16):
+        lines_sb.append(f"    [B------:R0:W-:Y:S02] STS.128 [R2+0x{i * 16:x}], R4 ;")
+    lines_sb.extend(["    [B0-----:R-:W-:-:S05] EXIT ;", ".endentry"])
+    assert p.analyze(parse_frozen_sass("\n".join(lines_sb) + "\n", arch="sm_103a")[0]) == []
+
+    # 4. BSSY, PBK, PCNT in _PC_SENSITIVE_OPS and _has_numeric_branch_target
+    assert {"BSSY", "PBK", "PCNT"} <= _PC_SENSITIVE_OPS
+    for reconv_insn in ("BSSY B0, 0x100 ;", "PBK 0x100 ;", "PCNT 0x100 ;"):
+        k_num = parse_frozen_sass(
+            f".entry reconv_num\n    [B------:R-:W-:Y:S04] {reconv_insn}\n    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n",
+            arch="sm_103a",
+        )[0]
+        assert _has_numeric_branch_target(k_num) is True
+        sass_reconv = _make_sts128_burst(16).replace("EXIT ;", f"{reconv_insn}\n    [B------:R-:W-:-:S05] EXIT ;")
+        assert p.analyze(parse_frozen_sass(sass_reconv, arch="sm_103a")[0]) == []
+
+    # 5. enc_cache key distinguishes R vs UR base class (UR stores never skip cubit.encode!)
+    encoded_calls: list[str] = []
+
+    def fake_encode(sass_body: str, addr: int = 0) -> tuple[int, int]:
+        encoded_calls.append(sass_body)
+        if "[UR" in sass_body:
+            raise ValueError("UR base not encodable for STS.64")
+        return (0, 0)
+
+    mock_mod = types.SimpleNamespace(
+        encode=fake_encode,
+        select_table=lambda spec: (10, 1),
+        current_table=lambda: "sm103a",
+    )
+    mock_bridge = CubitBridge(module=mock_mod)
+    p_enc = B300StsmX2SplitPass(q_hw=2, bridge=mock_bridge)
+    mixed_base_lines = [
+        ".entry r_and_ur_sts",
+        "    .regcount 64",
+        "    [B------:R-:W-:Y:S04] STS.128 [R2+0x10], R4 ;",
+        "    [B------:R-:W-:Y:S04] STS.128 [R2+0x20], R8 ;",
+        "    [B------:R-:W-:Y:S04] STS.128 [UR4+0x10], R4 ;",
+        "    [B------:R-:W-:-:S05] EXIT ;",
+        ".endentry",
+    ]
+    k_mix_base = parse_frozen_sass("\n".join(mixed_base_lines) + "\n", arch="sm_103a")[0]
+    sites_mix = p_enc.analyze(k_mix_base)
+    assert len(sites_mix) == 2  # R2 sites accepted, UR4 site rejected via cubit.encode!
+    assert any("[UR4+0x10]" in call for call in encoded_calls)
+
+    # 6. Fail-closed on ANY arch not in ("sm_103a", "sm_100a") — including "auto", "unknown", "sm_120", "sm_120a"
+    burst_sass = _make_sts128_burst(16)
+    for bad_arch in ("auto", "unknown", "sm_120", "sm_120a", "sm_121a"):
+        k_bad_arch = parse_frozen_sass(burst_sass, arch=bad_arch)[0]
+        assert p.analyze(k_bad_arch) == [], f"must fail closed for arch={bad_arch}"
+    for good_arch in ("sm_103a", "sm_100a"):
+        k_good_arch = parse_frozen_sass(burst_sass, arch=good_arch)[0]
+        assert len(p.analyze(k_good_arch)) == 16
+
+
+def test_rt3a_05_pc128_loop_align_reconv_ops_and_rotated_loop_header_indexing() -> None:
+    from sasskit.rewrite.pc128_loop_align import _PC_SENSITIVE_OPS, _scan_branch_targets
+
+    p = Pc128LoopAlignPass(bridge=_offline_bridge())
+
+    # 1. BSSY, PBK, PCNT in _PC_SENSITIVE_OPS and _scan_branch_targets fail closed
+    assert {"BSSY", "PBK", "PCNT"} <= _PC_SENSITIVE_OPS
+    for reconv_insn in ("BSSY B0, 0x100 ;", "PBK 0x100 ;", "PCNT 0x100 ;"):
+        sass_r = _make_loop_at_insn_offset(7, 4, body_stall=1).replace(
+            "EXIT ;",
+            f"{reconv_insn}\n    [B------:R-:W-:-:S05] EXIT ;",
+        )
+        kr = parse_frozen_sass(sass_r, arch="sm_120")[0]
+        ok, _abs_b = _scan_branch_targets(kr)
+        assert ok is False
+        sr = p.analyze(kr)
+        assert len(sr) == 1
+        assert sr[0].metadata["action"] == "advisory"
+        assert sr[0].metadata["reason"] == "pc_sensitive_or_raw"
+
+    # 2. Rotated loop where lp.start < lp.header:
+    #    insn 0: BRA L_hdr (jumps to insn 7 at PC 0x70)
+    #    insns 1..6 (L_body): 6x FFMA with S03 (high stall in body start!)
+    #    insn 7 (L_hdr, PC%128 == 0x70): FFMA with S01 -> exact head_stall_sum == 1, w1_penalty == 2!
+    #    insn 8: @P0 BRA L_body
+    #    insn 9: EXIT
+    rotated_lines = [
+        ".entry rotated_loop_hdr",
+        "    [B------:R-:W-:-:S05] BRA L_hdr ;",
+        "L_body:",
+    ]
+    for _ in range(6):
+        rotated_lines.append("    [B------:R-:W-:Y:S02] FFMA R4, R4, R5, R6 ;")
+    rotated_lines.extend([
+        "L_hdr:",
+        "    [B------:R-:W-:Y:S01] FFMA R4, R4, R5, R6 ;",
+        "    [B------:R-:W-:-:S05] @P0 BRA L_body ;",
+        "    [B------:R-:W-:-:S05] EXIT ;",
+        ".endentry",
+    ])
+    k_rot = parse_frozen_sass("\n".join(rotated_lines) + "\n", arch="sm_120")[0]
+    assert len(k_rot.loops) == 1
+    lp = k_rot.loops[0]
+    assert lp.start == 1 and lp.header == 7 and lp.start < lp.header
+
+    s_rot = p.analyze(k_rot)
+    assert len(s_rot) == 1
+    # Must read stall from insn[lp.header] == insn[7] (S01), NEVER insn[lp.body_insns[0]] == insn[1] (S02)!
+    assert s_rot[0].metadata["header_idx"] == 7
+    assert s_rot[0].metadata["head_stall_sum"] == 1
+    assert s_rot[0].metadata["w1_penalty_cy"] == 2
+    assert s_rot[0].metadata["action"] == "pad_nop"
+
+
+def test_rt3a_06_reuse_inject_fail_closed_on_opaque_raw_insns() -> None:
+    from sasskit.rewrite import ReuseInjectPass
+
+    sass_with_raw = """
+.entry raw_reuse_kernel
+    [B------:R-:W-:Y:S02] FFMA R4, R8, R9, R4 ;
+    [B------:R-:W-:Y:S02] FFMA R5, R8, R10, R5 ;
+    [B------:R-:W-:-:S02] FFMA R6, R8.reuse, R11, R6 ;
+    __raw__0x00000000000000000000000000007918 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    k = parse_frozen_sass(sass_with_raw, arch="sm_120")[0]
+    p = ReuseInjectPass(bridge=_offline_bridge())
+    assert p.analyze(k) == []
+    assert p.last_skip_reason == "opaque_raw_insns"
+
+    res_direct = p.apply(k, [])
+    assert res_direct.applied is False
+    assert res_direct.detail == "opaque_raw_insns"
+    assert res_direct.sass_text == k.raw_text
+
+    # Pipeline surfaces clear skip reason and never mutates SASS
+    pipe = RewritePipeline(bridge=_offline_bridge())
+    pres = pipe.run(sass_with_raw, ["reuse-inject"], arch="sm_120")
+    assert pres.final_sass == pres.original_sass
+    assert pres.pass_results[0].applied is False
+    assert pres.pass_results[0].detail == "opaque_raw_insns"
+
+
+@pytest.mark.parametrize("arch", ["sm_120", "sm_103a"])
+def test_rt3a_09_com_016_mio_batch_coalescing_and_real_hazards(arch: str) -> None:
+    eng = _offline_engine(rules={"COM-016"})
+
+    # 1. Subsequent unconditional LDS arms R1, waited via B1 before R84 overwrite -> CLEAN (coalesced)
+    coalesced_lds_r = """
+.entry com016_coalesced_lds_r
+    [B------:R-:W-:Y:S04] STG.E.128 desc[UR4][R10.64], R12 ;
+    [B------:R-:W0:Y:S01] LDS.U16 R58, [R84+0x9c00] ;
+    [B------:R1:W3:Y:S01] LDS.U16 R59, [R82] ;
+    [B-1----:R-:W-:Y:S02] LOP3.LUT R82, R81, 0x1ffe, RZ, 0xc0, !PT ;
+    [B------:R-:W-:-:S02] LOP3.LUT R84, R83, 0x1ffe, RZ, 0xc0, !PT ;
+    [B0--3--:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert eng.audit_sass(coalesced_lds_r, arch=arch).findings == []
+
+    # 2. Bare LDS (R-, W-) followed by LDS (R-, W0), waited via B0 before R53 overwrite -> CLEAN
+    coalesced_lds_w = """
+.entry com016_coalesced_lds_w
+    [B------:R-:W-:Y:S04] STG.E.128 desc[UR4][R10.64], R12 ;
+    [B------:R-:W-:Y:S04] LDS R54, [R53+0x8800] ;
+    [B------:R-:W0:Y:S04] LDS R55, [R53+0x8c00] ;
+    [B0-----:R-:W-:Y:S01] FADD.FTZ R54, R54, R55 ;
+    [B------:R-:W0:Y:S02] SHFL.BFLY PT, R53, R56, 0x4, 0x1f ;
+    [B0-----:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert eng.audit_sass(coalesced_lds_w, arch=arch).findings == []
+
+    # 3. Bare LDS followed by unconditional STG.E (R0), waited via B0 before R2 overwrite -> CLEAN
+    coalesced_stg_r = """
+.entry com016_coalesced_stg_r
+    [B------:R-:W-:Y:S04] STG.E.128 desc[UR4][R10.64], R12 ;
+    [B------:R-:W4:Y:S01] LDS.64 R40, [R2+0x6800] ;
+    [B------:R0:W-:Y:S01] STG.E desc[UR12][R6.64], R15 ;
+    [B0-----:R-:W-:Y:S01] F2FP.BF16.F32.PACK_AB R35, R35, R34 ;
+    [B------:R-:W-:Y:S02] IADD.64 R2, R16, UR4 ;
+    [B----4-:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert eng.audit_sass(coalesced_stg_r, arch=arch).findings == []
+
+    # 4. Subsequent in-order LDS overwriting earlier LDS's address GPR -> CLEAN (in-order MIO FIFO)
+    inorder_lds_dst = """
+.entry com016_inorder_lds_dst
+    [B------:R-:W-:Y:S04] STG.E.128 desc[UR4][R10.64], R12 ;
+    [B------:R-:W1:Y:S01] LDS.U16 R53, [R103+0x9c00] ;
+    [B------:R3:W3:Y:S01] LDS.U16 R103, [R85+0x9c00] ;
+    [B-1-3--:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert eng.audit_sass(inorder_lds_dst, arch=arch).findings == []
+
+    # 5. Real unwaited LDS overwrite STILL caught as CRITICAL (including waiting on a PRIOR op's barrier!)
+    real_prior_bar = """
+.entry com016_prior_bar_not_coalesced
+    [B------:R0:W-:Y:S04] STG.E.128 desc[UR4][R10.64], R12 ;
+    [B------:R-:W1:Y:S02] LDS.128 R4, [R2+0x10] ;
+    [B0-----:R-:W-:Y:S04] IADD3 R2, PT, PT, R2, 0x20, RZ ;
+    [B-1----:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_prior = eng.audit_sass(real_prior_bar, arch=arch)
+    assert len(rep_prior.findings) == 1 and rep_prior.findings[0].severity == "critical"
+
+    # 6. Conditional @P0 subsequent LDS cannot guarantee coalescing -> STILL caught as CRITICAL!
+    real_cond_lds = """
+.entry com016_cond_lds_not_coalesced
+    [B------:R-:W-:Y:S04] STG.E.128 desc[UR4][R10.64], R12 ;
+    [B------:R-:W1:Y:S02] LDS.128 R4, [R2+0x10] ;
+    [B------:R2:W3:Y:S01] @P0 LDS.U16 R8, [R6] ;
+    [B--2---:R-:W-:Y:S04] IADD3 R2, PT, PT, R2, 0x20, RZ ;
+    [B-1-3--:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    rep_cond = eng.audit_sass(real_cond_lds, arch=arch)
+    assert len(rep_cond.findings) == 1 and rep_cond.findings[0].severity == "critical"
+
+
+def test_rt3a_10_s120_010_and_s103_019_shared_bytes_and_barrier_epoch_overlap() -> None:
+    eng120 = _offline_engine(rules={"S120-010"})
+    eng103 = _offline_engine(rules={"S103-019"})
+
+    # 1. Known shared_bytes < part_bytes (48 KiB < 64 KiB on SM120; 64 KiB < 128 KiB on SM103a) -> CLEAN!
+    smem_48k = """
+.entry smem_48k_sm120
+    .shared smem[49152]
+    [B------:R-:W-:Y:S04] LDGSTS.E.128 [R2+0x0], [R4.64] ;
+    [B------:R-:W-:Y:S04] STS.128 [R3+0x4000], R8 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert eng120.audit_sass(smem_48k, arch="sm_120").findings == []
+    assert eng103.audit_sass(smem_48k, arch="sm_103a").findings == []
+
+    smem_64k_b300 = smem_48k.replace("49152", "65536")
+    # 64 KiB == part_bytes on SM120 (not < 65536) -> fires; 64 KiB < 128 KiB on SM103a -> CLEAN!
+    assert len(eng120.audit_sass(smem_64k_b300, arch="sm_120").findings) == 1
+    assert eng103.audit_sass(smem_64k_b300, arch="sm_103a").findings == []
+
+    smem_192k = smem_48k.replace("49152", "196608")
+    assert len(eng103.audit_sass(smem_192k, arch="sm_103a").findings) == 1
+
+    # 2. Prologue LDGSTS and epilogue STS separated by BAR.SYNC across loop epochs -> CLEAN!
+    pro_epi_sep = """
+.entry pro_epi_bar_separated
+    .shared smem[196608]
+    [B------:R-:W-:Y:S04] @P0 BRA L_skip_pro ;
+    [B------:R-:W-:Y:S04] LDGSTS.E.128 [R2+0x0], [R4.64] ;
+L_skip_pro:
+    [B------:R-:W-:Y:S04] BAR.SYNC 0x0 ;
+L_loop:
+    [B------:R-:W-:Y:S04] FFMA R8, R8, R9, R10 ;
+    [B------:R-:W-:Y:S04] @P1 BRA L_loop ;
+    [B------:R-:W-:Y:S04] BAR.SYNC 0x0 ;
+    [B------:R-:W-:Y:S04] @P2 BRA L_done ;
+    [B------:R-:W-:Y:S04] STS.128 [R3+0x4000], R8 ;
+L_done:
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert eng120.audit_sass(pro_epi_sep, arch="sm_120").findings == []
+    assert eng103.audit_sass(pro_epi_sep, arch="sm_103a").findings == []
+
+    # 3. Inside a loop with full BAR.SYNC before AND after STS -> CLEAN!
+    sync_loop = """
+.entry sync_loop_no_overlap
+    .shared smem[196608]
+L_k:
+    [B------:R-:W-:Y:S04] LDGSTS.E.128 [R2+0x0], [R4.64] ;
+    [B------:R-:W-:Y:S04] BAR.SYNC 0x0 ;
+    [B------:R-:W-:Y:S04] STS.128 [R3+0x4000], R8 ;
+    [B------:R-:W-:Y:S04] BAR.SYNC 0x0 ;
+    [B------:R-:W-:Y:S04] @P0 BRA L_k ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert eng120.audit_sass(sync_loop, arch="sm_120").findings == []
+    assert eng103.audit_sass(sync_loop, arch="sm_103a").findings == []
+
+    # 4. Same-epoch overlap inside warp-specialized disjoint producer/consumer loops -> STILL CAUGHT!
+    ws_overlap = """
+.entry ws_concurrent_loops
+    .shared smem[196608]
+    [B------:R-:W-:Y:S04] BAR.SYNC 0x0 ;
+    [B------:R-:W-:Y:S04] @P0 BRA L_prod ;
+L_cons:
+    [B------:R-:W-:Y:S04] STS.128 [R3+0x4000], R8 ;
+    [B------:R-:W-:Y:S04] @P1 BRA L_cons ;
+    [B------:R-:W-:Y:S04] BRA L_exit ;
+L_prod:
+    [B------:R-:W-:Y:S04] UTMALDG.2D [R2+0x0], desc[UR4] ;
+    [B------:R-:W-:Y:S04] @P2 BRA L_prod ;
+L_exit:
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    assert len(eng120.audit_sass(ws_overlap, arch="sm_120").findings) == 1
+    assert len(eng103.audit_sass(ws_overlap, arch="sm_103a").findings) == 1
+
+
+def test_rt3a_11_cubit_bridge_table_dir_walk_and_cli_minus_t(tmp_path, monkeypatch) -> None:
+    import subprocess
+    from sasskit.backend.cubit_bridge import _candidate_table_dirs, _resolve_table_path
+
+    # Build fake cubit/target/release/cubit + cubit/tables/sm120.json.gz layout
+    cubit_root = tmp_path / "custom_ws" / "cubit"
+    bin_dir = cubit_root / "target" / "release"
+    tables_dir = cubit_root / "tables"
+    bin_dir.mkdir(parents=True)
+    tables_dir.mkdir(parents=True)
+    fake_bin = bin_dir / "cubit"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    gz_table = tables_dir / "sm120.json.gz"
+    gz_table.write_bytes(b"")
+
+    monkeypatch.delenv("CUBIT_TABLES_DIR", raising=False)
+    monkeypatch.delenv("CUBIT_TABLE", raising=False)
+    monkeypatch.setattr("sasskit.backend.cubit_bridge.shutil.which", lambda name: str(fake_bin))
+
+    # 1. _candidate_table_dirs walks up to 4 parents from cubit_bin and finds cubit/tables/
+    cands = _candidate_table_dirs(module=None)
+    assert tables_dir in cands
+
+    # 2. _resolve_table_path finds sm120.json.gz, and prefers plain sm120.json if present
+    assert _resolve_table_path("sm_120", module=None, cli_bin=fake_bin) == gz_table
+    plain_table = tables_dir / "sm120.json"
+    plain_table.write_text("{}", encoding="utf-8")
+    assert _resolve_table_path("sm_120", module=None, cli_bin=fake_bin) == plain_table
+
+    # 3. _cli_disassemble_frozen passes -t <resolved_table_path> instead of CUBIT_TABLE="sm120"
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd, *, capture_output, text, env, check):
+        captured["cmd"] = list(cmd)
+        captured["env"] = dict(env)
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=".entry k_cli\n    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n",
+            stderr="",
+        )
+
+    monkeypatch.setenv("CUBIT_TABLE", "sm120")
+    monkeypatch.setattr("sasskit.backend.cubit_bridge.subprocess.run", fake_run)
+    bridge = _offline_bridge()
+    out = bridge._cli_disassemble_frozen(
+        str(fake_bin),
+        b"\x7fELF",
+        "sm_120",
+        kernel=None,
+        allow_arch_mismatch=False,
+    )
+    assert "k_cli" in out
+    cmd_list = captured["cmd"]
+    assert isinstance(cmd_list, list)
+    assert "-t" in cmd_list
+    assert cmd_list[cmd_list.index("-t") + 1] == str(plain_table)
+    assert "CUBIT_TABLE" not in captured["env"]  # type: ignore[operator]
+
+
+def test_rt3a_12_cli_load_sass_or_cubin_substring_kernel_match(tmp_path, monkeypatch) -> None:
+    from sasskit.cli import _load_sass_or_cubin
+
+    fake_cubin = tmp_path / "multi_kernel.cubin"
+    fake_cubin.write_bytes(b"\x7fELF_FAKE_CUBIN")
+
+    seen_kernel_args: list[str | None] = []
+    kmap_all = {
+        "_Z25flash_mqa_32x128_extendedv": ".entry _Z25flash_mqa_32x128_extendedv\n    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n",
+        "_Z16flash_mqa_32x128v": ".entry _Z16flash_mqa_32x128v\n    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n",
+        "mqa_32x128_exact": ".entry mqa_32x128_exact\n    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n",
+    }
+
+    class FakeBridge:
+        def disassemble_frozen(self, cubin_bytes: bytes, *, kernel: str | None = None, arch: str | None = None) -> dict[str, str]:
+            seen_kernel_args.append(kernel)
+            if kernel is not None:
+                return {kernel: kmap_all[kernel]} if kernel in kmap_all else {}
+            return dict(kmap_all)
+
+    monkeypatch.setattr("sasskit.cli._select_cubin", lambda path, arch: (b"\x7fELF_FAKE_CUBIN", "sm_120"))
+
+    # 1. Substring match disassembles all kernels (kernel=None) and picks shortest matching symbol
+    sass_sub, raw_b, arch_out, sel_name = _load_sass_or_cubin(
+        fake_cubin,
+        arch="sm_120",
+        kernel="mqa_32x128",
+        bridge=FakeBridge(),  # type: ignore[arg-type]
+    )
+    assert seen_kernel_args[-1] is None
+    assert sel_name == "mqa_32x128_exact"  # shortest match (len 16 < 19 < 28)
+    assert raw_b == b"\x7fELF_FAKE_CUBIN" and arch_out == "sm_120" and "mqa_32x128_exact" in sass_sub
+
+    # 2. Exact match always wins over shorter/other matches
+    _, _, _, sel_exact = _load_sass_or_cubin(
+        fake_cubin,
+        arch="sm_120",
+        kernel="_Z25flash_mqa_32x128_extendedv",
+        bridge=FakeBridge(),  # type: ignore[arg-type]
+    )
+    assert sel_exact == "_Z25flash_mqa_32x128_extendedv"
+
+    # 3. Missing substring raises ValueError listing available kernels
+    with pytest.raises(ValueError, match="not found"):
+        _load_sass_or_cubin(
+            fake_cubin,
+            arch="sm_120",
+            kernel="nonexistent_sym",
+            bridge=FakeBridge(),  # type: ignore[arg-type]
+        )
+
+
+def test_rt3a_13_b300_bra_s04_fail_closed_on_non_b300_arch() -> None:
+    p = B300BraS04Pass(bridge=_offline_bridge())
+    sass = """
+.entry bra_arch_guard
+L_top:
+    [B------:R-:W-:Y:S04] FFMA R4, R4, R5, R6 ;
+    [B------:R-:W-:Y:S01] @P0 BRA L_top ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    for bad_arch in ("auto", "unknown", "sm_120", "sm_120a", "sm_121a"):
+        k_bad = parse_frozen_sass(sass, arch=bad_arch)[0]
+        assert p.analyze(k_bad) == [], f"b300-bra-s04 must fail closed on arch={bad_arch}"
+
+    for good_arch in ("sm_103a", "sm_100a"):
+        k_good = parse_frozen_sass(sass, arch=good_arch)[0]
+        assert len(p.analyze(k_good)) == 1
+
 

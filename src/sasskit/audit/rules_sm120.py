@@ -1181,6 +1181,147 @@ def rule_s120_009_bifurcated_l2_128b(ctx: AuditContext) -> list[AuditFinding]:
     return findings
 
 
+def _is_bar_sync_insn(ins: SassInsn) -> bool:
+    return ins.guard != "@!PT" and ins.base_op.upper() == "BAR" and ins.has_modifier("SYNC")
+
+
+def _has_async_smem_overlap(k: Any, a_ops: list[SassInsn], w_ops: list[SassInsn]) -> bool:
+    """True iff async SMEM ops ``a_ops`` and warp SMEM ops ``w_ops`` can execute in the same barrier epoch.
+
+    Prologue ``LDGSTS`` and epilogue ``STS`` separated by ``BAR.SYNC`` across different
+    epochs are NOT treated as concurrent overlap. Overlap requires:
+    1. Same basic block & same intra-block ``BAR.SYNC`` epoch, OR
+    2. A barrier-free CFG path from ``a_op`` to ``w_op`` (or ``w_op`` to ``a_op``), OR
+    3. Mutually unreachable warp-specialized branches entering ``a_op`` and ``w_op``
+       barrier-free from a common divergence block (same barrier epoch).
+    """
+    if not (a_ops and w_ops):
+        return False
+
+    if not k.blocks:
+        # Fallback when CFG blocks are unavailable: check single straight-line span
+        epoch = 0
+        a_epochs: set[int] = set()
+        w_epochs: set[int] = set()
+        a_set = {x.idx for x in a_ops}
+        w_set = {x.idx for x in w_ops}
+        for ins in k.insns:
+            if _is_bar_sync_insn(ins):
+                epoch += 1
+                continue
+            if ins.idx in a_set:
+                a_epochs.add(epoch)
+            if ins.idx in w_set:
+                w_epochs.add(epoch)
+        return bool(a_epochs & w_epochs)
+
+    blk_by_id = {b.id: b for b in k.blocks}
+    blk_bars: dict[int, list[int]] = {}
+    for b in k.blocks:
+        blk_bars[b.id] = [
+            idx for idx in range(b.start, b.end) if _is_bar_sync_insn(k.insns[idx])
+        ]
+
+    def _op_epoch(ins: SassInsn) -> tuple[int, int, int] | None:
+        b = k.block_of(ins.idx)
+        if b is None:
+            return None
+        bars = blk_bars[b.id]
+        ep = sum(1 for bi in bars if bi < ins.idx)
+        return (b.id, ep, len(bars))
+
+    a_locs = [loc for x in a_ops if (loc := _op_epoch(x)) is not None]
+    w_locs = [loc for x in w_ops if (loc := _op_epoch(x)) is not None]
+    if not (a_locs and w_locs):
+        return False
+
+    # 1. Same basic block, same barrier epoch (no BAR.SYNC between them)
+    a_blk_ep = {(bid, ep) for bid, ep, _ in a_locs}
+    w_blk_ep = {(bid, ep) for bid, ep, _ in w_locs}
+    if a_blk_ep & w_blk_ep:
+        return True
+
+    # Helper: blocks reachable at entry (epoch 0) from exit of `start_bids` without crossing BAR.SYNC
+    def _bar_free_entry_reach(start_bids: set[int]) -> set[int]:
+        visited: set[int] = set()
+        stack: list[int] = []
+        for sbid in start_bids:
+            blk = blk_by_id.get(sbid)
+            if blk is None:
+                continue
+            for succ_id in blk.succ:
+                if succ_id not in visited:
+                    visited.add(succ_id)
+                    stack.append(succ_id)
+        while stack:
+            u = stack.pop()
+            if blk_bars.get(u):
+                # u has a BAR.SYNC inside it, so barrier-free flow stops inside u
+                continue
+            ublk = blk_by_id.get(u)
+            if ublk is None:
+                continue
+            for succ_id in ublk.succ:
+                if succ_id not in visited:
+                    visited.add(succ_id)
+                    stack.append(succ_id)
+        return visited
+
+    # 2. Direct barrier-free CFG reachability a -> w or w -> a (same loop or same non-loop epoch)
+    a_exit_blks = {bid for bid, ep, nb in a_locs if ep == nb}
+    w_entry_blks = {bid for bid, ep, _ in w_locs if ep == 0}
+    if a_exit_blks and w_entry_blks and (_bar_free_entry_reach(a_exit_blks) & w_entry_blks):
+        return True
+
+    w_exit_blks = {bid for bid, ep, nb in w_locs if ep == nb}
+    a_entry_blks = {bid for bid, ep, _ in a_locs if ep == 0}
+    if w_exit_blks and a_entry_blks and (_bar_free_entry_reach(w_exit_blks) & a_entry_blks):
+        return True
+
+    # 3. Mutually unreachable warp-specialized branches entering a_op & w_op in the same barrier epoch
+    if not (a_entry_blks and w_entry_blks):
+        return False
+
+    full_reach_cache: dict[int, set[int]] = {}
+
+    def _full_reach(start_bid: int) -> set[int]:
+        cached = full_reach_cache.get(start_bid)
+        if cached is not None:
+            return cached
+        vis: set[int] = set()
+        st = [start_bid]
+        while st:
+            u = st.pop()
+            ublk = blk_by_id.get(u)
+            if ublk is None:
+                continue
+            for succ_id in ublk.succ:
+                if succ_id not in vis:
+                    vis.add(succ_id)
+                    st.append(succ_id)
+        full_reach_cache[start_bid] = vis
+        return vis
+
+    # Precompute for each divergence block u the set of blocks reachable barrier-free from u's exit
+    div_reach: dict[int, set[int]] = {}
+    for b in k.blocks:
+        if len(b.succ) >= 2:
+            div_reach[b.id] = _bar_free_entry_reach({b.id})
+
+    for ab in a_entry_blks:
+        reach_a = _full_reach(ab)
+        for wb in w_entry_blks:
+            if ab == wb:
+                continue
+            # Sequentially ordered blocks (e.g. prologue -> BAR.SYNC -> epilogue) are NOT concurrent!
+            if wb in reach_a or ab in _full_reach(wb):
+                continue
+            if any(ab in rset and wb in rset for rset in div_reach.values()):
+                return True
+
+    return False
+
+
 def rule_s120_010_tma_smem_64k_partition(ctx: AuditContext) -> list[AuditFinding]:
     """S120-010: SM120 Dual-Half Async TMA SMEM Partition (`bit 16 / 64 KiB`, `0x10000`, RD12 EE-SM120-3A, GG-P1)."""
     k = ctx.kernel
@@ -1189,6 +1330,10 @@ def rule_s120_010_tma_smem_64k_partition(ctx: AuditContext) -> list[AuditFinding
 
     cfg = ctx.laws.get("s120_010", {})
     part_bytes = int(cfg.get("smem_partition_bytes", 65536))  # 0x10000 (bit 16)
+
+    # A kernel whose known SMEM footprint is strictly below 64 KiB cannot split across bit 16
+    if 0 < k.shared_bytes < part_bytes:
+        return []
 
     async_w = [
         ins
@@ -1211,31 +1356,12 @@ def rule_s120_010_tma_smem_64k_partition(ctx: AuditContext) -> list[AuditFinding
     warp_w = [ins for ins in k.insns if ins.guard != "@!PT" and ins.base_op.upper() in ("STS", "STSM")]
     warp_r = [ins for ins in k.insns if ins.guard != "@!PT" and ins.base_op.upper() in ("LDS", "LDSM")]
 
-    # Check async overlap (must NOT be purely separated by BAR.SYNC in a single sequential block)
-    def _has_async_overlap(a_ops: list[SassInsn], w_ops: list[SassInsn]) -> bool:
-        if not (a_ops and w_ops):
-            return False
-        a_blks = {b.id for x in a_ops if (b := k.block_of(x.idx)) is not None}
-        w_blks = {b.id for x in w_ops if (b := k.block_of(x.idx)) is not None}
-        # Separate warp-specialized blocks/loops OR same block without BAR.SYNC between them
-        if a_blks != w_blks:
-            return True
-        a_idxs = [x.idx for x in a_ops]
-        w_idxs = [x.idx for x in w_ops]
-        lo = min(min(a_idxs), min(w_idxs))
-        hi = max(max(a_idxs), max(w_idxs))
-        has_bar = any(
-            k.insns[j].base_op.upper() == "BAR" and k.insns[j].has_modifier("SYNC")
-            for j in range(lo + 1, hi)
-        )
-        return not has_bar
-
     findings: list[AuditFinding] = []
     for direction, a_ops, w_ops, gain_str in (
         ("W+W", async_w, warp_w, "+47.1% BW / -31.6% pJ/B (146.7 B/cy cross-half)"),
         ("R+R", async_r, warp_r, "+7.9..11.1% BW / -5.2..-6.3% fJ/FLOP (156.6 B/cy cross-half)"),
     ):
-        if not _has_async_overlap(a_ops, w_ops):
+        if not _has_async_smem_overlap(k, a_ops, w_ops):
             continue
         a_offs = _extract_static_smem_offsets(k, a_ops)
         w_offs = _extract_static_smem_offsets(k, w_ops)

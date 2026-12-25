@@ -2849,11 +2849,15 @@ def rule_s103_019_tma_smem_128k_partition(ctx: AuditContext) -> list[AuditFindin
     if not k.insns:
         return []
 
-    from sasskit.audit.rules_sm120 import _extract_static_smem_offsets
+    from sasskit.audit.rules_sm120 import _extract_static_smem_offsets, _has_async_smem_overlap
 
     cfg = ctx.laws.get("s103_019", {})
     part_bytes = int(cfg.get("smem_partition_bytes", 131072))  # 0x20000 (bit 17)
     sm120_half_bytes = 65536  # 0x10000 (bit 16 — FAILS on B300!)
+
+    # A kernel whose known SMEM footprint is strictly below 128 KiB cannot split across bit 17
+    if 0 < k.shared_bytes < part_bytes:
+        return []
 
     async_w = [
         ins
@@ -2876,29 +2880,12 @@ def rule_s103_019_tma_smem_128k_partition(ctx: AuditContext) -> list[AuditFindin
     warp_w = [ins for ins in k.insns if ins.guard != "@!PT" and ins.base_op.upper() in ("STS", "STSM")]
     warp_r = [ins for ins in k.insns if ins.guard != "@!PT" and ins.base_op.upper() in ("LDS", "LDSM")]
 
-    def _has_async_overlap(a_ops: list[SassInsn], w_ops: list[SassInsn]) -> bool:
-        if not (a_ops and w_ops):
-            return False
-        a_blks = {b.id for x in a_ops if (b := k.block_of(x.idx)) is not None}
-        w_blks = {b.id for x in w_ops if (b := k.block_of(x.idx)) is not None}
-        if a_blks != w_blks:
-            return True
-        a_idxs = [x.idx for x in a_ops]
-        w_idxs = [x.idx for x in w_ops]
-        lo = min(min(a_idxs), min(w_idxs))
-        hi = max(max(a_idxs), max(w_idxs))
-        has_bar = any(
-            k.insns[j].base_op.upper() == "BAR" and k.insns[j].has_modifier("SYNC")
-            for j in range(lo + 1, hi)
-        )
-        return not has_bar
-
     findings: list[AuditFinding] = []
     for direction, a_ops, w_ops, gain_str in (
         ("W+W", async_w, warp_w, "191.6 (G=1) / 174.6 B/cy (G=148) with 2x16K mbar-batching (vs 111 B/cy)"),
         ("R+R", async_r, warp_r, "157.7 (G=1) / 154.8 B/cy (G=148) cross-128K (vs 102.6 B/cy)"),
     ):
-        if not _has_async_overlap(a_ops, w_ops):
+        if not _has_async_smem_overlap(k, a_ops, w_ops):
             continue
         a_offs = _extract_static_smem_offsets(k, a_ops)
         w_offs = _extract_static_smem_offsets(k, w_ops)

@@ -27,7 +27,7 @@ from typing import Any
 from sasskit.audit.engine import AuditPlan
 from sasskit.audit.rules_common import analyze_rfc_zero_write_snoop
 from sasskit.backend.cubit_bridge import CubitBridge
-from sasskit.ir.model import ControlWord, KernelIR, SassInsn
+from sasskit.ir.model import ControlWord, KernelIR, SassInsn, _strip_comment
 from sasskit.rewrite.pipeline import (
     RewriteResult,
     Site,
@@ -229,6 +229,17 @@ def _has_reused_self_clobber(ins: SassInsn) -> bool:
     return False
 
 
+def _has_opaque_raw_insns(kernel: KernelIR) -> bool:
+    """Fail-closed check: True if ``kernel`` contains any opaque ``__raw__`` instruction."""
+    for ins in kernel.insns:
+        raw_s = _strip_comment(str(getattr(ins, "raw_line", "") or getattr(ins, "raw", ""))).lower()
+        op_full = str(getattr(ins, "opcode_full", "") or getattr(ins, "opcode", "")).lower()
+        base_op = str(getattr(ins, "base_op", "")).lower()
+        if "__raw__" in raw_s or "__raw__" in op_full or base_op.startswith("__raw__"):
+            return True
+    return False
+
+
 class ReuseInjectPass:
     """Fix dead ``.reuse`` on ``Y=0`` words and inject legal ``.reuse`` with RFC & LDS.128 guards."""
 
@@ -247,8 +258,14 @@ class ReuseInjectPass:
         self.force_ffma2_y1 = force_ffma2_y1
         self.bypass_close_cycles = bypass_close_cycles
         self.bridge = bridge
+        self.last_skip_reason: str | None = None
 
     def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
+        self.last_skip_reason = None
+        if _has_opaque_raw_insns(kernel):
+            self.last_skip_reason = "opaque_raw_insns"
+            return []
+
         sites: list[Site] = []
         dead_handled: set[int] = set()
         lds128_insns = _lds128_loop_insns(kernel)
@@ -511,6 +528,16 @@ class ReuseInjectPass:
         return sites
 
     def apply(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:
+        if _has_opaque_raw_insns(kernel):
+            self.last_skip_reason = "opaque_raw_insns"
+            return RewriteResult(
+                pass_name=self.name,
+                applied=False,
+                sites_found=0,
+                sites_applied=0,
+                sass_text=kernel.raw_text,
+                detail="opaque_raw_insns",
+            )
         if not sites:
             return RewriteResult(
                 pass_name=self.name,
@@ -518,7 +545,7 @@ class ReuseInjectPass:
                 sites_found=0,
                 sites_applied=0,
                 sass_text=kernel.raw_text,
-                detail="No reuse sites to apply.",
+                detail=self.last_skip_reason or "No reuse sites to apply.",
             )
 
         lines = kernel.raw_text.splitlines()

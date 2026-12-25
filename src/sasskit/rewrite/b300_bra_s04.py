@@ -106,7 +106,7 @@ class B300BraS04Pass:
             return []
 
         canon = canonical_arch(kernel.arch)
-        if canon not in ("auto", "unknown") and canon not in self.supported_archs:
+        if canon not in self.supported_archs:
             return []
 
         pre_raw_guarded, raw_idxs = _pre_raw_and_raw_indices(kernel)

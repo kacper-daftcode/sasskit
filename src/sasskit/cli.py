@@ -150,7 +150,9 @@ def _load_sass_or_cubin(
         return sass_text, None, resolved_arch, kernel
 
     cubin_bytes, resolved_arch = _select_cubin(input_path, arch)
-    kmap = bridge.disassemble_frozen(cubin_bytes, kernel=kernel, arch=resolved_arch)
+    # Disassemble all kernels so -k <substring> works as promised in --help
+    # (exact match first, then shortest substring match).
+    kmap = bridge.disassemble_frozen(cubin_bytes, kernel=None, arch=resolved_arch)
     if not kmap:
         raise ValueError(f"No kernels found when disassembling {input_path} (kernel={kernel!r})")
 

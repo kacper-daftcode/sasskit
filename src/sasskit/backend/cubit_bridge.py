@@ -97,8 +97,12 @@ def _safe_is_exec_file(path: Path) -> bool:
         return False
 
 
-def _candidate_table_dirs(module: Any | None = None) -> list[Path]:
-    """Locate candidate directories containing ``dep_latency_*.json`` and ``cost_*.json``."""
+def _candidate_table_dirs(
+    module: Any | None = None,
+    *,
+    cli_bin: str | Path | None = None,
+) -> list[Path]:
+    """Locate candidate directories containing ISA, ``dep_latency_*.json``, and ``cost_*.json`` tables."""
     dirs: list[Path] = []
     env_dir = os.environ.get("CUBIT_TABLES_DIR")
     if env_dir:
@@ -109,13 +113,23 @@ def _candidate_table_dirs(module: Any | None = None) -> list[Path]:
             cand = parent / "tables"
             if cand not in dirs:
                 dirs.append(cand)
-    cubit_bin = shutil.which("cubit")
-    if cubit_bin:
+    bin_candidates: list[str | Path] = []
+    if cli_bin is not None:
+        bin_candidates.append(cli_bin)
+    on_path = shutil.which("cubit")
+    if on_path and str(on_path) != str(cli_bin):
+        bin_candidates.append(on_path)
+    for cubit_bin in bin_candidates:
         try:
-            bin_root = Path(cubit_bin).resolve().parent.parent
-            for cand in (bin_root / "cubit" / "tables", bin_root / "tables"):
-                if cand not in dirs:
-                    dirs.append(cand)
+            cur = Path(cubit_bin).resolve().parent
+            # Walk up to 4 parent dirs so cubit/target/release/cubit finds cubit/tables/ from any cwd
+            for _ in range(4):
+                for cand in (cur / "tables", cur / "cubit" / "tables"):
+                    if cand not in dirs:
+                        dirs.append(cand)
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
         except OSError:
             pass
     # Standard sibling workspace and b300-stack layouts
@@ -130,6 +144,42 @@ def _candidate_table_dirs(module: Any | None = None) -> list[Path]:
         if cand not in dirs:
             dirs.append(cand)
     return dirs
+
+
+def _resolve_table_path(
+    arch: str,
+    *,
+    module: Any | None = None,
+    cli_bin: str | Path | None = None,
+) -> Path | None:
+    """Resolve an ISA table file (``<spec>.json`` or ``<spec>.json.gz``) for ``arch``."""
+    spec = table_spec_for_arch(arch)
+    if spec in ("auto", "unknown", ""):
+        specs = ["sm120"]
+    else:
+        specs = [spec]
+        if spec == "sm121a":
+            specs.append("sm120")
+        elif spec == "sm100a":
+            specs.append("sm103a")
+        elif spec == "sm103a":
+            specs.append("sm100a")
+
+    for directory in _candidate_table_dirs(module, cli_bin=cli_bin):
+        if not _safe_is_dir(directory):
+            continue
+        for sp in specs:
+            for suffix in (".json", ".json.gz"):
+                cand = directory / f"{sp}{suffix}"
+                if _safe_is_file(cand):
+                    return cand
+
+    env_table = os.environ.get("CUBIT_TABLE")
+    if env_table:
+        env_path = Path(env_table)
+        if _safe_is_file(env_path):
+            return env_path
+    return None
 
 
 class CubitBridge:
@@ -282,6 +332,15 @@ class CubitBridge:
             "and no `cubit` CLI binary was found."
         )
 
+    def _resolve_table_path(
+        self,
+        arch: str,
+        *,
+        cli_bin: str | Path | None = None,
+    ) -> Path | None:
+        """Resolve an ISA table file (``<arch>.json`` or ``<arch>.json.gz``) for CLI invocations."""
+        return _resolve_table_path(arch, module=self._mod, cli_bin=cli_bin)
+
     def _cli_disassemble_frozen(
         self,
         cli_bin: str,
@@ -297,14 +356,18 @@ class CubitBridge:
             tmp.write(cubin_bytes)
             tmp_path = tmp.name
         try:
-            cmd = [cli_bin, "disassemble", "--frozen", tmp_path]
+            cmd = [cli_bin, "disassemble", "--frozen"]
+            table_path = self._resolve_table_path(arch, cli_bin=cli_bin)
+            if table_path is not None:
+                cmd.extend(["-t", str(table_path)])
+            cmd.append(tmp_path)
             if kernel:
                 cmd.extend(["-k", kernel])
             if allow_arch_mismatch:
                 cmd.append("--allow-arch-mismatch")
             env = dict(os.environ)
-            if arch not in ("auto", "unknown"):
-                env["CUBIT_TABLE"] = table_spec_for_arch(arch)
+            if table_path is not None:
+                env.pop("CUBIT_TABLE", None)
             proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(
