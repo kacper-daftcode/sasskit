@@ -250,10 +250,38 @@ def format_audit_feedback(
                         f"non_ftz_ex2_wrapper={md.get('wrapper_count')} site(s) "
                         f"(4-insn FSETP(-126)+FMUL(0.5)+EX2+FMUL -> use ex2.approx.ftz.f32)"
                     )
+                elif f.rule_id == "COM-019":
+                    metric_bits.append(
+                        f"cctl_rml2={md.get('count')} site(s) (dirty_reachable={md.get('dirty_write_reachable')})"
+                    )
+                elif f.rule_id == "COM-020":
+                    metric_bits.append(
+                        f"umemsets_{md.get('kind')}={md.get('count')} site(s)"
+                    )
+                elif f.rule_id == "COM-021":
+                    metric_bits.append(
+                        f"match_any={md.get('count')} site(s) (worst_u32={md.get('worst_lat_u32_cy')}c)"
+                    )
+                elif f.rule_id == "COM-022":
+                    metric_bits.append(
+                        f"atoms_{md.get('kind')}={md.get('count')} site(s)"
+                    )
+                elif f.rule_id == "COM-023":
+                    metric_bits.append(
+                        f"ucgabar_full_arrive={md.get('count')} site(s) -> use .relaxed"
+                    )
+                elif f.rule_id in ("COM-024", "COM-025", "COM-026", "COM-027"):
+                    metric_bits.append(
+                        f"{md.get('kind')}={md.get('hazard_count', md.get('count', md.get('pool_sum', 1)))}"
+                    )
                 elif f.rule_id == "S120-007":
                     metric_bits.append(
                         f"stg_cs_ef={md.get('count')} store(s) ({md.get('energy_multiplier')}x pJ/B, "
                         f"{md.get('gddr7_memutil_pct')}% GDDR7 MemUtil)"
+                    )
+                elif f.rule_id in ("S120-008", "S120-009", "S120-010"):
+                    metric_bits.append(
+                        f"{md.get('kind')}={md.get('count', md.get('direction'))}"
                     )
                 elif f.rule_id == "S103-012":
                     metric_bits.append(
@@ -264,6 +292,10 @@ def format_audit_feedback(
                     metric_bits.append(
                         f"tcgen05_ur_up_latency={md.get('hazard_count')} hazard(s) "
                         f"(5-tier 1/2/8/9/10c + Y=0 at S>=12)"
+                    )
+                elif f.rule_id in ("S103-014", "S103-015", "S103-016", "S103-017", "S103-018", "S103-019"):
+                    metric_bits.append(
+                        f"{md.get('kind')}={md.get('hazard_count', md.get('count', md.get('direction')))}"
                     )
                 elif f.rule_id == "S120-001":
                     ratio = float(md.get("max_port_b_ratio", 0.0)) * 100.0
@@ -291,7 +323,10 @@ def format_audit_feedback(
                             f"b2b_S>=6={len(md.get('b2b_s6_indices', ()))}"
                         )
                     else:
-                        metric_bits.append(f"MUFU.EX2.BF16x2 count={md.get('count')} (-9.86% trap)")
+                        metric_bits.append(
+                            f"MUFU.EX2.BF16x2 count={md.get('count')} "
+                            f"(B300 +{md.get('fa_serial_gain_pct', 11.12)}% FA Serial / {md.get('pj_dyn_reduction_pct', -40.5)}% pJ_dyn advisory)"
+                        )
                 elif f.rule_id == "S103-004":
                     metric_bits.append(
                         f"TMEM kind={md.get('kind')}, stsm_transpose={md.get('stsm_transpose_context')}, "

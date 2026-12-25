@@ -1,4 +1,4 @@
-"""B300 (SM103a / SM100a) silicon-law audit rules S103-001 through S103-013."""
+"""B300 (SM103a / SM100a) silicon-law audit rules S103-001 through S103-019 (RD1-RD13)."""
 
 from __future__ import annotations
 
@@ -246,14 +246,17 @@ def rule_s103_002_ffma2_rf_wall(ctx: AuditContext) -> list[AuditFinding]:
                 kernel=k.name,
                 window=win,
                 insn_indices=wall_idxs,
-                title="B300 FFMA2_R_R_R_R 6-Read RF Port Wall",
+                title="B300 FFMA2_R_R_R_R 6-Read RF Port .reuse-Miss Wall",
                 detail=(
                     f"{len(wall_idxs)} FFMA2_R_R_R_R site(s) read 3 distinct non-RZ GPR pairs "
                     f"without effective .reuse ({len(dead_reuse_idxs)} have dead Y=0 .reuse; "
                     f"{len(ur_hoist_candidates)} site(s) have loop-invariant operands eligible "
-                    f"for R2UR -> FFMA2_R_R_UR_R, Note #011).{lds128_caveat}"
+                    "for R2UR -> FFMA2_R_R_UR_R). On B300 (Note #011, RD11 CC-B300-3a), the "
+                    "6-read-port .reuse-miss wall is bank-alignment-independent: 0%-.reuse hits "
+                    "3.002c (+54.5% pJ_dyn, +8.8 W hotter at -33.3% FLOP/s) vs FFMA2_UR at "
+                    f"2.001c (-22.9% pJ_dyn, -80.6 W).{lds128_caveat}"
                 ),
-                estimated_impact="+41%..+50.5% FFMA2 throughput",
+                estimated_impact="+41%..+50.5% FFMA2 throughput (-22.9% pJ_dyn via UR / -80.6 W)",
                 recommended_pass=rec_pass,
                 metadata={
                     "rf_wall_count": len(wall_idxs),
@@ -282,7 +285,10 @@ def rule_s103_003_ex2_pacing(ctx: AuditContext) -> list[AuditFinding]:
 
     findings: list[AuditFinding] = []
 
-    # 1. Flag ANY MUFU.EX2.BF16x2 / F16x2 (-9.86% E2E FA4 regression, +30% latency, 10,870x divergence)
+    # 1. RD11 CC-B300-2e Recalibration: On B300, MUFU.EX2.BF16x2 / F16x2 runs at 8.00c/wop
+    #    (9,600 Gelem/s, 18c lat), cuts pJ_dyn/elem by -40.5% (signed) to -55.5% ([1,2)) with
+    #    exact symmetric per-half clock-gating, and FLIPS SM120's -3.81% regression into
+    #    +11.12% FA Serial throughput & -7.62% total energy! Downgrade to precision/latency advisory.
     half2_ex2 = [
         ins.idx
         for ins in k.insns
@@ -291,26 +297,34 @@ def rule_s103_003_ex2_pacing(ctx: AuditContext) -> list[AuditFinding]:
         and (ins.has_modifier("BF16X2") or ins.has_modifier("F16X2"))
     ]
     if half2_ex2:
+        fa_gain = float(cfg.get("bf16x2_fa_serial_gain_pct", 11.12))
+        pj_red = float(cfg.get("bf16x2_pj_dyn_reduction_pct", -40.5))
         findings.append(
             AuditFinding(
                 rule_id="S103-003",
-                severity="high",
+                severity="info",
                 arch=ctx.arch,
                 kernel=k.name,
                 window=(half2_ex2[0], half2_ex2[-1] + 1),
                 insn_indices=half2_ex2,
-                title="MUFU.EX2.BF16x2 / F16x2 Regression Trap (-9.86%)",
+                title="B300 MUFU.EX2.BF16x2 / F16x2 Precision & Latency Advisory (+11.12% FA Serial Win)",
                 detail=(
-                    f"{len(half2_ex2)} MUFU.EX2.BF16x2/F16x2 instruction(s) detected. "
-                    "On B300 silicon this suffers -9.86% E2E FA4 regression, +30% latency "
-                    "(18.69 vs 14.38 cy), and 10,870x worse numerical divergence vs FP32 MUFU.EX2 (Note #007)."
+                    f"{len(half2_ex2)} packed MUFU.EX2.{{BF16x2,F16x2}} instruction(s) detected on B300. "
+                    f"Unlike SM120 (-3.81% regression / BF16x2 FP32 alias), B300 runs packed EX2 at "
+                    f"8.00c/wop (18c lat vs 14c scalar FP32), cuts pJ_dyn/elem by {pj_red:.1f}%..-55.5% "
+                    f"(symmetric per-half clock-gating), and delivers +{fa_gain:.2f}% FA Serial throughput "
+                    "& -7.62% total energy (RD11 CC-B300-2c/2e). Verify BF16/FP16 numerical tolerance "
+                    "and latency hiding (18c vs 14c) vs scalar FP32 MUFU.EX2."
                 ),
-                estimated_impact="-9.86% E2E regression (switch to FP32 MUFU.EX2)",
-                recommended_pass="tune",
+                estimated_impact=f"+{fa_gain:.2f}% FA Serial throughput / {pj_red:.1f}%..-55.5% pJ_dyn/elem",
+                recommended_pass=None,
                 metadata={
                     "kind": "mufu_ex2_bf16x2",
                     "count": len(half2_ex2),
-                    "regression_pct": -9.86,
+                    "fa_serial_gain_pct": fa_gain,
+                    "pj_dyn_reduction_pct": pj_red,
+                    "packed_rate_cy": float(cfg.get("ex2_packed_rate_cy", 8.0)),
+                    "packed_lat_cy": float(cfg.get("ex2_packed_lat_cy", 18.0)),
                 },
             )
         )
@@ -565,18 +579,22 @@ def rule_s103_004_tmem_cliffs(ctx: AuditContext) -> list[AuditFinding]:
                     kernel=k.name,
                     window=win,
                     insn_indices=sorted(utccp_idxs + mma_idxs[:4]),
-                    title="UTCCP Concurrent with tcgen05 MMA (+37.2% Contention)",
+                    title="UTCCP Concurrent with tcgen05 MMA (0% Overlap N<=128, 50% @ N=256)",
                     detail=(
                         f"{len(utccp_idxs)} UTCCP instruction(s) share loop/block with "
                         f"{len(mma_idxs)} UTCHMMA/UTCQMMA op(s), causing +{utccp_overhead:.1f}% "
-                        "TMEM port contention (Note #007/#011)."
+                        "TMEM contention at N=64/128 (0.0% overlap; RD10 X9 proved 50.0% overlap "
+                        "[-32.0c] at N=256). Prefer UTCCP.32x128b.wx4 (8.01c / 76.87 TB/s / 6.00 pJ/B "
+                        "= 2.84x cheaper than 128x256b @ 64.02c / 17.01 pJ/B), UTCSHIFT.DOWN (11.96c / "
+                        "0.950 pJ_dyn/B), or 4w STTM (200.78 TB/s / 2.53 pJ/B, Note #007/#011, RD10 X9)."
                     ),
-                    estimated_impact=f"-{utccp_overhead:.1f}% TMEM contention overhead",
+                    estimated_impact=f"-{utccp_overhead:.1f}% TMEM contention (N<=128; 50% overlap @ N=256)",
                     recommended_pass="forge",
                     metadata={
                         "kind": "utccp_mma_concurrent",
                         "utccp_count": len(utccp_idxs),
                         "mma_count": len(mma_idxs),
+                        "overlap_n256_pct": float(cfg.get("utccp_mma_overlap_n256_pct", 50.0)),
                     },
                 )
             )
@@ -670,18 +688,20 @@ def rule_s103_005_credux(ctx: AuditContext) -> list[AuditFinding]:
                 detail = (
                     f"Detected {len(stages_found)}-stage SHFL.BFLY + IMNMX integer butterfly reduction "
                     f"tree (masks={sorted(stages_found.keys(), reverse=True)}); collapse to "
-                    "single CREDUX.{MAX,MIN}.S32 (17.98 cy, 3.05x faster than legacy REDUX, Note #023)."
+                    "single CREDUX.{MAX,MIN}.S32 (exact 8c UR / 10c R, 0.491 wops/cy, zero Q_hw=4 knee, "
+                    "8.13x pJ_dyn / 6.66x pJ_tot vs SHFL5, Note #023, RD10 Y-B300-3a)."
                 )
-                impact = "up to 3.05x integer warp reduction speedup"
+                impact = "up to 3.05x integer warp reduction speedup (8c UR / 10c R, 8.13x pJ_dyn)"
                 rec_pass = "forge"
                 dtype = "s32"
             else:
                 detail = (
                     f"Detected {len(stages_found)}-stage SHFL.BFLY + FMNMX butterfly reduction "
                     f"tree (masks={sorted(stages_found.keys(), reverse=True)}); collapse to "
-                    "single CREDUX.{MAX,MIN,MAXABS}.F32 (4.04x faster reduction, Note #007)."
+                    "single CREDUX.{MAX,MIN,MAXABS}.F32 (exact 8c UR / 10c R, 0.491 wops/cy, "
+                    "8.13x pJ_dyn / 6.66x pJ_tot vs SHFL_FMAX5, Note #007, RD10 Y-B300-3a)."
                 )
-                impact = "up to 4.04x reduction speedup"
+                impact = "up to 4.04x reduction speedup (8c UR / 10c R, 8.13x pJ_dyn)"
                 rec_pass = "rewrite:b300-credux"
                 dtype = "f32"
             findings.append(
@@ -780,7 +800,7 @@ def _is_b300_128b_smem_store(ins: SassInsn) -> bool:
 
 
 def rule_s103_007_sts128_throttle(ctx: AuditContext) -> list[AuditFinding]:
-    """S103-007: Pure back-to-back `STS.128` / `STSM.*.4` B300 `7/8` (`112 B/cy`) throttle (#023)."""
+    """S103-007: Pure back-to-back `STS.128` / `STSM.*.4` B300 `7/8` (`112 B/cy`, `Q_hw=14`) vs `STSM.x2`/`STS.64` & `1:1` `LDS+STS` exemption (#023, RD12 EE-3)."""
     k = ctx.kernel
     if not k.insns:
         return []
@@ -790,6 +810,10 @@ def rule_s103_007_sts128_throttle(ctx: AuditContext) -> list[AuditFinding]:
     max_gap = int(cfg.get("max_intervening_insns", 1))
     throttled_bw = float(cfg.get("throttled_bw_b_per_cy", 112.0))
     full_bw = float(cfg.get("full_bw_b_per_cy", 128.0))
+    mio_q_hw = int(cfg.get("mio_store_q_hw", 14))
+    stsm_x2_pj_pct = float(cfg.get("stsm_x2_pj_tot_savings_pct", -5.63))
+    sts64_pj_pct = float(cfg.get("sts64_pj_tot_savings_pct", -4.68))
+    exempt_lds_interleave = bool(cfg.get("exempt_lds_sts_interleave", True))
 
     ordered_loops = sorted(k.loops, key=lambda lp: (-lp.depth, lp.insn_count, lp.start))
     spans: list[tuple[tuple[int, int] | None, set[int]]] = (
@@ -809,7 +833,8 @@ def rule_s103_007_sts128_throttle(ctx: AuditContext) -> list[AuditFinding]:
             cur_run: list[int] = []
             gap = 0
             for i in blk_idxs:
-                if _is_b300_128b_smem_store(k.insns[i]):
+                ins_i = k.insns[i]
+                if _is_b300_128b_smem_store(ins_i):
                     if not cur_run or gap <= max_gap:
                         cur_run.append(i)
                     else:
@@ -819,7 +844,15 @@ def rule_s103_007_sts128_throttle(ctx: AuditContext) -> list[AuditFinding]:
                         cur_run = [i]
                     gap = 0
                 else:
-                    if cur_run:
+                    # RD12 EE-B300-3.2: 1:1 LDS/LDSM + STS.128/STSM.x4 interleave completely hides
+                    # B300's 7/8 store throttle (127.99 B/cy) -> break burst run immediately!
+                    if exempt_lds_interleave and ins_i.base_op.upper() in ("LDS", "LDSM"):
+                        if len(cur_run) >= min_run:
+                            burst_idxs.extend(cur_run)
+                            max_run_len = max(max_run_len, len(cur_run))
+                        cur_run = []
+                        gap = 0
+                    elif cur_run:
                         gap += 1
                         if gap > max_gap:
                             if len(cur_run) >= min_run:
@@ -849,16 +882,19 @@ def rule_s103_007_sts128_throttle(ctx: AuditContext) -> list[AuditFinding]:
                 kernel=k.name,
                 window=win or (burst_sorted[0], burst_sorted[-1] + 1),
                 insn_indices=burst_sorted,
-                title="B300 7/8 STS.128 / STSM.x4 SMEM Store Throttle (112 B/cy)",
+                title="B300 7/8 STS.128 / STSM.x4 SMEM Store Throttle (112 B/cy, Q_hw=14)",
                 detail=(
                     f"Detected {len(burst_sorted)} back-to-back 128-bit SMEM store(s) "
                     f"(STS.128={sts128_cnt}, STSM.*.4={stsm4_cnt}, max_run={max_run_len}). "
-                    f"On B300 silicon, back-to-back 128-bit SMEM stores are hardwired-throttled "
-                    f"to 7/8 bank bandwidth ({throttled_bw:.1f} vs {full_bw:.1f} B/cy/SM); split "
-                    "into 2x STS.64 / 2x STSM.*.2 for +13.9..15.7% epilogue speedup (0% SM120 "
-                    "regression, Note #023)."
+                    f"On B300 silicon, back-to-back 128-bit SMEM stores (both .M88.4 & .MT88.4 across "
+                    f"all 4 SMEM quadrants 0K..192K, MIO FIFO Q_hw={mio_q_hw}) throttle to 7/8 bank BW "
+                    f"({throttled_bw:.1f} vs {full_bw:.1f} B/cy/SM). Split into 8 B-strided st.volatile 2x STS.64 "
+                    f"({sts64_pj_pct:.2f}% pJ_tot/B, +9.67% solo / +80.51% bit-17 combo; avoid non-volatile "
+                    "ptxas 13.3 coalescing & 16 B-stride 63.1 B/cy bank conflict!) or 2x STSM.*.2 "
+                    f"({stsm_x2_pj_pct:.2f}% pJ_tot/B, +17.79% solo FP32 = 127.79 B/cy @ 2w/SMSP, +65.15% "
+                    "bit-17 combo) or interleave 1:1 with LDS.128 (hides throttle to 127.99 B/cy, Note #023, RD12/RD13)."
                 ),
-                estimated_impact="+13.9..15.7% SMEM epilogue throughput",
+                estimated_impact=f"+14.28% SMEM epilogue BW & {sts64_pj_pct:.1f}%..{stsm_x2_pj_pct:.1f}% pJ_tot/B",
                 recommended_pass="forge",
                 metadata={
                     "store_count": len(burst_sorted),
@@ -867,6 +903,10 @@ def rule_s103_007_sts128_throttle(ctx: AuditContext) -> list[AuditFinding]:
                     "max_run_len": max_run_len,
                     "throttled_bw_b_per_cy": throttled_bw,
                     "full_bw_b_per_cy": full_bw,
+                    "mio_store_q_hw": mio_q_hw,
+                    "stsm_x2_pj_tot_savings_pct": stsm_x2_pj_pct,
+                    "sts64_pj_tot_savings_pct": sts64_pj_pct,
+                    "lds_sts_interleave_exempted": exempt_lds_interleave,
                     "recommendation": "split_to_2x_sts64_or_2x_stsm2",
                 },
             )
@@ -876,23 +916,29 @@ def rule_s103_007_sts128_throttle(ctx: AuditContext) -> list[AuditFinding]:
 
 
 def rule_s103_008_icache_32kb(ctx: AuditContext) -> list[AuditFinding]:
-    """S103-008: B300 Halved `32 KB/TPC` L1 I-Cache Threshold (#020)."""
+    """S103-008: B300 `6 KiB L0 I$` (`5,888 - PC%128`), `PC % 128` Crossing & Halved `32 KB/TPC` L1 I-Cache (#020, RD11 BB)."""
     k = ctx.kernel
     if not k.insns:
         return []
 
     cfg = ctx.laws.get("s103_008", {})
+    l0_base_bytes = int(cfg.get("icache_l0_bytes", 5888))
     l1_bytes = int(cfg.get("icache_l1_bytes", 32768))
     insn_bytes = int(cfg.get("insn_size_bytes", 16))
     high_cliff_bytes = int(cfg.get("icache_high_cliff_bytes", 49152))
+    crossing_offsets = {int(x) for x in cfg.get("pc128_crossing_offsets", [0x60, 0x70])}
 
     findings: list[AuditFinding] = []
-    flagged_loop = False
+    flagged_l1_loop = False
 
     for lp in k.loops:
         body_bytes = len(lp.body_insns) * insn_bytes
+        header_pc = k.insns[lp.header].addr if 0 <= lp.header < len(k.insns) else lp.header * insn_bytes
+        pc_mod = header_pc % 128
+        l0_limit = max(128, l0_base_bytes - pc_mod)
+
         if body_bytes > l1_bytes:
-            flagged_loop = True
+            flagged_l1_loop = True
             branchy_or_multi = len(k.blocks) >= 16 or len(k.loops) >= 2
             severity = "high" if (body_bytes >= high_cliff_bytes or branchy_or_multi) else "medium"
             findings.append(
@@ -908,12 +954,12 @@ def rule_s103_008_icache_32kb(ctx: AuditContext) -> list[AuditFinding]:
                         f"Hot loop [{lp.start}, {lp.end}) spans {len(lp.body_insns)} instructions "
                         f"({body_bytes:,} bytes > B300's halved {l1_bytes:,}-byte / TPC L1 I$ "
                         "capacity; SM120 is 64 KB/TPC). B300 halves L1.5 streaming to 6.0 B/cy "
-                        "(2.46x W=1 cliff at 48 KB; +7..46% on low-occ warp-spec roles and "
-                        "+14..64% on branchy state machines, Note #020)."
+                        "(2.46x W=1 cliff at 48 KB; +196c @ 32 KB, +2,394c @ 36 KB, Note #020, RD11 BB-2)."
                     ),
                     estimated_impact="+7..64% I$ miss risk on low-occ/branchy loops",
                     recommended_pass=None,
                     metadata={
+                        "kind": "l1_icache_cliff",
                         "scope": "loop",
                         "insn_count": len(lp.body_insns),
                         "footprint_bytes": body_bytes,
@@ -923,9 +969,80 @@ def rule_s103_008_icache_32kb(ctx: AuditContext) -> list[AuditFinding]:
                     },
                 )
             )
+        elif body_bytes > l0_limit:
+            findings.append(
+                AuditFinding(
+                    rule_id="S103-008",
+                    severity="low",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(lp.start, lp.end),
+                    insn_indices=[lp.header],
+                    title="B300 6 KiB L0 I-Cache Spill Boundary Exceeded",
+                    detail=(
+                        f"Hot loop [{lp.start}, {lp.end}) spans {len(lp.body_insns)} instructions "
+                        f"({body_bytes:,} B > B300 L0 I$ boundary {l0_limit:,} B = {l0_base_bytes} - "
+                        f"(PC%128={pc_mod:#x}) under legal BRA [>=S04]; flat +11.02 c/it streaming "
+                        "L0<-L1 fill through 30 KiB before B300's 32 KiB L1 cliff, RD11 BB-B300-2)."
+                    ),
+                    estimated_impact="+11.02 c/it streaming L0->L1 fill",
+                    recommended_pass=None,
+                    metadata={
+                        "kind": "l0_icache_spill",
+                        "scope": "loop",
+                        "insn_count": len(lp.body_insns),
+                        "footprint_bytes": body_bytes,
+                        "l0_limit_bytes": l0_limit,
+                        "header_pc_mod_128": pc_mod,
+                    },
+                )
+            )
+
+        # RD11 BB-B300-4 + RD12 GG-P3A: PC % 128 in {0x60, 0x70} crossing loop header (high-IPC only)
+        if pc_mod in crossing_offsets and (pc_mod + body_bytes) > 128 and len(lp.body_insns) >= 2:
+            r_head = (128 - pc_mod) // insn_bytes
+            head_insns = [k.insns[lp.body_insns[j]] for j in range(min(r_head, len(lp.body_insns)))]
+            frozen_body = [
+                k.insns[i]
+                for i in lp.body_insns
+                if k.insns[i].ctrl is not None and k.insns[i].base_op.upper() not in ("BRA", "ISETP")
+            ]
+            if frozen_body and all(x.ctrl is not None for x in head_insns):
+                mean_st = sum(x.ctrl.stall for x in frozen_body if x.ctrl is not None) / len(frozen_body)
+                head_st_sum = sum(x.ctrl.stall for x in head_insns if x.ctrl is not None)
+                w1_pen = max(0, 3 - head_st_sum)
+                if mean_st <= 2.5 and (w1_pen > 0 or len(lp.body_insns) <= 16):
+                    findings.append(
+                        AuditFinding(
+                            rule_id="S103-008",
+                            severity="medium",
+                            arch=ctx.arch,
+                            kernel=k.name,
+                            window=(lp.start, lp.end),
+                            insn_indices=[lp.header],
+                            title=f"B300 High-IPC Loop Header Crossing at PC % 128 == {pc_mod:#x}",
+                            detail=(
+                                f"High-IPC loop [{lp.start}, {lp.end}) (mean_stall={mean_st:.2f}) starts at "
+                                f"PC % 128 == {pc_mod:#x} and crosses a 128 B fetch line after {r_head} insn(s) "
+                                f"(W=1 penalty max(0, 3 - sum(S_i)) = +{w1_pen}c/it; W=4 +13%..+40% even under "
+                                "legal BRA [Y:S05]). Align high-IPC headers to PC % 128 == 0 or <= 0x50; NEVER "
+                                "pad RAW-stalled loops (-5.96% regression, RD11 BB-B300-4, RD12 GG-P3A)."
+                            ),
+                            estimated_impact=f"+{w1_pen}c/it (W=1) / +13..40% (W=4 short loops)",
+                            recommended_pass=None,
+                            metadata={
+                                "kind": "pc128_loop_header_crossing",
+                                "scope": "loop",
+                                "header_pc_mod_128": pc_mod,
+                                "head_insns_before_cross": r_head,
+                                "w1_penalty_cy": w1_pen,
+                                "mean_body_stall": round(mean_st, 3),
+                            },
+                        )
+                    )
 
     kernel_bytes = k.tail * insn_bytes
-    if not flagged_loop and kernel_bytes > l1_bytes:
+    if not flagged_l1_loop and kernel_bytes > l1_bytes:
         branchy_or_ws = len(k.blocks) >= 16 or len(k.loops) >= 2
         severity = "high" if (kernel_bytes >= high_cliff_bytes or branchy_or_ws) else "medium"
         findings.append(
@@ -947,6 +1064,7 @@ def rule_s103_008_icache_32kb(ctx: AuditContext) -> list[AuditFinding]:
                 estimated_impact="+7..64% I$ miss risk on warp-spec/branchy megakernels",
                 recommended_pass=None,
                 metadata={
+                    "kind": "l1_icache_cliff",
                     "scope": "kernel",
                     "insn_count": k.tail,
                     "footprint_bytes": kernel_bytes,
@@ -1040,17 +1158,19 @@ def rule_s103_009_l2_policy_and_ltc256b(ctx: AuditContext) -> list[AuditFinding]
                 insn_indices=ltc256_idxs,
                 title="B300 LDG.*.LTC256B Over-Fetch Saturation Warning",
                 detail=(
-                    f"{len(ltc256_idxs)} LDG.*.LTC256B load(s) prefetch an adjacent 128 B cache "
-                    "line (256 B total) on B300 HBM3e. This provides 0.0% sequential gain while "
-                    "collapsing sparse/gather bandwidth by -33..-37% (2.64x HBM3e mJ/GB). Prefer "
-                    "explicit LDG.*.LTC64B for gathers (-113..-154 W GPU / -59..-79 W HBM3e + 2% "
-                    "BW) or LTC128B (Note #021)."
+                    f"{len(ltc256_idxs)} LDG.*.LTC256B load(s) promote 256 B on 256 B-aligned bases "
+                    "on B300 HBM3e (default B300 LDG/TMA L2::NONE ALREADY fetches 128 B and LTC128B "
+                    "is a 1.00x NULL no-op, RD11 AA-B300-1/2). On sparse/strided gathers LTC256B "
+                    "collapses BW by -33..-37% (2.64x HBM3e mJ/GB). Prefer explicit LDG.*.LTC64B "
+                    "(shrinks to 64 B: +47.39% BW / -33.27% pJ/B on open-row strided Priv_Str128B "
+                    "& -13.3..-17.3% pJ/B / -89..-163 W on sparse gathers, Note #021, RD11 AA-B300-3/4)."
                 ),
-                estimated_impact="-33..-37% sparse BW / +154 W wasted power (prefer LTC64B)",
-                recommended_pass="forge",
+                estimated_impact="-33..-37% sparse BW / prefer LTC64B (+47.4% open-row / -17.3% pJ/B sparse)",
+                recommended_pass="rewrite:l2-policy --ltc64b",
                 metadata={
                     "kind": "ltc256b_overfetch",
                     "count": len(ltc256_idxs),
+                    "default_l2_fetch_bytes": int(cfg.get("default_l2_fetch_bytes", 128)),
                 },
             )
         )
@@ -1131,6 +1251,83 @@ def rule_s103_009_l2_policy_and_ltc256b(ctx: AuditContext) -> list[AuditFinding]
                     "energy_multiplier": cs_energy_mult,
                     "hbm3e_memutil_pct": cs_memutil_pct,
                     "rescued_desc_urs": sorted(rescued_desc_urs),
+                },
+            )
+        )
+
+    # 4. RD10 Z-B300-5A & RD11 AA-B300-10: Sub-32 B / Sub-4 B global stores (STG.E.{U8,S8,U16,S16})
+    #    hit BOTH B300's 4 B word-mask L1D write-allocate bypass AND the 32 B HBM3e ECC RMW cliff!
+    narrow_stg_idxs = [
+        ins.idx
+        for ins in k.insns
+        if ins.guard != "@!PT"
+        and ins.base_op.upper() == "STG"
+        and any(ins.has_modifier(m) for m in ("U8", "S8", "U16", "S16"))
+    ]
+    if narrow_stg_idxs:
+        in_loop = any(k.loop_of(i) is not None for i in narrow_stg_idxs)
+        findings.append(
+            AuditFinding(
+                rule_id="S103-009",
+                severity="high" if in_loop else "medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(narrow_stg_idxs[0], narrow_stg_idxs[-1] + 1),
+                insn_indices=sorted(narrow_stg_idxs),
+                title="B300 Sub-32 B Global Store (4 B L1D WA Bypass & 32 B HBM3e ECC RMW Cliff)",
+                detail=(
+                    f"{len(narrow_stg_idxs)} narrow STG.E.{{U8,S8,U16,S16}} store(s) detected on B300. "
+                    "Sub-4 B stores bypass L1D write-allocate across all 6 modes (RD11 AA-B300-10), and "
+                    "uncoalesced sub-32 B writes hit B300's 32 B HBM3e ECC codeword RMW cliff (2x-33.15x "
+                    "BW collapse, 20.52x pJ/B, while NVML MemUtil jumps upward 37%->45%, RD10 Z-B300-5A). "
+                    "Coalesce/pack writes to >= 32 B sectors (STG.E.128/64/32)."
+                ),
+                estimated_impact="2x-33.15x BW collapse / 20.52x pJ/B if uncoalesced (<32 B)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "b300_narrow_stg_ecc_rmw_cliff",
+                    "count": len(narrow_stg_idxs),
+                    "in_loop": in_loop,
+                    "ecc_rmw_cliff_bytes": int(cfg.get("ecc_rmw_cliff_bytes", 32)),
+                },
+            )
+        )
+
+    # 5. RD13 HH-B300-1a: B300 GATHER4 L2::256B -24.07% BW / +26.2..30.9% pJ/B cliff!
+    #    (Use GATHER4_L2_64B for 32 B [-178.9 W / -22.36% pJ/B] & 64 B [3,178.8 GB/s, 237.63 pJ/B, #1 on B300!],
+    #    and GATHER4_NONE/L2_128B for 128 B [6,236 GB/s] & 512 B [7,081 GB/s]!)
+    g4_l256_idxs = [
+        ins.idx
+        for ins in k.insns
+        if ins.guard != "@!PT"
+        and ins.base_op.upper() == "UTMALDG"
+        and ins.has_modifier("GATHER4")
+        and (ins.has_modifier("LTC256B") or ins.has_modifier("L2_256B"))
+    ]
+    if g4_l256_idxs:
+        in_loop = any(k.loop_of(i) is not None for i in g4_l256_idxs)
+        findings.append(
+            AuditFinding(
+                rule_id="S103-009",
+                severity="high" if in_loop else "medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(g4_l256_idxs[0], g4_l256_idxs[-1] + 1),
+                insn_indices=sorted(g4_l256_idxs),
+                title="B300 TMA GATHER4 L2::256B Over-Fetch Cliff (-24.1% BW / +26-31% pJ/B)",
+                detail=(
+                    f"{len(g4_l256_idxs)} B300 UTMALDG.2D.GATHER4 op(s) request L2::256B promotion. "
+                    "On B300 Cold-HBM3e (RD13 HH-B300-1a), L2::256B collapses <=128 B GATHER4 by -24.07% BW "
+                    "& +26.24..+30.89% pJ/B. Switch to GATHER4_L2_64B for 32 B (-178.9 W / -22.36% pJ/B) & "
+                    "64 B (3,178.8 GB/s, 237.63 pJ/B, #1 on B300!), or GATHER4_NONE for 128 B (6,236 GB/s) "
+                    "& 512 B (7,081 GB/s); keep L2::256B strictly gated to >= 256 B dense rows."
+                ),
+                estimated_impact="+24.1% BW / -22..-31% pJ/B via GATHER4_L2_64B (32/64B) or NONE (128B+)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "b300_gather4_l2_256b_cliff",
+                    "count": len(g4_l256_idxs),
+                    "in_loop": in_loop,
                 },
             )
         )
@@ -1297,9 +1494,10 @@ def rule_s103_011_redux_and_r2ur_hazard(ctx: AuditContext) -> list[AuditFinding]
                 insn_indices=redux_maxmin,
                 title="Legacy REDUX.{MAX,MIN} Used Instead of Fast B300 CREDUX",
                 detail=(
-                    f"{len(redux_maxmin)} legacy REDUX.{{MAX,MIN}} op(s) (0x3c4, 44.10 cy / "
-                    "0.499 ops/cy/SM) detected on B300. Use fast CREDUX.{MAX,MIN}.S32 (0x2cc, "
-                    "17.98 cy / 1.522 ops/cy/SM — 3.05x throughput, Note #023)."
+                    f"{len(redux_maxmin)} legacy REDUX.{{MAX,MIN}} op(s) (0x3c4, 44.20 cy / "
+                    "1/8 rate, Q_hw=4) detected on B300. Use fast CREDUX.{MAX,MIN}.S32 (0x2cc, "
+                    "exact 8c UR / 10c R, 0.491 wops/cy, zero Q_hw=4 knee, 8.13x pJ_dyn / "
+                    "6.66x pJ_tot vs SHFL5, Note #023, RD10 Y-B300-3a)."
                 ),
                 estimated_impact="3.05x integer warp max/min speedup",
                 recommended_pass="forge",
@@ -1328,11 +1526,11 @@ def rule_s103_011_redux_and_r2ur_hazard(ctx: AuditContext) -> list[AuditFinding]
                 insn_indices=redux_sum,
                 title="B300 REDUX.SUM Stranded on Slow Legacy 0x3c4 Path (44.1 cy)",
                 detail=(
-                    f"{len(redux_sum)} REDUX.SUM op(s) execute on legacy 0x3c4 (44.10 cy, "
-                    "0.499 ops/cy/SM) on B300 — unlike CREDUX.MAX.S32 (0x2cc, 17.98 cy, "
-                    "1.522 ops/cy/SM). Prefer CREDUX.{MAX,MIN}.S32 where max/min reductions "
-                    "suffice, or avoid putting REDUX.SUM on the inner hot-loop critical path "
-                    "(Note #023)."
+                    f"{len(redux_sum)} REDUX.SUM op(s) execute on legacy 0x3c4 (44.20 cy, "
+                    "1/8 rate, Q_hw=4, 8.39x pJ_dyn vs SHFL5) on B300 — unlike CREDUX.{MAX,MIN}.S32 "
+                    "(0x2cc, exact 8c UR / 10c R, 0.491 wops/cy, zero Q_hw=4 knee). Prefer CREDUX "
+                    "where max/min reductions suffice, or keep REDUX.SUM off the inner critical path "
+                    "(Note #023, RD10 Y-B300-3a)."
                 ),
                 estimated_impact="2.45x higher latency / 3.05x lower TP vs CREDUX.MAX.S32",
                 recommended_pass=None,
@@ -1771,6 +1969,1000 @@ def rule_s103_013_tcgen05_ur_up_latency(ctx: AuditContext) -> list[AuditFinding]
     ]
 
 
+_SM103A_SM120_CONSUMER_UFPU_OPS = frozenset({
+    "UFADD", "UFMUL", "UFFMA", "UFHADD", "UFHFMA",
+    "UFSEL", "UFSETP", "UFMNMX", "UFSET", "UFRND",
+    "UF2I", "UF2IP", "UI2F", "UI2FP",
+    "UVIADD", "UVIMNMX", "MOV64IUR",
+})
+_SM103A_NON_EX2_MUFU_MODS = frozenset({
+    "COS", "SIN", "LG2", "RCP", "RSQ", "SQRT", "TANH",
+})
+_SM103A_UF2FP_NON_F16_MODS = frozenset({
+    "BF16", "E4M3", "E5M2", "E3M2", "E2M3", "E2M1", "TF32",
+})
+_SM103A_CVT_FPX_MODS = frozenset({"E4M3", "E5M2", "E3M2", "E2M3", "E2M1"})
+_SM103A_2CTA_MMA_OPS = frozenset({
+    "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCDMMA",
+})
+_SM103A_SMEM_WRITE_OPS = frozenset({"STS", "STSM", "UTMALDG", "UMEMSETS"})
+
+
+def _is_syncs_wait(ins: SassInsn) -> bool:
+    """True for non-ARRIVE mbarrier wait `SYNCS` ops (`SYNCS.PHASECHK`, `SYNCS.WAIT`, `SYNCS.TRYWAIT`, etc.)."""
+    if ins.base_op.upper() != "SYNCS":
+        return False
+    return not (ins.has_modifier("ARRIVE") and not ins.has_modifier("PHASECHK") and not ins.has_modifier("TRYWAIT"))
+
+
+def _is_2cta_multicast_utcbar(ins: SassInsn) -> bool:
+    if ins.base_op.upper() != "UTCBAR":
+        return False
+    if ins.has_modifier("2CTA") or ins.has_modifier("MULTICAST") or ins.has_modifier("CLUSTER"):
+        return True
+    return any("multicast" in op.lower() or "2cta" in op.lower() for op in ins.operands)
+
+
+def _is_smem_write_2cta(ins: SassInsn) -> bool:
+    op = ins.base_op.upper()
+    if op in _SM103A_SMEM_WRITE_OPS:
+        return True
+    if op == "UBLKCP" and ".S.G" in ins.opcode_full.upper():
+        return True
+    return False
+
+
+def rule_s103_014_utccp_ldtm_raw(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-014: P0 B300 `UTCCP -> LDTM` RAW Hazard Without `UTCBAR` + `SYNCS` Wait (RD10 X-B300-X9: 200/200 corrupt)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    has_utccp = any(ins.base_op.upper() == "UTCCP" and ins.guard != "@!PT" for ins in k.insns)
+    has_ldtm = any(ins.base_op.upper() == "LDTM" and ins.guard != "@!PT" for ins in k.insns)
+    if not (has_utccp and has_ldtm):
+        return []
+
+    # 2-bit forward CFG state: bit0 = un-committed UTCCP (no UTCBAR); bit1 = UTCBAR issued, awaiting SYNCS wait
+    sites: list[dict[str, Any]] = []
+    offending: set[int] = set()
+
+    if k.blocks:
+        num_b = len(k.blocks)
+        st_in = [0] * num_b
+        st_out = [0] * num_b
+        src_in: list[int | None] = [None] * num_b
+        src_out: list[int | None] = [None] * num_b
+
+        changed = True
+        while changed:
+            changed = False
+            for blk in k.blocks:
+                b = blk.id
+                st = st_in[b]
+                s_idx = src_in[b]
+                for i in range(blk.start, blk.end):
+                    ins = k.insns[i]
+                    if ins.guard == "@!PT":
+                        continue
+                    op = ins.base_op.upper()
+                    if op == "UTCCP":
+                        st |= 1
+                        s_idx = i
+                    elif op == "UTCBAR":
+                        if st & 1:
+                            st = (st & ~1) | 2
+                    elif _is_syncs_wait(ins):
+                        st &= ~2
+                        if st == 0:
+                            s_idx = None
+                if st != st_out[b] or (src_out[b] is None and s_idx is not None):
+                    st_out[b] = st
+                    if s_idx is not None:
+                        src_out[b] = s_idx
+                    changed = True
+                if st:
+                    for succ in blk.succ:
+                        if 0 <= succ < num_b:
+                            if (st_in[succ] | st) != st_in[succ]:
+                                st_in[succ] |= st
+                                changed = True
+                            if src_in[succ] is None and src_out[b] is not None:
+                                src_in[succ] = src_out[b]
+                                changed = True
+
+        for blk in k.blocks:
+            b = blk.id
+            st = st_in[b]
+            s_idx = src_in[b]
+            for i in range(blk.start, blk.end):
+                ins = k.insns[i]
+                if ins.guard == "@!PT":
+                    continue
+                op = ins.base_op.upper()
+                if op == "UTCCP":
+                    st |= 1
+                    s_idx = i
+                elif op == "UTCBAR":
+                    if st & 1:
+                        st = (st & ~1) | 2
+                elif _is_syncs_wait(ins):
+                    st &= ~2
+                    if st == 0:
+                        s_idx = None
+                elif op == "LDTM" and st:
+                    reason = "missing_utcbar" if (st & 1) else "missing_syncs_wait_after_utcbar"
+                    sites.append({
+                        "utccp_idx": s_idx,
+                        "ldtm_idx": i,
+                        "ldtm_op": ins.opcode_full,
+                        "reason": reason,
+                    })
+                    if s_idx is not None:
+                        offending.add(s_idx)
+                    offending.add(i)
+    else:
+        st = 0
+        s_idx = None
+        for ins in k.insns:
+            if ins.guard == "@!PT":
+                continue
+            op = ins.base_op.upper()
+            if op == "UTCCP":
+                st |= 1
+                s_idx = ins.idx
+            elif op == "UTCBAR":
+                if st & 1:
+                    st = (st & ~1) | 2
+            elif _is_syncs_wait(ins):
+                st &= ~2
+                if st == 0:
+                    s_idx = None
+            elif op == "LDTM" and st:
+                reason = "missing_utcbar" if (st & 1) else "missing_syncs_wait_after_utcbar"
+                sites.append({
+                    "utccp_idx": s_idx,
+                    "ldtm_idx": ins.idx,
+                    "ldtm_op": ins.opcode_full,
+                    "reason": reason,
+                })
+                if s_idx is not None:
+                    offending.add(s_idx)
+                offending.add(ins.idx)
+
+    if not sites:
+        return []
+
+    idxs = sorted(offending)
+    return [
+        AuditFinding(
+            rule_id="S103-014",
+            severity="critical",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(idxs[0], idxs[-1] + 1),
+            insn_indices=idxs,
+            title="P0 B300 UTCCP -> LDTM RAW Hazard Missing UTCBAR + SYNCS Wait",
+            detail=(
+                f"{len(sites)} LDTM readback(s) are reachable from UTCCP without an intervening "
+                f"UTCBAR (tcgen05.commit) + SYNCS mbarrier wait ({sites[0]['reason']} at insn "
+                f"{sites[0]['ldtm_idx']}). On B300 (RD10 X-B300-X9), BAR.SYNC / __syncthreads() "
+                "alone produces 200/200 silent TMEM RAW corruption; emit tcgen05.commit (UTCBAR) "
+                "+ mbarrier wait (SYNCS) before LDTM."
+            ),
+            estimated_impact="Correctness / 200/200 silent TMEM RAW corruption",
+            recommended_pass=None,
+            metadata={
+                "kind": "utccp_ldtm_raw",
+                "hazard_count": len(sites),
+                "sites": sites[:32],
+            },
+        )
+    ]
+
+
+def rule_s103_015_2cta_sb_war_and_alloc(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-015: P0 B300 `cta_group::2` `sB` WAR Heisenbug & Multi-Warp `UTCATOMSWS.2CTA` Trap 719 (RD10 X6/X10)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    findings: list[AuditFinding] = []
+
+    # (a) cta_group::2 sB WAR: UTC*MMA.2CTA -> SMEM write (including loop back-edge!) without multicast UTCBAR + SYNCS
+    has_2cta_mma = any(
+        ins.guard != "@!PT"
+        and ins.base_op.upper() in _SM103A_2CTA_MMA_OPS
+        and ins.has_modifier("2CTA")
+        for ins in k.insns
+    )
+    if has_2cta_mma:
+        war_sites: list[dict[str, Any]] = []
+        war_offending: set[int] = set()
+        if k.blocks:
+            num_b = len(k.blocks)
+            st_in = [0] * num_b
+            st_out = [0] * num_b
+            src_in: list[int | None] = [None] * num_b
+            src_out: list[int | None] = [None] * num_b
+            changed = True
+            while changed:
+                changed = False
+                for blk in k.blocks:
+                    b = blk.id
+                    st = st_in[b]
+                    s_idx = src_in[b]
+                    for i in range(blk.start, blk.end):
+                        ins = k.insns[i]
+                        if ins.guard == "@!PT":
+                            continue
+                        op = ins.base_op.upper()
+                        if op in _SM103A_2CTA_MMA_OPS and ins.has_modifier("2CTA"):
+                            st |= 1
+                            s_idx = i
+                        elif _is_2cta_multicast_utcbar(ins):
+                            if st & 1:
+                                st = (st & ~1) | 2
+                        elif _is_syncs_wait(ins):
+                            st &= ~2
+                            if st == 0:
+                                s_idx = None
+                    if st != st_out[b] or (src_out[b] is None and s_idx is not None):
+                        st_out[b] = st
+                        if s_idx is not None:
+                            src_out[b] = s_idx
+                        changed = True
+                    if st:
+                        for succ in blk.succ:
+                            if 0 <= succ < num_b:
+                                if (st_in[succ] | st) != st_in[succ]:
+                                    st_in[succ] |= st
+                                    changed = True
+                                if src_in[succ] is None and src_out[b] is not None:
+                                    src_in[succ] = src_out[b]
+                                    changed = True
+
+            for blk in k.blocks:
+                b = blk.id
+                st = st_in[b]
+                s_idx = src_in[b]
+                for i in range(blk.start, blk.end):
+                    ins = k.insns[i]
+                    if ins.guard == "@!PT":
+                        continue
+                    op = ins.base_op.upper()
+                    if op in _SM103A_2CTA_MMA_OPS and ins.has_modifier("2CTA"):
+                        st |= 1
+                        s_idx = i
+                    elif _is_2cta_multicast_utcbar(ins):
+                        if st & 1:
+                            st = (st & ~1) | 2
+                    elif _is_syncs_wait(ins):
+                        st &= ~2
+                        if st == 0:
+                            s_idx = None
+                    elif _is_smem_write_2cta(ins) and st:
+                        reason = (
+                            "missing_multicast_utcbar_2cta"
+                            if (st & 1)
+                            else "missing_syncs_wait_after_utcbar_2cta"
+                        )
+                        war_sites.append({
+                            "mma_idx": s_idx,
+                            "smem_write_idx": i,
+                            "smem_write_op": ins.opcode_full,
+                            "reason": reason,
+                        })
+                        if s_idx is not None:
+                            war_offending.add(s_idx)
+                        war_offending.add(i)
+        else:
+            st = 0
+            s_idx = None
+            for ins in k.insns:
+                if ins.guard == "@!PT":
+                    continue
+                op = ins.base_op.upper()
+                if op in _SM103A_2CTA_MMA_OPS and ins.has_modifier("2CTA"):
+                    st |= 1
+                    s_idx = ins.idx
+                elif _is_2cta_multicast_utcbar(ins):
+                    if st & 1:
+                        st = (st & ~1) | 2
+                elif _is_syncs_wait(ins):
+                    st &= ~2
+                    if st == 0:
+                        s_idx = None
+                elif _is_smem_write_2cta(ins) and st:
+                    reason = (
+                        "missing_multicast_utcbar_2cta"
+                        if (st & 1)
+                        else "missing_syncs_wait_after_utcbar_2cta"
+                    )
+                    war_sites.append({
+                        "mma_idx": s_idx,
+                        "smem_write_idx": ins.idx,
+                        "smem_write_op": ins.opcode_full,
+                        "reason": reason,
+                    })
+                    if s_idx is not None:
+                        war_offending.add(s_idx)
+                    war_offending.add(ins.idx)
+
+        if war_sites:
+            idxs = sorted(war_offending)
+            findings.append(
+                AuditFinding(
+                    rule_id="S103-015",
+                    severity="critical",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(idxs[0], idxs[-1] + 1),
+                    insn_indices=idxs,
+                    title="P0 B300 cta_group::2 Follower sB WAR Heisenbug (Missing Multicast UTCBAR.2CTA)",
+                    detail=(
+                        f"{len(war_sites)} SMEM write(s) overwrite CTA-pair SMEM reachable from "
+                        f"UTC*MMA.2CTA without a multicast UTCBAR.2CTA + SYNCS wait ({war_sites[0]['reason']} "
+                        f"at insn {war_sites[0]['smem_write_idx']}). On B300 (RD10 X-B300-X6), this "
+                        "causes 200/200 silent Follower sB zeroing on bare metal while showing 0/200 "
+                        "errors under compute-sanitizer --tool memcheck! Emit "
+                        "`tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64` "
+                        "(UTCBAR.2CTA) + SYNCS wait before refilling sB."
+                    ),
+                    estimated_impact="Correctness / 200/200 silent Follower sB zeroing (invisible to memcheck)",
+                    recommended_pass=None,
+                    metadata={
+                        "kind": "2cta_sb_war",
+                        "hazard_count": len(war_sites),
+                        "sites": war_sites[:32],
+                    },
+                )
+            )
+
+    # (b) Multi-warp UTCATOMSWS.2CTA without single-warp election / warp-0 guard -> Trap 719!
+    unguarded_alloc_idxs: list[int] = []
+    blk_by_id = {blk.id: blk for blk in k.blocks}
+    for ins in k.insns:
+        if ins.guard == "@!PT":
+            continue
+        if ins.base_op.upper() != "UTCATOMSWS" or not ins.has_modifier("2CTA"):
+            continue
+        gp = ins.guard_pred()
+        if gp is not None and gp[0] not in ("PT", "UPT"):
+            continue
+        # Check whether ins resides in a non-entry block dominated by an ELECT / warp-0 branch
+        blk = k.block_of(ins.idx)
+        guarded_by_cfg = False
+        if blk is not None and blk.id > 0 and blk.pred:
+            for pid in blk.pred:
+                pblk = blk_by_id.get(pid)
+                if pblk is None or pblk.end <= pblk.start:
+                    continue
+                term = k.insns[pblk.end - 1]
+                if term.base_op.upper() == "BRA" and term.is_conditional_branch():
+                    has_warp_check = any(
+                        k.insns[j].base_op.upper() == "ELECT"
+                        or any(
+                            sr in op.upper()
+                            for op in k.insns[j].operands
+                            for sr in ("SR_WARPID", "SR_TID", "WARP")
+                        )
+                        or (term.guard_pred() is not None and term.guard_pred()[0].startswith("UP"))
+                        for j in range(pblk.start, pblk.end)
+                    )
+                    if has_warp_check:
+                        guarded_by_cfg = True
+                        break
+        if not guarded_by_cfg:
+            unguarded_alloc_idxs.append(ins.idx)
+
+    if unguarded_alloc_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="S103-015",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(unguarded_alloc_idxs[0], unguarded_alloc_idxs[-1] + 1),
+                insn_indices=unguarded_alloc_idxs,
+                title="P0 B300 Unguarded Multi-Warp UTCATOMSWS.2CTA Allocation (Trap 719)",
+                detail=(
+                    f"{len(unguarded_alloc_idxs)} UTCATOMSWS.2CTA instruction(s) lack a single-warp "
+                    "election / warp-0 predicate guard (@UPx from ELECT or warp-0 check). Executing "
+                    "2CTA TMEM allocation across multiple warps unconditionally traps with "
+                    "CUDA_ERROR_LAUNCH_FAILED (719, RD10 X-B300-X10)."
+                ),
+                estimated_impact="Fatal Trap 719 (CUDA_ERROR_LAUNCH_FAILED)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "2cta_multiwarp_alloc_trap719",
+                    "count": len(unguarded_alloc_idxs),
+                },
+            )
+        )
+
+    # (c) RD13 II-1/II-2: Real tcgen05 kernel (UTCATOMSWS + UTC*MMA) missing relinquish_alloc_permit
+    #     (UVIRTCOUNT.DEALLOC.SMPOOL 0x80) caps residency at 1 CTA/SM instead of 2-4 CTAs/SM!
+    alloc_idxs = [
+        ins.idx for ins in k.insns if ins.guard != "@!PT" and ins.base_op.upper() == "UTCATOMSWS"
+    ]
+    has_tcgen05_mma = any(
+        ins.guard != "@!PT" and ins.base_op.upper() in _SM103A_2CTA_MMA_OPS for ins in k.insns
+    )
+    has_relinquish = any(
+        ins.guard != "@!PT" and ins.base_op.upper() == "UVIRTCOUNT" for ins in k.insns
+    )
+    if alloc_idxs and has_tcgen05_mma and not has_relinquish:
+        findings.append(
+            AuditFinding(
+                rule_id="S103-015",
+                severity="medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(alloc_idxs[0], alloc_idxs[-1] + 1),
+                insn_indices=alloc_idxs,
+                title="B300 tcgen05.alloc Missing relinquish_alloc_permit (UVIRTCOUNT.DEALLOC.SMPOOL)",
+                detail=(
+                    f"{len(alloc_idxs)} UTCATOMSWS TMEM allocation(s) in a tcgen05 MMA kernel omit "
+                    "tcgen05.relinquish_alloc_permit (UVIRTCOUNT.DEALLOC.SMPOOL 0x80). Without "
+                    "relinquish_alloc_permit, hardware caps residency at 1 CTA/SM even when TMEM "
+                    "columns <= 256; emitting it unlocks 1->4 CTAs/SM (128 cols) / 1->2 CTAs/SM "
+                    "(256 cols) for +32.0..+47.6% lean (+32..+89% across baselines, 617 TF BF16 / "
+                    "1,029-1,057 TF FP8, -2.8..-34.2% pJ/FLOP, 0 overhead at G=148, RD13 II-1/II-2)."
+                ),
+                estimated_impact="+32..48% real tcgen05 GEMM throughput (1->2/4 CTAs/SM)",
+                recommended_pass=None,
+                metadata={
+                    "kind": "tcgen05_missing_relinquish_alloc_permit",
+                    "count": len(alloc_idxs),
+                },
+            )
+        )
+
+    return findings
+
+
+_RAW_HEX128_B300_RE = re.compile(r"^__raw__0x([0-9a-fA-F]{32})$", re.IGNORECASE)
+
+
+def _is_raw_cs2ur_word(ins: SassInsn) -> bool:
+    m = _RAW_HEX128_B300_RE.match(ins.opcode_full.strip())
+    if not m:
+        return False
+    return (int(m.group(1), 16) & 0xFFF) == 0x8CB
+
+
+def rule_s103_016_sm103a_trap715_guards(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-016: P0 B300 Cross-Arch Trap 715 Guards (17 SM120 UFPU/SIMD + 14 Non-EX2 Packed MUFU + `UF2FP` + `CS2UR` Absent, RD10-RD13)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    ufpu_sites: list[dict[str, Any]] = []
+    mufu_packed_sites: list[dict[str, Any]] = []
+    uf2fp_trap_sites: list[dict[str, Any]] = []
+    uf2fp_fmt_sites: list[dict[str, Any]] = []
+    cs2ur_sites: list[dict[str, Any]] = []
+
+    for ins in k.insns:
+        if ins.guard == "@!PT":
+            continue
+        op = ins.base_op.upper()
+
+        # 1. All 17 SM120 consumer UFPU/SIMD opcodes (20/20 Trap 715 on B300, RD10 Y-B300-1a)
+        if op in _SM103A_SM120_CONSUMER_UFPU_OPS:
+            ufpu_sites.append({"idx": ins.idx, "opcode": ins.opcode_full})
+
+        # 2. All 14 non-EX2 packed MUFU.{COS,SIN,LG2,RCP,RSQ,SQRT,TANH}.{F16x2,BF16x2} (Trap 715, RD11 CC-B300-2b)
+        elif op == "MUFU" and (ins.has_modifier("F16X2") or ins.has_modifier("BF16X2")):
+            if not ins.has_modifier("EX2") and any(ins.has_modifier(m) for m in _SM103A_NON_EX2_MUFU_MODS):
+                mufu_packed_sites.append({"idx": ins.idx, "opcode": ins.opcode_full})
+
+        # 3. UF2FP (0x2ba/0x8ba): unused operand != URZ -> Trap 715; hardwired FP16-only on B300!
+        elif op == "UF2FP":
+            if ins.has_modifier("PACK_AB") and len(ins.operands) >= 4:
+                if ins.operands[3].strip().upper() != "URZ":
+                    uf2fp_trap_sites.append({
+                        "idx": ins.idx,
+                        "opcode": ins.opcode_full,
+                        "reason": f"pack_ab_urc_non_urz ({ins.operands[3].strip()})",
+                    })
+            elif ins.has_modifier("MERGE_C") and len(ins.operands) >= 2:
+                if ins.operands[1].strip().upper() != "URZ":
+                    uf2fp_trap_sites.append({
+                        "idx": ins.idx,
+                        "opcode": ins.opcode_full,
+                        "reason": f"merge_c_ura_non_urz ({ins.operands[1].strip()})",
+                    })
+            if any(ins.has_modifier(m) for m in _SM103A_UF2FP_NON_F16_MODS):
+                uf2fp_fmt_sites.append({"idx": ins.idx, "opcode": ins.opcode_full})
+
+        # 4. RD13 II-11: CS2UR (0x8cb) is SM120-only and ABSENT/ILLEGAL on B300 sm_103a!
+        elif op == "CS2UR" or _is_raw_cs2ur_word(ins):
+            cs2ur_sites.append({"idx": ins.idx, "opcode": ins.opcode_full})
+
+    findings: list[AuditFinding] = []
+    if ufpu_sites:
+        idxs = [int(s["idx"]) for s in ufpu_sites]
+        ops = sorted({str(s["opcode"]) for s in ufpu_sites})[:8]
+        findings.append(
+            AuditFinding(
+                rule_id="S103-016",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 B300 SM120-Consumer UFPU/SIMD Opcode Unconditional Trap 715",
+                detail=(
+                    f"{len(idxs)} SM120-only consumer UFPU/SIMD instruction(s) ({', '.join(ops)}) "
+                    "detected on B300 sm_103a. All 17 consumer UFPU/SIMD opcodes (UFADD, UFMUL, "
+                    "UFFMA, UFHADD, UFHFMA, UFSEL, UFSETP, UFMNMX, UFSET, UFRND, UF2I, UF2IP, "
+                    "UI2F, UI2FP, UVIADD, UVIMNMX, MOV64IUR) unconditionally throw Trap 715 on B300 "
+                    "(20/20 verified, RD10 Y-B300-1a; UF2FP 0x2ba/0x8ba FP16-only is the sole live UFPU overlap)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "sm120_consumer_ufpu_trap715", "count": len(idxs), "opcodes": ops},
+            )
+        )
+
+    if mufu_packed_sites:
+        idxs = [int(s["idx"]) for s in mufu_packed_sites]
+        ops = sorted({str(s["opcode"]) for s in mufu_packed_sites})[:8]
+        findings.append(
+            AuditFinding(
+                rule_id="S103-016",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 B300 Non-EX2 Packed MUFU.{F16x2,BF16x2} Unconditional Trap 715",
+                detail=(
+                    f"{len(idxs)} non-EX2 packed MUFU instruction(s) ({', '.join(ops)}) detected on B300. "
+                    "All 14 non-EX2 packed MUFU.{COS,SIN,LG2,RCP,RSQ,SQRT,TANH}.{F16x2,BF16x2} opcodes "
+                    "decode as INVALID and unconditionally throw Trap 715 on B300 (ONLY EX2.F16x2 and "
+                    "EX2.BF16x2 are live packed MUFUs, plus 12 scalar half MUFUs, RD11 CC-B300-2b)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "mufu_non_ex2_packed_trap715", "count": len(idxs), "opcodes": ops},
+            )
+        )
+
+    if uf2fp_trap_sites:
+        idxs = [int(s["idx"]) for s in uf2fp_trap_sites]
+        findings.append(
+            AuditFinding(
+                rule_id="S103-016",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 B300 UF2FP Unused-Operand Non-URZ Unconditional Trap 715",
+                detail=(
+                    f"{len(idxs)} UF2FP instruction(s) encode a non-URZ unused operand "
+                    f"({uf2fp_trap_sites[0]['reason']}). B300 UF2FP (0x2ba/0x8ba) requires URc==URZ on "
+                    "PACK_AB and URa==URZ on MERGE_C, throwing Trap 715 otherwise (RD10 Y-B300-1b)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "uf2fp_unused_non_urz_trap715", "count": len(idxs), "sites": uf2fp_trap_sites[:32]},
+            )
+        )
+
+    if uf2fp_fmt_sites:
+        idxs = [int(s["idx"]) for s in uf2fp_fmt_sites]
+        ops = sorted({str(s["opcode"]) for s in uf2fp_fmt_sites})[:6]
+        findings.append(
+            AuditFinding(
+                rule_id="S103-016",
+                severity="high",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="B300 UF2FP Non-FP16 Modifier Warning (Hardwired FP16-Only)",
+                detail=(
+                    f"{len(idxs)} UF2FP instruction(s) specify non-FP16 format ({', '.join(ops)}). "
+                    "Exhaustive bit-sweep proved B300 UF2FP (0x2ba/0x8ba) is hardwired FP16-only "
+                    "with ZERO hidden BF16/FP8/TF32 bit (RD10 Y-B300-1b)."
+                ),
+                estimated_impact="Silent wrong format (executes as FP16) or illegal encoding",
+                recommended_pass=None,
+                metadata={"kind": "uf2fp_non_f16_warning", "count": len(idxs), "opcodes": ops},
+            )
+        )
+
+    if cs2ur_sites:
+        idxs = [int(s["idx"]) for s in cs2ur_sites]
+        ops = sorted({str(s["opcode"]) for s in cs2ur_sites})[:6]
+        findings.append(
+            AuditFinding(
+                rule_id="S103-016",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 B300 CS2UR Absent/Illegal Opcode (SM120-Only 0x8cb)",
+                detail=(
+                    f"{len(idxs)} CS2UR instruction(s) ({', '.join(ops)}) detected on B300 sm_103a. "
+                    "CS2UR (lo12=0x8cb) is SM120-only and DOES NOT EXIST in the sm_103a ISA (RD13 II-11); "
+                    "use CS2R.32 (4c, 2.000/SM) or CS2R.64 (symmetric lo=6/hi=6, 2.000/SM with 0 2-reg tax) "
+                    "or S2UR (34-35c, 0.500/SM) on B300."
+                ),
+                estimated_impact="Fatal Trap 715 (absent opcode on sm_103a)",
+                recommended_pass=None,
+                metadata={"kind": "b300_cs2ur_absent_trap715", "count": len(idxs), "opcodes": ops},
+            )
+        )
+
+    return findings
+
+
+def rule_s103_017_cvt_rs_rbits_and_rn_fusion(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-017: P0 B300 NVFP4 `cvt.rs.e2m1x4` `0x00ff00ff` PRNG Bias, `rho(k)` & Zero-`PRMT` `.RN` Fusion (RD11 CC1)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    if not any(ins.base_op.upper() == "F2FP" for ins in k.insns):
+        return []
+
+    cfg = ctx.laws.get("s103_017", {})
+    rn_lookahead = int(cfg.get("rn_fusion_lookahead", 12))
+
+    bias_sites: list[dict[str, Any]] = []
+    rs_corr_idxs: list[int] = []
+    rn_unfused_sites: list[dict[str, Any]] = []
+
+    blk_ranges = [(blk.start, blk.end) for blk in k.blocks] if k.blocks else [(0, len(k.insns))]
+    for b_start, b_end in blk_ranges:
+        dup16_gprs: dict[int, int] = {}  # reg -> producer insn idx of (r16 << 16) | r16
+        shl16_from: dict[int, int] = {}  # reg -> source reg shifted left by 16
+
+        for i in range(b_start, b_end):
+            ins = k.insns[i]
+            if ins.guard == "@!PT":
+                continue
+            op = ins.base_op.upper()
+
+            if op == "F2FP":
+                is_rs = ins.has_modifier("RS")
+                has_fpx = any(ins.has_modifier(m) for m in _SM103A_CVT_FPX_MODS)
+                if is_rs:
+                    if has_fpx and ins.has_modifier("PACK_AB_MERGE_C"):
+                        rs_corr_idxs.append(i)
+                    # Check NVFP4 E2M1 .RS rbits operand (operand 3) against dup-16 pattern!
+                    if ins.has_modifier("E2M1") and len(ins.operands) >= 4:
+                        rc = _direct_non_rz_gpr(ins.operands[3])
+                        if rc is not None and rc in dup16_gprs:
+                            bias_sites.append({
+                                "f2fp_idx": i,
+                                "dup16_idx": dup16_gprs[rc],
+                                "rbits_reg": f"R{rc}",
+                                "opcode": ins.opcode_full,
+                            })
+                elif has_fpx and ins.has_modifier("SATFINITE") and not ins.has_modifier("PACK_AB_MERGE_C"):
+                    dsts = set(ins.dst_gprs())
+                    if dsts:
+                        for j in range(i + 1, min(b_end, i + 1 + rn_lookahead)):
+                            nj = k.insns[j]
+                            if nj.guard == "@!PT":
+                                continue
+                            nop = nj.base_op.upper()
+                            if nop == "PRMT" and (dsts & set(nj.src_gprs())):
+                                rn_unfused_sites.append({
+                                    "f2fp_idx": i,
+                                    "pack_idx": j,
+                                    "pack_op": nj.opcode_full,
+                                })
+                                break
+                            if (
+                                nop == "LOP3"
+                                and (dsts & set(nj.src_gprs()))
+                                and any(_parse_int(t) == 0xFFFF for t in nj.operands)
+                            ):
+                                rn_unfused_sites.append({
+                                    "f2fp_idx": i,
+                                    "pack_idx": j,
+                                    "pack_op": nj.opcode_full,
+                                })
+                                break
+                            if dsts <= set(nj.dst_gprs()):
+                                break
+
+            # Track (r16 << 16) | r16 producers
+            dst_list = ins.dst_gprs()
+            for d in dst_list:
+                dup16_gprs.pop(d, None)
+                shl16_from.pop(d, None)
+
+            if op == "PRMT" and len(dst_list) == 1 and len(ins.operands) >= 4:
+                # PRMT Rd, Ra, sel, Rb  (or PRMT Rd, Ra, Rb, sel)
+                sel = None
+                for tok in ins.operands[2:]:
+                    v = _parse_int(tok)
+                    if v is not None:
+                        sel = v & 0xFFFF
+                        break
+                if sel in (0x1010, 0x3232, 0x5410):
+                    # 0x1010 / 0x3232 duplicates 16-bit halfword; 0x5410 duplicates when Ra == Rb
+                    ra = _direct_non_rz_gpr(ins.operands[1])
+                    rb = next(
+                        (_direct_non_rz_gpr(t) for t in ins.operands[2:] if _direct_non_rz_gpr(t) is not None),
+                        None,
+                    )
+                    if sel in (0x1010, 0x3232) or (sel == 0x5410 and ra is not None and ra == rb):
+                        dup16_gprs[dst_list[0]] = i
+            elif op == "SHF" and ins.has_modifier("L") and len(dst_list) == 1:
+                if any(_parse_int(t) == 16 for t in ins.operands[1:]):
+                    srcs = ins.src_gprs()
+                    if srcs:
+                        shl16_from[dst_list[0]] = srcs[0]
+            elif op in ("LOP3", "IADD3") and len(dst_list) == 1:
+                srcs = set(ins.src_gprs())
+                for sh_reg, orig_reg in shl16_from.items():
+                    if sh_reg in srcs and orig_reg in srcs:
+                        dup16_gprs[dst_list[0]] = i
+                        break
+
+    findings: list[AuditFinding] = []
+    if bias_sites:
+        idxs = sorted({idx for s in bias_sites for idx in (int(s["f2fp_idx"]), int(s["dup16_idx"]))})
+        findings.append(
+            AuditFinding(
+                rule_id="S103-017",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 B300 NVFP4 cvt.rs.e2m1x4 0x00ff00ff Duplicated-16b PRNG Bias Bug (+1.938e-3)",
+                detail=(
+                    f"{len(bias_sites)} F2FP.SATFINITE.E2M1.*.RS instruction(s) consume an rbits "
+                    f"register duplicated as (r16<<16)|r16 (e.g. {bias_sites[0]['rbits_reg']} at insn "
+                    f"{bias_sites[0]['f2fp_idx']}). B300 hardware wires E2M1 lanes (0,1) to non-contiguous "
+                    "0x00ff00ff and lanes (2,3) to 0xff00ff00; duplicating 16 bits injects a +1.938e-3 "
+                    "systematic bias bug (RD11 CC-B300-1b). Supply 32 full independent PRNG bits!"
+                ),
+                estimated_impact="Correctness / +1.938e-3 systematic NVFP4 stochastic rounding bias",
+                recommended_pass=None,
+                metadata={"kind": "cvt_rs_e2m1_rbits_bias", "count": len(bias_sites), "sites": bias_sites[:32]},
+            )
+        )
+
+    if rn_unfused_sites:
+        idxs = sorted({idx for s in rn_unfused_sites for idx in (int(s["f2fp_idx"]), int(s["pack_idx"]))})
+        findings.append(
+            AuditFinding(
+                rule_id="S103-017",
+                severity="medium",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="Suboptimal .RN FP8/FP6/FP4 Packing (PRMT/LOP3 Instead of Zero-PRMT PACK_AB_MERGE_C)",
+                detail=(
+                    f"{len(rn_unfused_sites)} .RN F2FP.SATFINITE.* op(s) feed PRMT or LOP3(0xffff) "
+                    "instead of native 2x F2FP.SATFINITE.*.F32.PACK_AB_MERGE_C (0 PRMT, 0 LOP3). "
+                    "Fused zero-PRMT .RN achieves 4.002c (FP8/FP6, tying cvt.rs at -15..-18% pJ_dyn) "
+                    "and 4.044c on E2M1 (1.48x faster & -41.4% pJ_dyn than cvt.rs.e2m1x4, RD11 CC-B300-1c)."
+                ),
+                estimated_impact="up to 1.48x faster / -41.4% pJ_dyn vs unfused .RN / cvt.rs on E2M1",
+                recommended_pass="forge",
+                metadata={"kind": "cvt_rn_prmt_fusion", "count": len(rn_unfused_sites), "sites": rn_unfused_sites[:32]},
+            )
+        )
+
+    if rs_corr_idxs:
+        findings.append(
+            AuditFinding(
+                rule_id="S103-017",
+                severity="info",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(rs_corr_idxs[0], rs_corr_idxs[-1] + 1),
+                insn_indices=sorted(rs_corr_idxs),
+                title="B300 4-Lane cvt.rs Odd-Lane 16-Bit Bit-Reversal Correlation Advisory",
+                detail=(
+                    f"{len(rs_corr_idxs)} 4-lane F2FP.*.PACK_AB_MERGE_C.RS op(s) detected. On B300 "
+                    "(RD11 CC-B300-1a/1b), odd lanes (1,3) bit-reverse their 16-bit rbits slice, "
+                    "creating adjacent-lane correlation rho(k) = (2^(k-16) - 2^-k) / (1 - 2^-k) "
+                    "(hitting +1.000000 at k=16); rotate/decorrelate PRNG streams if exact gradient "
+                    "variance matters (and note hardware cvt.rs beats SW_SR by 2.67-4.55x / -67.8..-78.5% pJ_dyn)."
+                ),
+                estimated_impact="Exact variance control on odd-lane stochastic rounding",
+                recommended_pass=None,
+                metadata={"kind": "cvt_rs_odd_lane_correlation", "count": len(rs_corr_idxs)},
+            )
+        )
+
+    return findings
+
+
+def rule_s103_018_b300_bra_stall_floor(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-018: P0 B300 `BRA` / `@P BRA` / `BRA.U` Stall `>= S04` Wrong-Path Speculative Fetch Guard (RD11 BB-3/9)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    cfg = ctx.laws.get("s103_018", {})
+    min_stall = int(cfg.get("bra_min_stall", 4))
+
+    bad_sites: list[dict[str, Any]] = []
+    bad_idxs: list[int] = []
+    active_end = k.tail if k.tail > 0 else len(k.insns)
+    for ins in k.insns[:active_end]:
+        if ins.guard == "@!PT" or ins.ctrl is None:
+            continue
+        if ins.base_op.upper() != "BRA":
+            continue
+        if ins.ctrl.stall < min_stall:
+            bad_idxs.append(ins.idx)
+            bad_sites.append({
+                "idx": ins.idx,
+                "opcode": ins.opcode_full,
+                "stall": ins.ctrl.stall,
+                "pc_mod_128": ins.addr % 128,
+                "required_stall": min_stall,
+            })
+
+    if not bad_idxs:
+        return []
+
+    return [
+        AuditFinding(
+            rule_id="S103-018",
+            severity="critical",
+            arch=ctx.arch,
+            kernel=k.name,
+            window=(bad_idxs[0], bad_idxs[-1] + 1),
+            insn_indices=bad_idxs,
+            title=f"P0 B300 BRA Stall Below S{min_stall:02d} (Wrong-Path Speculative Fetch Cliff & +141% pJ_dyn)",
+            detail=(
+                f"{len(bad_idxs)} taken-capable BRA/BRA.U instruction(s) on B300 carry stall < S{min_stall:02d} "
+                f"(e.g. insn {bad_sites[0]['idx']} {bad_sites[0]['opcode']} S{bad_sites[0]['stall']:02d}). "
+                "Under-scheduled B300 branches (S01..S03) trigger 4-cycle wrong-path speculative fetch: "
+                "diagonal +3.00c cliff across PC%128 == 0x40(S01)/0x50(S02)/0x60(S03), -16 B premature "
+                "L0 I$ spill, -14.3% Gwop/s, and +141.3% branch pJ_dyn (24.0 -> 57.9 pJ, RD11 BB-B300-3/9). "
+                "Enforce BRA stall >= S04 (prefer S05) and NEVER pad around 0x40."
+            ),
+            estimated_impact="+14.3% branch IPC / -58.5% branch pJ_dyn (57.9 -> 24.0 pJ) via BRA >= S04",
+            recommended_pass="tune",
+            metadata={
+                "kind": "b300_bra_stall_below_4",
+                "count": len(bad_idxs),
+                "min_required_stall": min_stall,
+                "sites": bad_sites[:32],
+            },
+        )
+    ]
+
+
+def rule_s103_019_tma_smem_128k_partition(ctx: AuditContext) -> list[AuditFinding]:
+    """S103-019: B300 Dual-Half Async TMA SMEM Partition (`bit 17 / 128 KiB`, `0x20000`, RD12 EE-B300-1.1..1.4)."""
+    k = ctx.kernel
+    if not k.insns:
+        return []
+
+    from sasskit.audit.rules_sm120 import _extract_static_smem_offsets
+
+    cfg = ctx.laws.get("s103_019", {})
+    part_bytes = int(cfg.get("smem_partition_bytes", 131072))  # 0x20000 (bit 17)
+    sm120_half_bytes = 65536  # 0x10000 (bit 16 — FAILS on B300!)
+
+    async_w = [
+        ins
+        for ins in k.insns
+        if ins.guard != "@!PT"
+        and (
+            ins.base_op.upper() in ("UTMALDG", "LDGSTS")
+            or (ins.base_op.upper() == "UBLKCP" and ".S.G" in ins.opcode_full.upper())
+        )
+    ]
+    async_r = [
+        ins
+        for ins in k.insns
+        if ins.guard != "@!PT"
+        and (
+            ins.base_op.upper() == "UTMASTG"
+            or (ins.base_op.upper() == "UBLKCP" and ".G.S" in ins.opcode_full.upper())
+        )
+    ]
+    warp_w = [ins for ins in k.insns if ins.guard != "@!PT" and ins.base_op.upper() in ("STS", "STSM")]
+    warp_r = [ins for ins in k.insns if ins.guard != "@!PT" and ins.base_op.upper() in ("LDS", "LDSM")]
+
+    def _has_async_overlap(a_ops: list[SassInsn], w_ops: list[SassInsn]) -> bool:
+        if not (a_ops and w_ops):
+            return False
+        a_blks = {b.id for x in a_ops if (b := k.block_of(x.idx)) is not None}
+        w_blks = {b.id for x in w_ops if (b := k.block_of(x.idx)) is not None}
+        if a_blks != w_blks:
+            return True
+        a_idxs = [x.idx for x in a_ops]
+        w_idxs = [x.idx for x in w_ops]
+        lo = min(min(a_idxs), min(w_idxs))
+        hi = max(max(a_idxs), max(w_idxs))
+        has_bar = any(
+            k.insns[j].base_op.upper() == "BAR" and k.insns[j].has_modifier("SYNC")
+            for j in range(lo + 1, hi)
+        )
+        return not has_bar
+
+    findings: list[AuditFinding] = []
+    for direction, a_ops, w_ops, gain_str in (
+        ("W+W", async_w, warp_w, "191.6 (G=1) / 174.6 B/cy (G=148) with 2x16K mbar-batching (vs 111 B/cy)"),
+        ("R+R", async_r, warp_r, "157.7 (G=1) / 154.8 B/cy (G=148) cross-128K (vs 102.6 B/cy)"),
+    ):
+        if not _has_async_overlap(a_ops, w_ops):
+            continue
+        a_offs = _extract_static_smem_offsets(k, a_ops)
+        w_offs = _extract_static_smem_offsets(k, w_ops)
+        same_part_conflict = False
+        sm120_64k_attempted = False
+        if a_offs and w_offs:
+            a_parts = {(o // part_bytes) & 1 for o in a_offs}
+            w_parts = {(o // part_bytes) & 1 for o in w_offs}
+            same_part_conflict = bool(a_parts & w_parts)
+            if same_part_conflict:
+                a_64 = {(o // sm120_half_bytes) & 1 for o in a_offs}
+                w_64 = {(o // sm120_half_bytes) & 1 for o in w_offs}
+                sm120_64k_attempted = not bool(a_64 & w_64)
+        elif k.shared_bytes > part_bytes:
+            same_part_conflict = True
+
+        if same_part_conflict:
+            idxs = sorted({x.idx for x in a_ops[:4]} | {x.idx for x in w_ops[:4]})
+            has_g4_s4 = any(x.has_modifier("GATHER4") or x.has_modifier("SCATTER4") for x in a_ops)
+            sm120_note = (
+                " DETECTED SM120 64 KiB (0x10000) split — SM120's 64 KiB cure FAILS COMPLETELY on B300 (delta=0.00 B/cy)!"
+                if sm120_64k_attempted
+                else " NOTE: SM120's 64 KiB (bit 16) cure FAILS COMPLETELY on B300 (delta=0.00 B/cy)!"
+            )
+            rd13_note = (
+                " RD13 verified: GATHER4+STS.128 (+149.9% Warp / +54.3% TOT), SCATTER4+LDSM.x4 (+99.2% Warp / +66.1% TOT), "
+                "real tcgen05 epilogues (+47.9% pure bit-17, +65.2% + 2x STSM.x2, +56.3% R+R, +80.5% LDTM32 + 8 B 2x STS.64); "
+                "align swizzled bases to 256/512/1024 B (0x080 trap)."
+            )
+            findings.append(
+                AuditFinding(
+                    rule_id="S103-019",
+                    severity="high" if (direction == "W+W" or sm120_64k_attempted) else "medium",
+                    arch=ctx.arch,
+                    kernel=k.name,
+                    window=(idxs[0], idxs[-1] + 1),
+                    insn_indices=idxs,
+                    title=f"B300 Same-Partition Async TMA+Warp {direction} SMEM Contention (Split at bit 17 / 128 KiB)",
+                    detail=(
+                        f"Detected async {direction} overlap ({len(a_ops)} TMA/LDGSTS + {len(w_ops)} "
+                        "warp SMEM op(s)) colliding in the same 128 KiB SMEM partition on B300. B300 "
+                        "splits SMEM physically at bit 17 / 128 KiB (0x20000: P0=[0..128K), P1=[128..224K))."
+                        f"{sm120_note} Stage TMA and warp tiles across 0x20000 (accounting for static "
+                        f"dyn_base) + 2x16 KiB mbar-batching to unlock {gain_str} (OPP G2S+LDS hits "
+                        f"217.4/194.1 B/cy = 58.4 TB/s; async warp-spec required, RD12/RD13).{rd13_note}"
+                    ),
+                    estimated_impact=gain_str,
+                    recommended_pass=None,
+                    metadata={
+                        "kind": "b300_tma_smem_128k_same_partition",
+                        "direction": direction,
+                        "partition_bit": 17,
+                        "partition_bytes": part_bytes,
+                        "sm120_64k_cure_fails_on_b300": sm120_64k_attempted,
+                        "has_gather4_or_scatter4": has_g4_s4,
+                        "async_offsets": a_offs[:16],
+                        "warp_offsets": w_offs[:16],
+                    },
+                )
+            )
+
+    return findings
+
+
 SM103A_RULES = (
     ("S103-001", rule_s103_001_ffma2_anti_pairing),
     ("S103-002", rule_s103_002_ffma2_rf_wall),
@@ -1785,4 +2977,10 @@ SM103A_RULES = (
     ("S103-011", rule_s103_011_redux_and_r2ur_hazard),
     ("S103-012", rule_s103_012_sttm_hoisted_sync),
     ("S103-013", rule_s103_013_tcgen05_ur_up_latency),
+    ("S103-014", rule_s103_014_utccp_ldtm_raw),
+    ("S103-015", rule_s103_015_2cta_sb_war_and_alloc),
+    ("S103-016", rule_s103_016_sm103a_trap715_guards),
+    ("S103-017", rule_s103_017_cvt_rs_rbits_and_rn_fusion),
+    ("S103-018", rule_s103_018_b300_bra_stall_floor),
+    ("S103-019", rule_s103_019_tma_smem_128k_partition),
 )

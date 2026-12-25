@@ -63,8 +63,9 @@ _TMA_POLICY_OPS = frozenset({"UTMALDG", "UTMASTG", "UTMAREDG"})
 _L2_POLICY_OPS = frozenset({"LDG", "LDGSTS", "UTMALDG", "UTMASTG", "UTMAREDG"})
 _EVICT_FIRST_DESC = DESC_POLICY_EVICT_FIRST
 _SELECTIVE_STREAM_MODES = frozenset({"selective-stream", "selective-stream0", "selective-stream1"})
+_LTC_MODES = frozenset({"ltc64b", "ltc128b"})
 _VALID_MODES = frozenset(
-    {"fix-enl2", "evict-first-wide", *_SELECTIVE_STREAM_MODES, *DESC_POLICY_BY_MODE.keys()}
+    {"fix-enl2", "evict-first-wide", *_LTC_MODES, *_SELECTIVE_STREAM_MODES, *DESC_POLICY_BY_MODE.keys()}
 )
 
 
@@ -362,8 +363,8 @@ class L2PolicyPass:
         if base_mode not in _VALID_MODES:
             valid_list = ", ".join(sorted(_VALID_MODES))
             raise ValueError(f"Unsupported l2-policy mode `{mode}`; expected one of: {valid_list}.")
-        if base_mode == "fix-enl2" and frac_token is not None:
-            raise ValueError("Fractional L2 policy is not applicable to `fix-enl2` mode.")
+        if (base_mode == "fix-enl2" or base_mode in _LTC_MODES) and frac_token is not None:
+            raise ValueError(f"Fractional L2 policy is not applicable to `{base_mode}` mode.")
 
         self.mode = base_mode
         self.frac_nibble: int = 0xF
@@ -372,6 +373,15 @@ class L2PolicyPass:
             base_desc = _EVICT_FIRST_DESC
             self.wide_only = False
             self.selective_stream: int | None = None
+        elif base_mode in _LTC_MODES:
+            self.supported_archs = (
+                frozenset({"sm_103a", "sm_100a"})
+                if base_mode == "ltc64b"
+                else frozenset({"sm_120", "sm_121a"})
+            )
+            base_desc = DESC_POLICY_EVICT_FIRST
+            self.wide_only = False
+            self.selective_stream = None
         elif base_mode == "evict-first-wide":
             self.supported_archs = frozenset({"sm_120", "sm_121a", "sm_103a", "sm_100a"})
             base_desc = DESC_POLICY_EVICT_FIRST
@@ -404,7 +414,44 @@ class L2PolicyPass:
     def analyze(self, kernel: KernelIR, plan: AuditPlan | None = None) -> list[Site]:
         if self.mode == "fix-enl2":
             return self._analyze_fix_enl2(kernel)
+        if self.mode in _LTC_MODES:
+            return self._analyze_ltc_modifier(kernel)
         return self._analyze_policy_desc(kernel)
+
+    def _analyze_ltc_modifier(self, kernel: KernelIR) -> list[Site]:
+        """RD11 L2 promotion modifier rewrite: ``ltc64b`` (B300 shrink) & ``ltc128b`` (SM120 regular-stride promote)."""
+        target_mod = "LTC64B" if self.mode == "ltc64b" else "LTC128B"
+        sites: list[Site] = []
+        for ins in kernel.insns:
+            if ins.guard == "@!PT" or ins.base_op.upper() != "LDG" or not ins.has_modifier("E"):
+                continue
+            if ins.has_modifier(target_mod):
+                continue
+            mods = [m for m in ins.modifiers if m.upper() not in ("LTC64B", "LTC128B", "LTC256B")]
+            # Place LTC64B / LTC128B directly before width modifier (or at end of modifier list)
+            width_pos = next(
+                (idx for idx, m in enumerate(mods) if m.upper() in ("U8", "S8", "U16", "S16", "32", "64", "U64", "128", "256")),
+                len(mods),
+            )
+            new_mods = mods[:width_pos] + [target_mod] + mods[width_pos:]
+            new_opcode = f"{ins.base_op}.{'.'.join(new_mods)}"
+            cand_body = format_insn_body(ins.guard, new_opcode, ins.operands)
+            if not try_encode(self.bridge, cand_body, kernel.arch):
+                continue
+            sites.append(
+                Site(
+                    insn_idx=ins.idx,
+                    end_idx=ins.idx + 1,
+                    detail=f"Rewrite {ins.opcode_full} -> {new_opcode} ({self.mode}).",
+                    metadata={
+                        "mode": self.mode,
+                        "old_opcode": ins.opcode_full,
+                        "new_opcode": new_opcode,
+                        "strategy": f"set_{self.mode}",
+                    },
+                )
+            )
+        return sites
 
     def _analyze_fix_enl2(self, kernel: KernelIR) -> list[Site]:
         sites: list[Site] = []
@@ -726,7 +773,7 @@ class L2PolicyPass:
                 detail=f"No l2-policy ({self.mode}) sites found.",
             )
 
-        if self.mode == "fix-enl2":
+        if self.mode == "fix-enl2" or self.mode in _LTC_MODES:
             return self._apply_fix_enl2(kernel, sites)
         return self._apply_policy_desc(kernel, sites)
 
@@ -758,7 +805,7 @@ class L2PolicyPass:
             sites_found=len(sites),
             sites_applied=len(replacements),
             sass_text=new_sass,
-            detail=f"l2-policy:fix-enl2 rewrote {len(replacements)} LDG site(s) ({', '.join(strategies)}).",
+            detail=f"l2-policy:{self.mode} rewrote {len(replacements)} LDG site(s) ({', '.join(strategies)}).",
         )
 
     def _apply_policy_desc(self, kernel: KernelIR, sites: list[Site]) -> RewriteResult:

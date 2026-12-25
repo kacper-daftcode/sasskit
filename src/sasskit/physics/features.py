@@ -43,7 +43,7 @@ PIPE_CLASS_A = frozenset({
     "I2FP", "F2IP", "FMNMX", "FMNMX3", "FSEL", "FSETP", "HSET2", "HSETP2",
     "FRND", "IADD3", "IADD", "LEA", "SEL", "MOV", "ISETP", "IMNMX", "IABS",
     "VIADD", "VIMNMX", "VIADDMNMX", "VIMNMX3", "PLOP3", "BREV", "VOTE",
-    "VOTEU", "R2UR", "DFMA", "DADD", "DMUL", "DSETP", "FFMA2", "FADD2", "FMUL2",
+    "VOTEU", "R2UR", "CS2R", "DFMA", "DADD", "DMUL", "DSETP", "FFMA2", "FADD2", "FMUL2",
 })
 PIPE_CLASS_S = frozenset({"SHF", "SGXT", "BMSK"})
 PIPE_PORT_B = frozenset({"LOP3", "PRMT"})
@@ -57,12 +57,15 @@ PIPE_TC = frozenset({
 })
 PIPE_LSU = frozenset({
     "LDG", "LD", "LDS", "LDSM", "LDL", "LDC", "STG", "ST", "STS", "STSM",
-    "STL", "LDGSTS", "ATOM", "ATOMG", "ATOMS", "RED", "REDG",
+    "STL", "STAS", "UMEMSETS", "LDGSTS", "ATOM", "ATOMG", "ATOMS", "RED", "REDG",
+    "UBLKCP", "UBLKPF", "UBLKRED", "UTMALDG", "UTMASTG", "UTMAPF", "UTCCP", "UTCSHIFT", "LDTM", "STTM",
 })
 PIPE_UDP = frozenset({
     "UIADD3", "UIMAD", "ULEA", "ULOP3", "UMOV", "USHF", "USEL", "UISETP",
     "UPLOP3", "UVIMNMX", "UIMNMX", "UPRMT", "UFLO", "UPOPC", "UBREV",
-    "UFFMA", "UFADD", "UFMUL", "UF2FP", "UFSETP", "UFSEL", "S2UR", "CS2UR", "LDCU",
+    "UFFMA", "UFADD", "UFMUL", "UFHADD", "UFHFMA", "UF2FP", "UFSETP", "UFSEL",
+    "UFSET", "UFMNMX", "UFRND", "UF2I", "UF2IP", "UI2F", "UI2FP", "UVIADD",
+    "S2UR", "CS2UR", "LDCU",
 })
 PIPE_XU = frozenset({
     "MUFU", "SHFL", "REDUX", "CREDUX", "I2F", "F2I", "F2F", "FLO", "POPC", "MATCH", "S2R",
@@ -70,10 +73,12 @@ PIPE_XU = frozenset({
 PIPE_CTRL = frozenset({
     "BRA", "BRX", "BRXU", "JMP", "CALL", "RET", "EXIT", "NOP", "BAR", "BSSY",
     "BSYNC", "WARPSYNC", "DEPBAR", "MEMBAR", "FENCE", "NANOSLEEP", "SYNCS",
+    "UCGABAR_ARV", "UCGABAR_WAIT", "UTCBAR", "UVIRTCOUNT", "USETMAXREG", "SETMAXREG",
+    "PREEXIT", "ACQBULK", "GRIDDEPCONTROL",
 })
 
 # Calibrated 4nm Blackwell iso-clock dynamic energy per warp-instruction (pJ/warp-op)
-# Standardized at realistic delta_XOR = 0.50 (BWM #027 + #028 RD8 Front S RedTeam-S V3).
+# Standardized at realistic delta_XOR = 0.50 (BWM #027/#028 + RD10-RD13 Red-Team certified).
 SM120_PJ_DYN_WARP: dict[str, float] = {
     "FFMA": 348.0,
     "FHFMA": 268.0,
@@ -96,12 +101,37 @@ SM120_PJ_DYN_WARP: dict[str, float] = {
     "IDP": 385.0,
     "MUFU": 392.0,
     "SHFL": 868.0,
+    "REDUX": 738.6,        # RD10 Y-SM120-3a (7.13x vs SHFL5, 45.2c, 1/8, Q_hw=4)
+    "MATCH": 792.0,        # RD10 Y-SM120-3b (U=1; scales 15-21x to 23.7 nJ_tot @ U=32)
+    "CS2UR_32": 31.4,      # RD13 JJ-15 (SM120-only 0x8cb, 3.784/SM, 3.07x pJ_dyn win vs CS2R.32!)
+    "CS2UR_64": 33.6,      # RD13 JJ-15 (SM120-only 0x8cb, 3.784/SM, 3.09x pJ_dyn win vs CS2R.64!)
+    "CS2UR": 31.4,
+    "CS2R_32": 96.2,       # RD13 JJ-15 (3.784/SM coupled INT32 ALU pipe, 4c)
+    "CS2R_64": 103.8,      # RD13 JJ-14/15 (3.784/SM, symmetric lo=6/hi=6!)
+    "CS2R": 103.8,
+    "S2UR": 77.2,          # RD13 JJ-16/17 (0.500/SM Uniform Sysreg, 35c = +10c, 1.46x lower pJ vs S2R_UNI)
+    "S2R_UNI": 112.5,      # RD13 JJ-16 (0.500/SM Uniform Sysreg, 25c)
+    "S2R_LANEID": 297.4,   # RD13 JJ-16 (0.500/SM MIO/LSU w/ LDS, 27c, 2.64x uniform S2R)
+    "S2R_TIDX": 336.3,     # RD13 JJ-16 (0.500/SM MIO/LSU w/ LDS, 27c, 2.99x uniform S2R)
+    "S2R": 297.4,
+    "BAR_SYNC": 141.3,     # RD13 JJ-4 (4.52 nJ_dyn / 32 warps @ W=32; 5.0-11.6x lower pJ_dyn vs mbarrier)
+    "BAR_RED_POPC": 521.9, # RD13 JJ-5 (16.7 nJ_dyn / 32 warps @ W=32; 4.86-5.33x lower pJ_dyn vs VOTE+ATOMS/STS)
+    "MBAR": 1637.5,        # RD13 JJ-4 (52.4 nJ_dyn / 32 warps @ W=32)
     "HMMA": 4285.0,
     "QMMA": 3600.0,
     "OMMA": 3000.0,
+    "IMMA": 393.0,         # RD11 CC-SM120-4a (IMMA.S8: 16.125c, 885 TOPS, 0.384 pJ/op, 3.09x B/A)
+    "DMMA": 1175.0,        # RD11 CC-SM120-4b (584c, -75.2% pJ_dyn vs DFMA: 11.75 vs 47.36 pJ/F)
     "LDS": 2086.0,
     "STS": 2683.0,
     "LDSM": 2090.0,
+    "STSM": 2683.0,
+    "LDL": 2200.0,         # RD10 Y-SM120-4a (4,263 pJ_tot, 128 B/cy L1D hit)
+    "STL": 24500.0,        # RD10 Y-SM120-4a (47,540 pJ_tot = 11.15x LDL, 4.11 TB/s L2 write-through wall)
+    "UMEMSETS": 174.7,     # RD10 X-SM120-2C (2.729 pJ_dyn/B @ 64 B/cy)
+    "ATOMS_POPC": 18.59,   # RD12 EE-SM120-1A (ATOMS.POPC.INC.32 RZ: 2.000c)
+    "ATOMS": 169.6,        # RD12 EE-SM120-1A (RZ cliff 9.12x; live Rd = 317.4 pJ = 17.07x)
+    "ATOMS_CAST_SPIN": 3058.0,  # RD12 EE-SM120-2A (F32/U64 spin storm vs 325 pJ SHFL)
     "LDG_L2": 26567.0,
     "STG_L2": 30012.0,
     "LDG_DRAM": 89392.0,
@@ -112,12 +142,19 @@ SM120_PJ_DYN_WARP: dict[str, float] = {
     "LDC": 302.0,
     "LDCU": 75.0,
     "UDP": 71.0,
+    "UFFMA": 36.8,         # RD10 Y-SM120-2c (1Q aligned: 7.99x pJ_dyn, 1.86x pJ_tot, +30.3% TDP!)
+    "UFADD": 38.3,         # RD10 Y-SM120-2c (1Q aligned: 6.58x pJ_dyn, 1.72x pJ_tot)
+    "UFMUL": 40.6,         # RD10 Y-SM120-2c (1Q aligned: 7.52x pJ_dyn, 1.89x pJ_tot)
+    "UF2FP": 38.0,         # RD10 Y-SM120-1c (live F16/BF16/FP8, 4c RAW, T=max(1,#q))
+    "BRA": 23.6,           # RD11 BB-SM120-2.3 (warm-L0 taken BRA vs P_nop(S01); NT=14.3)
+    "BSSY": 156.2,         # RD11 BB-SM120-2.3 (17c bare; DIV50=385.0 pJ)
     "NOP": 15.0,
     "NANOSLEEP": 0.0,
 }
 
 B300_PJ_DYN_WARP: dict[str, float] = {
     "FFMA": 319.0,
+    "FFMA2": 490.0,        # RD11 CC-B300-3a (UR: 2.001c -22.9% pJ_dyn; 0%-.reuse: 3.002c +54.5% pJ_dyn)
     "FHFMA": 280.0,
     "FHADD": 185.0,
     "FADD": 306.0,
@@ -134,13 +171,28 @@ B300_PJ_DYN_WARP: dict[str, float] = {
     "SGXT": 319.0,
     "MOV": 126.0,
     "ISETP": 199.0,
-    "F2FP": 310.0,
+    "F2FP": 349.42,        # RD10 Y-B300-1c (pure bank-free VEC F2FP.F16.F32.PACK_AB)
     "IDP": 350.0,
     "MUFU": 366.0,
     "SHFL": 780.0,
+    "CREDUX": 670.7,       # RD10 Y-B300-3a (8c UR / 10c R, 0.491 wops/cy, 0 Q_hw=4 knee, 8.13x vs SHFL5)
+    "REDUX": 671.8,        # RD10 Y-B300-3a (44.2c, 1/8, Q_hw=4, 8.39x vs SHFL5)
+    "MATCH": 750.0,        # RD10 Y-B300-3b (U=1; scales 22.7x to 58.9 nJ_tot @ U=32)
+    "CS2R_32": 90.0,       # RD13 II-13 (2.000/SM coupled INT32 ALU pipe, 4c; CS2UR ABSENT on B300!)
+    "CS2R_64": 96.0,       # RD13 II-13 (2.000/SM ZERO 2-reg writeback tax, symmetric lo=6/hi=6!)
+    "CS2R": 96.0,
+    "S2UR": 72.0,          # RD13 II-12 (0.500/SM Uniform Sysreg, 34c UIADD3 / 35c IADD3_R)
+    "S2R_UNI": 105.0,      # RD13 II-12 (0.500/SM Uniform Sysreg, 25c; PoolSz 28c)
+    "S2R_LANE": 280.0,     # RD13 II-12 (0.500/SM MIO/LSU w/ LDS, 32c = +7c SLOWER than uni!)
+    "S2R": 280.0,
+    "BAR_SYNC": 221.5,     # RD13 II-9 (7,088 pJ_tot vs 28,312 pJ_tot mbarrier = 3.99x win!)
+    "BAR_RED_POPC": 540.0, # RD13 II-9 (-23.4% pJ_tot vs mbarrier, -13.4% / -107.6 W vs VOTE+STS)
+    "MBAR": 884.8,         # RD13 II-9 (3.99x higher pJ_tot than hardware BAR.SYNC)
     "HMMA": 3800.0,
     "QMMA": 3200.0,
     "OMMA": 2700.0,
+    "IMMA": 342.0,         # RD11 CC-B300-3d (4x-throttled IMMA.S8: 65c, 151.4 TOPS < DP4A, A/B NULL)
+    "DMMA": 620.0,         # RD11 CC-B300-3c (584c, -87.6% pJ_dyn / -42.3 W vs DFMA)
     "UTCHMMA_BF16": 703500.0,
     "UTCHMMA_FP8": 701500.0,
     "UTCOMMA_NVFP4": 249340.0,
@@ -148,6 +200,13 @@ B300_PJ_DYN_WARP: dict[str, float] = {
     "LDS": 2138.0,
     "STS": 2604.0,
     "LDSM": 2127.0,
+    "STSM": 2604.0,
+    "LDL": 3034.0,         # RD10 Y-B300-4a (6,761 pJ_tot, LDL.32=128 B/cy/SM = 2x SM120!)
+    "STL": 27659.0,        # RD10 Y-B300-4b (47,294 pJ_tot = 9.12x pJ_dyn vs LDL, 8.71 TB/s L2 wall)
+    "UMEMSETS": 111.7,     # RD10 X-B300-X7B (1.746 pJ_dyn/B @ 64 B/cy, 16-op async FIFO)
+    "ATOMS_POPC": 7.87,    # RD12 EE-B300-2.2 (ATOMS.POPC.INC.32 RZ: 1.0007c, 9.61 Tops/s)
+    "ATOMS": 93.25,        # RD12 EE-B300-2.2 (RZ cliff 11.86x; live Rd = 260.94 pJ = 33.18x)
+    "ATOMS_CAST_SPIN": 1680.0,  # RD12 EE-B300-2.5 (F32/U64 spin storm vs 99.4 pJ SHFL = 16.90x)
     "LDG_L2": 16560.0,
     "STG_L2": 29827.0,
     "LDG_DRAM": 60008.0,
@@ -158,6 +217,9 @@ B300_PJ_DYN_WARP: dict[str, float] = {
     "LDC": 261.0,
     "LDCU": 75.5,
     "UDP": 43.1,
+    "UF2FP": 30.82,        # RD10 Y-B300-1c (0x2ba/0x8ba FP16-only: 11.34x pJ_dyn, 1.571x pJ_tot, 0.961x tput, 4c)
+    "BRA": 23.1,           # RD11 BB-B300-9 (legal BRA [Y:S05]: 22.2-24.0 pJ; [S01] wrong-path = 57.9 pJ!)
+    "BSSY": 169.3,         # RD11 BB-B300-9 (19c bare, 2.00 c/SM cap; DIV50=368.7 pJ)
     "NOP": 12.0,
     "NANOSLEEP": 0.0,
 }
@@ -180,13 +242,17 @@ WIDTH_MULT: dict[tuple[str, str], dict[int, float]] = {
     ("b300",  "STG_DRAM"): {32: 0.247, 64: 0.502, 128: 1.000, 256: 1.936},
 }
 
-# Certified sub-instruction energy & SMSP queue constants (RD8 Fronts T, U, S)
+# Certified sub-instruction energy & SMSP queue constants (RD8 Fronts T, U, S + RD10/RD11/RD12)
 SUBINSN_PHYSICS: dict[str, dict[str, Any]] = {
     "sm120": {
-        "reuse_hit_save": 24.0,
+        "reuse_hit_save": 25.33,           # RD11 BB-SM120-3.2: 1 RF read = -25.33 pJ_dyn (3x.reuse = -113.87 pJ)
+        "reuse_3x_save_pj": 113.87,
         "rf_write_pj": 29.0,
+        "pure_rf_wb_pj": 7.06,             # RD12 EE-SM120-2B (LOP3-matched pure 32b RF writeback)
+        "pure_smem_cell_wb_pj_d05": 0.96,  # RD12 EE-SM120-2B (0.92..1.01 pJ @ delta_XOR=0.50)
         "extra_3rd_read_pj": 28.0,
         "bank_conflict_cy_pj": 43.0,
+        "yield_rfc_flush_pj": 98.5,        # RD11 BB-SM120-1.3a (+65.0..+132.1 pJ_dyn @ W=1 S03/S04)
         "mov_imm_save_pj": 58.0,
         "imad_wide_mult": 2.068,
         "ldgsts_rf_bypass_l2": 4200.0,
@@ -196,15 +262,23 @@ SUBINSN_PHYSICS: dict[str, dict[str, Any]] = {
             "IMAD": 100.0, "IADD3": 100.0, "SHFL": 180.0, "MUFU": 80.0,
         },
         "setd_tc_intra_exp_frac": 0.112,
-        "mio_q_hw": 5,
+        "mio_q_hw": 5,                     # RD12 EE-SM120-3B: M=5->6 cliff (Q_hw=5..6)
         "ldcu_q_hw": 4,
         "sfu_q_hw": 2,
+        "bra_nt_pj": 14.3,
+        "bra_tk_pj": 23.6,
+        "div50_pj": 385.0,
     },
     "b300": {
-        "reuse_hit_save": 23.0,
+        "reuse_hit_save": 23.253,          # RD11 BB-B300-11: 1 RF read = -23.253 pJ_dyn (3x.reuse = -112.53 pJ)
+        "reuse_3x_save_pj": 112.53,
         "rf_write_pj": 27.3,
+        "pure_rf_wb_pj": 9.501,            # RD12 EE-B300-2.6 (16 ATOMS.ADD + 8 LOP3 matched, p=0.00010)
+        "pure_smem_cell_wb_pj_per_bit": 0.028,  # RD12 EE-B300-2.7 (+0.426 d=0.5 / +0.887 d=1.0)
+        "rf_return_bus_pj_per_bit": 0.145, # RD12 EE-B300-2.7 (~0.14-0.15 pJ/bit)
         "extra_3rd_read_pj": 25.0,
         "bank_conflict_cy_pj": 35.0,
+        "yield_rfc_flush_pj": 98.8,        # RD11 BB-B300-7 (+98.83 S03 / +98.80 S04 pJ_dyn @ W=1 iso-IPC)
         "mov_imm_save_pj": 53.0,
         "imad_wide_mult": 2.084,
         "ldgsts_rf_bypass_l2": 4882.0,
@@ -214,10 +288,14 @@ SUBINSN_PHYSICS: dict[str, dict[str, Any]] = {
             "IMAD": 150.0, "IADD3": 150.0, "SHFL": 300.0, "MUFU": 100.0,
         },
         "setd_tc_intra_exp_frac": 0.184,
-        "mio_q_hw": 10,
+        "mio_q_hw": 14,                    # RD12 EE-B300-3.3: FIXED stale 10 -> exact Q_hw = 14!
         "ldcu_q_hw": 4,
         "sfu_q_hw": 3,
         "utchmma_q_hw": 7,
+        "bra_nt_pj": 11.3,
+        "bra_tk_s05_pj": 23.1,             # RD11 BB-B300-9: legal [Y:S05] = 22.2-24.0 pJ_dyn
+        "bra_tk_s01_pj": 57.9,             # RD11 BB-B300-9: under-scheduled [Y:S01] = +141.3% wrong-path!
+        "div50_pj": 368.7,
     },
 }
 
@@ -250,10 +328,497 @@ SPECIAL_VALUE_MULT_CERTIFIED: dict[str, dict[str, dict[str, float]]] = {
     },
 }
 
-# Universal Blackwell A-Stationary / B-Streaming Spatial Ratios (RedTeam-P #3)
+# Universal Blackwell A-Stationary / B-Streaming Spatial Ratios (RedTeam-P #3 + RD11 CC-3e/4a)
 TC_BA_SPATIAL_RATIO: dict[str, dict[str, float]] = {
-    "sm120": {"HMMA_BF16": 2.55, "OMMA_SF_NVFP4": 2.95, "QMMA_SF_E4M3": 4.43},
-    "b300":  {"UTCQMMA_SMEM_KMAJ": 29.1, "UTCQMMA_SMEM_MNMAJ": 32.1, "UTCQMMA_TMEM_A": 93.4, "UTCQMMA_ACOLLECTOR": 208.5},
+    "sm120": {
+        "HMMA_BF16": 2.55,
+        "HMMA_BF16_RAW": 21.17,          # RD11 CC-SM120-4a (B > A asymmetry on SM120)
+        "IMMA_S8": 3.09,                 # RD11 CC-SM120-4a (full-rate 885 TOPS, 16.125c)
+        "OMMA_SF_NVFP4": 2.95,
+        "QMMA_SF_E4M3": 4.43,
+    },
+    "b300": {
+        "HMMA_BF16_PER_BIT": 1.0,        # RD11 CC-B300-3e: 1:1 per-bit symmetric (0.35 W/bit, p=0.631 NULL!)
+        "IMMA_S8": 1.0,                  # RD11 CC-B300-3d: 4x-throttled 65c / 151 TOPS, A/B NULL
+        "UTCQMMA_SMEM_KMAJ": 29.1,
+        "UTCQMMA_SMEM_MNMAJ": 32.1,
+        "UTCQMMA_TMEM_A": 93.4,
+        "UTCQMMA_ACOLLECTOR": 208.5,
+    },
+}
+
+# RD10 Certified 128-Bit Aligned-Quad URF Law (UR[4k..4k+3], replaces obsolete 64b-pair model)
+URF_QUAD_LAWS: dict[str, dict[str, Any]] = {
+    "sm120": {
+        "formula": "max(1, #q)",
+        "base_alu_cy": 1,
+        "umov_cy": 1,
+        "min_conflict_quads": 2,
+        "uffma_1q_wops_cy": 0.851,
+        "uffma_1q_pj_dyn_win_x": 7.99,
+        "uffma_1q_pj_tot_win_x": 1.86,
+        "uffma_1q_tdp_tput_gain_pct": 30.3,
+    },
+    "b300": {
+        "formula": "max(2, #q)",
+        "base_alu_cy": 2,
+        "umov_cy": 1,
+        "min_conflict_quads": 3,
+        "le2q_wops_cy": 0.4657,
+        "3q_wops_cy": 0.3199,
+        "2q_vs_3q_gain_pct": 45.6,
+    },
+}
+
+# RD10 Certified Cluster Domain Topologies (exact integer sum floor(B * N_g / C) over N_g >= C)
+CLUSTER_DOMAINS: dict[str, dict[str, Any]] = {
+    "sm120": {
+        "domains": (14, 14, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16),  # 10x16 + 2x14 = 188 SMs
+        "total_sms": 188,
+        "cluster_ctas_per_sm_cap": 2,   # Unbreakable 2 CTAs/SM cap even at clusterDim=(1,1,1)!
+    },
+    "b300": {
+        "domains": (18, 18, 18, 18, 2, 2, 20, 20, 20, 10, 2),         # 76 Die0 + 72 Die1 = 148 SMs
+        "total_sms": 148,
+        "tmem_cols_per_sm": 512,
+        "relinquish_non_cluster_max_ctas": 16,
+        "relinquish_cluster_max_ctas": 8,
+    },
+}
+
+# RD10/RD11 Certified STL L2 Write-Through Wall & True k* Spill-vs-Occupancy Crossovers
+STL_L2_WALL_AND_KSTAR: dict[str, dict[str, Any]] = {
+    "sm120": {
+        "stl_l2_wall_tb_s": 4.11,
+        "stl_1sm_b_cy": 32.0,
+        "stl_tpc_b_cy": 16.0,
+        "stl_chip_b_cy_sm": 7.84,
+        "ldl_128_b_cy": 128.0,
+        "ldl_32_b_cy": 64.0,
+        "stl_to_ldl_energy_x": 11.15,
+        "stg_beats_stl": True,
+        "carveout_spill_cliff_kb": 24,
+        "carveout_default_mshr_kb": 8,
+        "carveout_maxl1_mshr_kb": 64,
+        "k_star": {"ldg": 12, "hmma": 1, "ffma": 0, "ser_ffma": 0},
+    },
+    "b300": {
+        "stl_l2_wall_tb_s": 8.71,
+        "stl_1sm_b_cy": 32.0,
+        "ldl_128_b_cy": 128.0,
+        "ldl_32_b_cy": 128.0,
+        "stl_to_ldl_pj_dyn_x": 9.12,
+        "stg_beats_stl": True,
+        "carveout_spill_cliff_kb": 24,
+        "carveout_default_mshr_trap_kb": (98, 113),
+        "carveout_maxl1_mshr_kb": 196,
+        "k_star": {"hbm3e": 16, "hmma": 3, "ffma": 1, "ser_ffma": 4},
+    },
+}
+
+# RD11/RD12/RD13 Certified L2 Promotion Inversion & Return-Pipe Laws
+L2_PROMOTION_LAWS: dict[str, dict[str, Any]] = {
+    "sm120": {
+        "default_fetch_bytes": 32,
+        "ltc128b_regular_gain_x": (2.10, 3.00),
+        "ltc128b_sparse_bw_pct": -23.98,
+        "ltc128b_sparse_pj_pct": 32.53,
+        "l2_return_b_cy_sm": 32.0,
+        "l2_miss_cross_row_greq_s": 19.33,
+        "open_row_32b_greq_s": 55.02,
+        "tma_1d_slots": 15,  # RD13 HH-SM120-2b: 14 physical (8 active + 6 FIFO) + 1 issue skid; SYNCS = 0 slots!
+        "syncs_arrive_trans64_tma_slots": 0,
+        "gather4_32b_none_gbs": 482.77,
+        "gather4_32b_l2_64b_pj_pct": 5.77,
+        "gather4_32b_l2_128b_pj_pct": 21.71,
+        "gather4_128b_dram_gbs": 1775.5,
+        "gather4_512b_dram_gbs": 1960.5,
+    },
+    "b300": {
+        "default_fetch_bytes": 128,
+        "ltc128b_is_noop": True,
+        "ltc64b_open_row_gain_pct": 47.39,
+        "ltc64b_open_row_pj_pct": -33.27,
+        "ltc64b_sparse_pj_pct": -17.27,
+        "ltc64b_real_pagedkv_gain_pct": 49.73,
+        "ltc64b_real_pagedkv_pj_pct": -29.20,
+        "ltc64b_real_fp8_moe_gain_pct": 45.30,
+        "ltc64b_real_fp8_moe_pj_pct": -27.41,
+        "ltc64b_real_cross_row_power_save_w": (-137.4, -142.6),
+        "gather4_l2_64b_32b_gbs": 1589.4,
+        "gather4_l2_64b_32b_pj_b": 453.77,
+        "gather4_l2_64b_32b_pj_delta_pct": -22.36,
+        "gather4_l2_64b_32b_power_save_w": -178.9,
+        "gather4_l2_64b_64b_gbs": 3178.8,
+        "gather4_l2_64b_64b_pj_b": 237.63,
+        "gather4_none_128b_gbs": 6236.0,
+        "gather4_none_512b_gbs": 7080.9,
+        "gather4_l2_256b_bw_penalty_pct": -24.07,
+        "l2_return_b_cy_sm": 128.0,
+        "l2_miss_greq_s": 50.9,
+        "tma_1d_slots": 128,  # RD13 HH-B300-1b: exact 128 TMA2D vs 120-122 GATHER4; SYNCS = 0 slots!
+        "syncs_arrive_trans64_tma_slots": 0,
+    },
+}
+
+# RD11 Certified L0/L1 I-Cache & PC % 128 Crossing Laws
+ICACHE_L0_LAWS: dict[str, dict[str, Any]] = {
+    "sm120": {
+        "l0_bytes": 4096,
+        "l0_ibuf_spill_base": 4336,
+        "l1_tpc_bytes": 65536,
+        "l15_gpc_bytes": 131072,
+        "pc128_crossing_slots": (0x60, 0x70),
+        "bra_min_stall": 1,
+    },
+    "b300": {
+        "l0_bytes": 6144,
+        "l0_ibuf_spill_base": 5888,
+        "l1_tpc_bytes": 32768,
+        "l15_gpc_bytes": 131072,
+        "streaming_fill_cy": 11.02,
+        "pc128_crossing_slots": (0x60, 0x70),
+        "bra_min_stall": 4,
+    },
+}
+
+# RD12 Certified Active SMEM Bank Clock-Gating, Broadcast Super-BW, & CuTe XOR-Swizzle Laws
+SMEM_BANK_CLOCK_GATING: dict[str, dict[str, Any]] = {
+    "sm120": {
+        "lds32_linear_pj_b": (7.295, 0.935),     # 7.295 + 0.935 * K (R^2 = 0.99875)
+        "lds128_linear_pj_b": (5.893, 0.911),    # 5.893 + 0.911 * K_p (R^2 = 0.99548)
+        "sts32_k32_over_k1_dyn": 5.69,
+        "sram_read_pj_b": 2.29,
+        "sram_write_pj_b": 1.55,
+        "lds128_bcast32_b_cy": 245.78,
+        "lds128_bcast16_b_cy": 244.52,
+        "lds128_bcast32_pj_b": 3.64,
+        "lds64_bcast32_b_cy": 128.0,
+        "xor_swizzle_alu_pj_b": 0.59,
+        "xor_swizzle_breakeven_tot_kp": 2,
+        "xor_swizzle_breakeven_dyn_kp": 4,
+        "smem_partition_bit": 16,
+        "smem_partition_bytes": 65536,
+    },
+    "b300": {
+        "lds32_linear_pj_b": (6.872, 0.597),     # 6.872 + 0.597 * K (R^2 = 0.99835)
+        "lds128_linear_pj_b": (5.556, 0.654),    # 5.556 + 0.654 * K_p (R^2 = 0.99890)
+        "sts32_k32_over_k1_dyn": 5.45,
+        "sram_read_pj_b": 1.27,
+        "sram_write_pj_b": 1.54,
+        "lds128_bcast32_b_cy": 252.77,
+        "lds128_bcast16_b_cy": 252.72,
+        "lds128_bcast2_8_diffb_b_cy": 251.87,    # Adjacent lane-pair merger addr[2k]==addr[2k+1]
+        "lds128_bcast32_pj_b": 3.501,
+        "lds64_bcast32_b_cy": 254.51,            # 1.0058c, 76.31 TB/s @ W=16
+        "xor_swizzle_alu_pj_b": 0.456,
+        "xor_swizzle_breakeven_tot_kp": 2,
+        "xor_swizzle_breakeven_dyn_addr_kp": 2,
+        "xor_swizzle_breakeven_static_dyn_kp": 4,
+        "smem_partition_bit": 17,
+        "smem_partition_bytes": 131072,
+    },
+}
+
+# RD11 Certified MUFU / DMMA / IMMA.S8 / FFMA2 / B300 HMMA 1:1 Physics Constants
+MUFU_AND_MMA_PHYSICS: dict[str, dict[str, Any]] = {
+    "sm120": {
+        "mufu_pre_lut_floor_pj": (218.7, 234.0),
+        "mufu_tanh_early_out_abs_x": 8.0,
+        "mufu_sin_cos_staircase_exp": (23, 24, 25),
+        "mufu_ex2_f32_decay_w_per_bit": 2.2,
+        "mufu_ex2_bf16x2_fa_tdp_pct": -3.81,
+        "dmma_cy": 584.0,
+        "dmma_pj_dyn_vs_dfma_pct": -75.2,
+        "imma_s8_cy": 16.125,
+        "imma_s8_tops": 885.1,
+        "imma_s8_ba_ratio": 3.09,
+        "hfma2_f16_tdp_gain_pct": 23.7,
+        "hfma2_bf16_tdp_gain_pct": 29.3,
+    },
+    "b300": {
+        "mufu_ex2_scalar_rate_lat_cy": (4.0, 14.0),
+        "mufu_ex2_packed_rate_lat_cy": (8.0, 18.0),
+        "mufu_other_rate_lat_cy": (8.0, 18.0),
+        "mufu_ex2_bf16x2_fa_serial_gain_pct": 11.12,
+        "mufu_ex2_bf16x2_pj_dyn_signed_pct": -40.5,
+        "mufu_ex2_bf16x2_pj_dyn_unit_pct": -55.5,
+        "ffma2_ur_cy": 2.001,
+        "ffma2_ur_pj_dyn_pct": -22.86,
+        "ffma2_0pct_reuse_cy": 3.002,
+        "ffma2_0pct_reuse_pj_dyn_pct": 54.50,
+        "dmma_cy": 584.0,
+        "dmma_pj_dyn_vs_dfma_pct": -87.6,
+        "imma_s8_cy": 65.0,
+        "imma_s8_tops": 151.4,
+        "hmma_bf16_per_bit_symmetry": 1.0,
+        "hmma_bf16_w_per_bit": 0.35,
+        "cvt_rn_vs_rs_e2m1_speedup": 1.48,
+        "cvt_rs_vs_sw_sr_speedup": (2.67, 4.55),
+    },
+}
+
+# RD13 (Wave 9: HH/II/JJ) Certified Special-Register Atlas (ZERO KILLED Claims!)
+# Both SM120 and B300 have TWO disjoint 0.500 wops/cy/SM SM-centralized special-reg pipes:
+#   1. SM Uniform Sysreg (`S2R_UNI` 25c + `S2UR` 34-35c, serialized with each other)
+#   2. SM MIO/LSU (`S2R_LANE` 27c SM120 / 32c B300, serialized with `LDS`, parallel w/ Uniform!)
+SPECIAL_REG_PHYSICS: dict[str, dict[str, Any]] = {
+    "sm120": {
+        "cs2ur_present": True,
+        "cs2ur_32_pj_dyn": 31.4,
+        "cs2ur_64_pj_dyn": 33.6,
+        "cs2ur_vs_cs2r_pj_dyn_win_32_x": 3.07,
+        "cs2ur_vs_cs2r_pj_dyn_win_64_x": 3.09,
+        "cs2ur_wops_per_cy_sm": 3.784,
+        "cs2ur_uiadd3_lat_cy": 4,
+        "cs2ur_umov_mov_lat_cy": 6,          # Symmetric UR_lo == UR_hi P0 S=4..5 stale-read hazard!
+        "cs2r_32_pj_dyn": 96.2,
+        "cs2r_64_pj_dyn": 103.8,
+        "cs2r_32_wops_per_cy_sm": 3.784,
+        "cs2r_64_wops_per_cy_sm": 3.784,
+        "cs2r_32_lat_cy": 4,
+        "cs2r_64_lat_lo_cy": 6,              # Symmetric lo=6, hi=6 (S=5 STALE on BOTH halves!)
+        "cs2r_64_lat_hi_cy": 6,
+        "s2r_uni_lat_cy": 25.0,
+        "s2r_uni_stall_fresh_cy": 23,
+        "s2r_uni_wops_per_cy_sm": 0.500,
+        "s2r_uni_pj_dyn": 112.5,
+        "s2r_uni_pipe": "SM_UNIFORM_SYSREG",
+        "s2r_lane_lat_cy": 27.0,
+        "s2r_lane_stall_fresh_cy": 26,
+        "s2r_lane_wops_per_cy_sm": 0.500,
+        "s2r_lane_laneid_pj_dyn": 297.4,
+        "s2r_lane_tidx_pj_dyn": 336.3,
+        "s2r_lane_pipe": "SM_MIO_LSU",
+        "s2r_lane_serializes_with_lds": True,
+        "s2ur_lat_cy": 35.0,
+        "s2ur_stall_fresh_cy": (27, 29, 30), # UIADD3 / MOV R,UR / UMOV
+        "s2ur_wops_per_cy_sm": 0.500,
+        "s2ur_pj_dyn": 77.2,
+        "s2ur_pipe": "SM_UNIFORM_SYSREG",
+        "s2ur_serializes_with_s2r_uni": True,
+        "s2r_uni_and_lane_parallel": True,
+    },
+    "b300": {
+        "cs2ur_present": False,              # ABSENT from sm_103a ISA!
+        "cs2r_32_wops_per_cy_sm": 2.000,     # Shared INT32 ALU pipe (IADD3)
+        "cs2r_64_wops_per_cy_sm": 2.000,     # ZERO 2-reg writeback throughput tax!
+        "cs2r_32_lat_cy": 4,
+        "cs2r_64_lat_lo_cy": 6,              # Symmetric lo=6, hi=6 (S=5 STALE on BOTH halves!)
+        "cs2r_64_lat_hi_cy": 6,
+        "s2r_uni_lat_cy": 25.0,
+        "s2r_pool_sz_lat_cy": 28.0,
+        "s2r_uni_stall_fresh_cy": 22,
+        "s2r_uni_wops_per_cy_sm": 0.500,
+        "s2r_uni_pipe": "SM_UNIFORM_SYSREG",
+        "s2r_lane_lat_cy": 32.0,             # +7.0c SLOWER than uniform; hard-caps at 0.500/SM MIO/LSU!
+        "s2r_lane_stall_fresh_cy": 23,
+        "s2r_lane_wops_per_cy_sm": 0.500,
+        "s2r_lane_pipe": "SM_MIO_LSU",
+        "s2r_lane_serializes_with_lds": True,
+        "s2ur_uiadd3_lat_cy": 34.0,
+        "s2ur_vec_lat_cy": 35.0,
+        "s2ur_lat_cy": 35.0,
+        "s2ur_stall_fresh_cy": (25, 27),
+        "s2ur_wops_per_cy_sm": 0.500,
+        "s2ur_pipe": "SM_UNIFORM_SYSREG",
+        "s2ur_serializes_with_s2r_uni": True,
+        "s2r_uni_and_lane_parallel": True,
+    },
+}
+
+# RD13 Certified Named Barrier Fabric & Discrete 4-Warp SMSP Staircase (`ceil(W/4)`)
+BARRIER_PHYSICS: dict[str, dict[str, Any]] = {
+    "sm120": {
+        "controller_arrivals_per_cy_sm": 0.50,
+        "num_barriers": 16,
+        "bar_sync_base_cy": 12.16,
+        "bar_sync_per_warp_cy": 2.00,
+        "membar_cta_tax_cy": 6.00,
+        "bar_sync_w32_nj_tot": 25.4,
+        "bar_sync_w32_nj_dyn": 4.52,
+        "mbar_wrp_w32_nj_tot": 146.0,
+        "mbar_wrp_w32_nj_dyn": 52.4,
+        "bar_vs_mbar_pj_tot_win_x": (3.61, 5.75),
+        "bar_vs_mbar_pj_dyn_win_x": (4.97, 11.57),
+        "bar_clock_gate_below_nop_w": -24.6,
+        "bar_red_popc_w32_nj_tot": 61.2,
+        "bar_red_popc_w32_nj_dyn": 16.7,
+        "bar_red_popc_vs_sw_pj_dyn_win_x": (4.86, 5.33),
+        "bar_red_popc_vs_sw_pj_tot_win_x": (2.24, 2.49),
+        "bar_red_popc_staircase_warps": 4,
+        "bar_red_popc_tier_jumps_cy": {5: 9.13, 9: 16.22},
+        "mbar_test_wait_w32_livelock_cy": 5038.0,
+        "nanosleep_syncs_penalty_w": 25.1,
+    },
+    "b300": {
+        "controller_arrivals_per_cy_sm": 0.50,
+        "num_barriers": 16,
+        "bar_sync_imm_base_cy": 12.66,
+        "bar_sync_reg_base_cy": 24.70,
+        "bar_sync_reg_tax_cy": 12.00,
+        "bar_sync_per_warp_cy": 2.00,
+        "k16_scaling_x": 17.4,
+        "k16_popc_scaling_x": 13.6,
+        "bar_sync_pj_tot": 7088.0,
+        "mbar_pj_tot": 28312.0,
+        "bar_vs_mbar_pj_tot_win_x": 3.99,
+        "bar_clock_gate_below_nanosleep0_w": -25.9,
+        "bar_red_popc_vs_mbar_pj_tot_pct": -23.4,
+        "bar_red_popc_vs_vote_sts_pj_tot_pct": -13.4,
+        "bar_red_popc_vs_vote_sts_power_w": -107.6,
+        "bar_red_popc_staircase_warps": 4,
+        "bar_red_popc_tier_jumps_cy": {5: 9.31, 9: 14.81, 13: 10.98, 17: 12.30, 25: 11.26},
+        "bar_arrive_imm_tier_jumps_cy": {5: 4.75, 9: 5.11},
+        "bar_arrive_large_w_base_cy": 4.5,
+    },
+}
+
+# RD13 Certified USETMAXREG Tile-Table Allocator & Ungated Spin Power Leak
+USETMAXREG_PHYSICS: dict[str, dict[str, Any]] = {
+    "sm120": {
+        "granule_regs": 8,
+        "external_fragmentation": False,
+        "dec_net_cy": 60.0,
+        "inc_base_cy": 37.0,
+        "inc_step_regs": 32,
+        "fail_try_alloc_resolve_cy": 14.0,   # ~13.5-14c (NO 64.4c backoff!)
+        "spin_loop_period_cy": (31.0, 35.0),
+        "ungated_spin_leak_sleep_w": 44.07,
+        "ungated_spin_leak_sleep_mw_per_wg": 234.4,
+        "ungated_spin_leak_ffma_w": 32.48,
+        "ungated_spin_leak_ffma_mw_per_wg": 172.8,
+        "ungated_spin_ffma_slowdown_pct": 3.02,
+        "three_wg_ctapool_cap": 504,
+    },
+    "b300": {
+        "granule_regs": 8,
+        "external_fragmentation": False,
+        "dec_net_cy": 53.0,
+        "inc_base_cy": 22.0,                 # 0.00c residual through N=256 (NO +17c jump!)
+        "inc_step_regs": 32,
+        "fail_try_alloc_resolve_cy": 12.5,   # ~12-13c (NO 45c backoff!)
+        "ungated_spin_leak_1cta_w": 21.12,
+        "ungated_spin_leak_1cta_mw_per_wg": 142.7,
+        "ungated_spin_leak_2cta_w": 29.63,
+        "ungated_spin_leak_ffma_w": 13.76,
+        "three_wg_ctapool_cap": 504,
+    },
+}
+
+# RD13 Certified Advanced TMA Queue, 4x B300 G2S Port, im2col, OOB & 7-Swizzle Physics
+TMA_ADVANCED_PHYSICS: dict[str, dict[str, Any]] = {
+    "sm120": {
+        "syncs_arrive_trans64_slots": 0,
+        "queue_physical_entries": 14,
+        "queue_active_entries": 8,
+        "queue_fifo_entries": 6,
+        "issue_skid_latch": 1,
+        "tma2d_unrolled_slots": 15,
+        "tma2d_loop_slots": 14,
+        "gather4_slot_drop_min_row_bytes": 256,
+        "rank3d_plus_slot_drop": 1,
+        "g2s_port_b_per_cy_sm": 31.8,
+        "s2g_port_b_per_cy_sm": 31.8,
+        "g2s_to_s2g_ratio": 1.0,
+        "im2col_cy_per_pixel": 1.000,
+        "im2col_min_channels_bytes": 64,
+        "hardware_swizzle_cost_pct": 0.0,
+        "smem_min_align_bytes": 128,
+        "mbar_expect_tx_max_single_bytes": (1 << 20) - 1,
+        "mbar_expect_tx_max_cum_bytes": 1 << 20,
+        "scatter4_live": True,
+        "utmapf_gather4_live": True,
+        "w128_live": False,
+        "scatter4_32b_l2_gbs": 4496.8,
+        "gather4_128b_l2_gbs": 5668.4,
+        "gather4_32b_cold_gbs": 482.77,
+        "oob_100_cold_gbs": 5624.5,
+        "oob_75_cold_2gib_gbs": 4170.5,
+    },
+    "b300": {
+        "syncs_arrive_trans64_slots": 0,
+        "tma2d_queue_slots": 128,
+        "gather4_queue_slots": (120, 122),   # 480-488 concurrent irregular rows/SM
+        "g2s_port_b_per_cy_sm": 125.9,       # 4x SM120 (4:1 G2S:S2G), 1 row/cy * min(box_w, 128 B)!
+        "s2g_port_b_per_cy_sm": 31.9,
+        "g2s_to_s2g_ratio": 4.0,
+        "im2col_cy_per_pixel": 1.000,
+        "im2col_min_channels_bytes": 64,
+        "optimal_box_width_bytes": 128,
+        "hardware_swizzle_cost_pct": 0.0,
+        "smem_min_align_bytes": 128,
+        "mbar_expect_tx_max_single_bytes": (1 << 20) - 1,
+        "mbar_expect_tx_max_cum_bytes": 1 << 20,
+        "scatter4_live": True,
+        "utmapf_gather4_live": True,
+        "w128_live": True,
+        "w128_l2_gbs": 18940.6,
+        "w128_l2_pj_b": 39.74,
+        "w128_hbm3e_gbs": 7224.9,
+        "w128_hbm3e_pj_b": 148.30,
+        "gather4_128b_l2_batched_gbs": 15503.3,
+        "gather4_128b_l2_batched_pj_b": 45.57,
+        "scatter4_32b_l2_batched_gbs": 5308.1,
+        "scatter4_128b_l2_gbs": 8287.8,
+        "scatter4_512b_hbm3e_gbs": 6281.6,
+        "oob_100_c128_gbs": 23904.7,
+        "oob_100_c128_pj_b": 24.44,
+        "oob_100_c64_gbs": 14080.0,
+        "oob_75_c64_cold_4gib_gbs": 15877.5,
+    },
+}
+
+TMA_SWIZZLE_MODES: dict[str, dict[str, Any]] = {
+    "SWZ_NONE":         {"enum": 0, "w2": 0x00000010, "g2s_legal": True,  "s2g_legal": True,  "min_align_bytes": 128,  "swz_cost_pct": 0.0},
+    "SWZ_32B":          {"enum": 1, "w2": 0x00002010, "g2s_legal": True,  "s2g_legal": True,  "min_align_bytes": 256,  "swz_cost_pct": 0.0},
+    "SWZ_64B":          {"enum": 2, "w2": 0x00004010, "g2s_legal": True,  "s2g_legal": True,  "min_align_bytes": 512,  "swz_cost_pct": 0.0},
+    "SWZ_128B":         {"enum": 3, "w2": 0x00006010, "g2s_legal": True,  "s2g_legal": True,  "min_align_bytes": 1024, "swz_cost_pct": 0.0},
+    "ATOM_32B":         {"enum": 4, "w2": 0x00086010, "g2s_legal": True,  "s2g_legal": True,  "min_align_bytes": 512,  "swz_cost_pct": 0.0},
+    "ATOM_32B_FLIP_8B": {"enum": 5, "w2": 0x00106010, "g2s_legal": True,  "s2g_legal": False, "min_align_bytes": 512,  "swz_cost_pct": 0.0},
+    "ATOM_64B":         {"enum": 6, "w2": 0x00186010, "g2s_legal": False, "s2g_legal": True,  "min_align_bytes": 256,  "swz_cost_pct": 0.0},
+}
+
+# RD13 Front II Certified Real B300 tcgen05 & LDG.E.LTC64B Production Payoffs
+B300_TCGEN05_PRODUCTION_PAYOFFS: dict[str, dict[str, Any]] = {
+    "relinquish_alloc_permit": {
+        "bf16_tdp_tflops": 617.4,
+        "fp8_tdp_tflops_sustained": 1028.5,
+        "fp8_tdp_tflops_burst": 1057.4,
+        "lean_baseline_gain_pct": (32.0, 47.6),
+        "full_baseline_gain_pct": (32.3, 88.7),
+        "lean_pj_flop_pct": (-2.76, -25.71),
+        "ctas_per_sm_128col": 4,
+        "ctas_per_sm_256col": 2,
+    },
+    "bit17_cross_half_epilogue": {
+        "partition_bit": 17,
+        "partition_bytes": 131072,
+        "ww_pure_gain_pct": 47.93,
+        "ww_pure_pj_b_pct": -14.99,
+        "ww_stsm_x2_combo_gain_pct": 65.15,
+        "ww_stsm_x2_combo_pj_b_pct": -21.00,
+        "rr_gain_pct": 56.30,
+        "rr_pj_b_pct": -28.26,
+        "ldtm32_sts64_combo_gain_pct": 80.51,
+        "ldtm32_sts64_combo_pj_b_pct": -38.19,
+        "solo_stsm_x2_gain_pct": 17.79,
+        "solo_stsm_x2_b_cy": 127.79,
+        "solo_stsm_x2_min_warps_per_smsp": 2,
+        "solo_sts64_8b_gain_pct": 9.67,
+        "solo_sts64_16b_trap_b_cy": 63.08,
+    },
+    "ldg_ltc64b_cold_hbm3e": {
+        "pagedkv_open_row_gain_pct": 49.73,
+        "pagedkv_open_row_pj_b_pct": -29.20,
+        "fp8_moe_open_row_gain_pct": 45.30,
+        "fp8_moe_open_row_pj_b_pct": -27.41,
+        "cross_row_pagedkv_power_save_w": -137.4,
+        "cross_row_pagedkv_pj_b_pct": -14.22,
+        "cross_row_fp8_moe_power_save_w": -142.6,
+        "cross_row_fp8_moe_pj_b_pct": -13.74,
+        "ltc128b_is_null": True,
+    },
 }
 
 # Exact hardware MUFU.EX2 early-out comparator on BOTH SM120 & B300 (RedTeam-P #5)
@@ -285,10 +850,11 @@ B300_MAX_SMEM_PER_SM = 228 * 1024
 
 _UDP_64B_SRC_PAIR_OPS = frozenset({"UMOV", "USEL", "UIADD3", "UISETP", "UIMNMX"})
 _NO_DEST_OPS = frozenset({
-    "STG", "STS", "ST", "STL", "STSM", "STTM", "RED", "REDG", "LDGSTS",
+    "STG", "STS", "ST", "STL", "STSM", "STTM", "STAS", "UMEMSETS", "RED", "REDG", "LDGSTS",
     "BRA", "BRX", "BRXU", "JMP", "CALL", "RET", "EXIT", "NOP", "BAR",
     "BSSY", "BSYNC", "WARPSYNC", "DEPBAR", "MEMBAR", "ERRBAR", "FENCE",
     "NANOSLEEP", "SETMAXREG", "USETMAXREG", "UTMALDG", "UTMASTG", "UTMAPF",
+    "UBLKCP", "UBLKPF", "UBLKRED", "UTCCP", "UTCSHIFT", "UTCBAR", "UCGABAR_ARV", "UCGABAR_WAIT",
     "ISETP", "FSETP", "DSETP", "HSETP2", "UISETP", "UFSETP", "PLOP3", "UPLOP3",
 })
 _RAW_HEX_RE = re.compile(r"^__raw__0x([0-9a-fA-F]{32})$", re.IGNORECASE)
@@ -586,6 +1152,112 @@ def urf_quad_cost(ins: Any) -> tuple[int, int]:
     return (max(1, q128), max(1, p64))
 
 
+def urf_quad_issue_cycles(ins: Any, *, arch: str = "sm120") -> int:
+    """Exact RD10 128-bit Aligned-Quad URF issue cycles: ``T_SM120 = max(1, #q)``, ``T_B300 = max(2, #q)``, ``UMOV = 1c``."""
+    if isinstance(ins, SassInsn):
+        ins = _to_phys_view(ins)
+    q128, _p64 = urf_quad_cost(ins)
+    akey = _norm_arch_key(arch)
+    if ins.base_op.upper() == "UMOV":
+        return 1
+    if akey == "b300":
+        return max(2, q128)
+    return max(1, q128)
+
+
+def smem_bank_pj_dyn_per_byte(op: str, k_banks: float, *, arch: str = "sm120") -> float:
+    """RD12 active SRAM bank clock-gating linear model (pJ_dyn/B) for ``LDS.32`` & ``LDS.128``."""
+    akey = _norm_arch_key(arch)
+    tbl = SMEM_BANK_CLOCK_GATING[akey]
+    op_u = op.upper()
+    k = max(1.0, float(k_banks))
+    if "128" in op_u:
+        a, b = tbl["lds128_linear_pj_b"]
+        return a + b * k
+    a, b = tbl["lds32_linear_pj_b"]
+    return a + b * k
+
+
+def match_any_latency_cycles(unique_vals: int, *, arch: str = "sm120", is_u64: bool = False) -> float:
+    """RD10 closed-form ``MATCH.ANY(U)`` latency (cycles) for ``U in 1..32`` unique values/warp."""
+    akey = _norm_arch_key(arch)
+    u = max(1, min(32, int(unique_vals)))
+    base = 27.38 if akey == "b300" else 17.75
+    slope = 13.0 if is_u64 else 11.0
+    return base + slope * u
+
+
+_PER_LANE_SR_RE = re.compile(
+    r"\b(?:SR_TID(?:\.[XYZ])?|SR_LANEID|SR_VIRTID|SR_LANEMASK_(?:EQ|LE|LT|GE|GT))\b",
+    re.IGNORECASE,
+)
+
+
+def bar_sync_latency_cycles(warps: int, *, arch: str = "sm120", reg_count: bool = False) -> float:
+    """RD13 closed-form `BAR.SYNC(W)` latency: `12.16 + 2*W` (SM120) / `12.66 + 2*W` imm (`24.7 + 2*W` reg, B300)."""
+    akey = _norm_arch_key(arch)
+    w = max(1, int(warps))
+    if akey == "b300":
+        base = 24.70 if reg_count else 12.66
+    else:
+        base = 12.16
+    return base + 2.0 * float(w)
+
+
+def bar_red_popc_staircase_tier(warps: int) -> int:
+    """Discrete 4-warp SMSP-occupancy staircase tier `ceil(W/4)` for `BAR.RED.POPC` (RD13 JJ-6, II-10)."""
+    return (max(1, int(warps)) + 3) // 4
+
+
+def bar_red_popc_latency_cycles(warps: int, *, arch: str = "sm120") -> float:
+    """RD13 piecewise `BAR.RED.POPC(W)` latency with exact discrete 4-warp SMSP staircase jumps."""
+    akey = _norm_arch_key(arch)
+    w = max(1, min(32, int(warps)))
+    # Base measured at W=4: 46.73c (SM120), 45.60c (B300); +2.0c/W inside each 4-warp tier + discrete tier jumps
+    base_0 = 37.60 if akey == "b300" else 38.73
+    jumps = BARRIER_PHYSICS[akey]["bar_red_popc_tier_jumps_cy"]
+    extra = sum(float(j) for thresh, j in jumps.items() if w >= int(thresh))
+    return base_0 + 2.0 * float(w) + extra
+
+
+def usetmaxreg_round_granule(regs: int) -> int:
+    """RD13 exact 8-register hardware granule on BOTH `DEALLOC` and non-mult-8 `TRY_ALLOC`."""
+    return ((max(1, int(regs)) + 7) // 8) * 8
+
+
+def usetmaxreg_inc_latency_cycles(delta_regs: int, *, arch: str = "sm120") -> float:
+    """RD13 exact `USETMAXREG.TRY_ALLOC` net latency: `37 + ceil(Delta/32)` (SM120) / `22 + ceil(Delta/32)` (B300)."""
+    akey = _norm_arch_key(arch)
+    base = 22.0 if akey == "b300" else 37.0
+    d = max(0, int(delta_regs))
+    return base + (0.0 if d == 0 else float((d + 31) // 32))
+
+
+def usetmaxreg_dec_latency_cycles(*, arch: str = "sm120") -> float:
+    """RD13 constant `USETMAXREG.DEALLOC` net latency: `60.0c` (SM120) / `53.0c` (B300)."""
+    return 53.0 if _norm_arch_key(arch) == "b300" else 60.0
+
+
+def tma_g2s_port_b_per_cy(box_width_bytes: int, *, arch: str = "sm120") -> float:
+    """RD13 unified 1-SM TMA G2S port ceiling: `1 row/cy * min(box_w, 128 B)` (B300, 125.9 B/cy) vs `min(box_w, 32 B)` (SM120, 31.8 B/cy)."""
+    akey = _norm_arch_key(arch)
+    bw = max(1, int(box_width_bytes))
+    if akey == "b300":
+        return float(min(bw, 128)) * (125.9 / 128.0)
+    return float(min(bw, 32)) * (31.8 / 32.0)
+
+
+def max_active_clusters(cluster_size: int, ctas_per_sm: int = 1, *, arch: str = "sm120") -> int:
+    """Exact RD10 closed-form cluster capacity ``sum_{N_g >= C} floor(B * N_g / C)`` across SM120 / B300 domains."""
+    akey = _norm_arch_key(arch)
+    c = max(1, int(cluster_size))
+    b = max(1, int(ctas_per_sm))
+    if akey == "sm120":
+        b = min(b, int(CLUSTER_DOMAINS["sm120"]["cluster_ctas_per_sm_cap"]))
+    domains = CLUSTER_DOMAINS[akey]["domains"]
+    return sum((b * ng) // c for ng in domains if ng >= c)
+
+
 def estimate_insn_pj_dyn(
     ins: Any,
     *,
@@ -597,7 +1269,7 @@ def estimate_insn_pj_dyn(
     active_lane_frac: float = 1.0,
     has_enl2_desc: bool = False,
 ) -> float:
-    """RD8-calibrated sub-instruction dynamic energy (pJ/warp-op, BWM #028 V3)."""
+    """RD8-RD12 calibrated sub-instruction dynamic energy (pJ/warp-op, standardized at delta_XOR=0.50)."""
     if isinstance(ins, SassInsn):
         ins = _to_phys_view(ins)
     akey = _norm_arch_key(arch)
@@ -606,11 +1278,53 @@ def estimate_insn_pj_dyn(
     b = ins.base_op.upper()
     up = ins.opcode_full.upper()
 
-    if b in PIPE_UDP:
-        e = float(tbl["LDCU"] if b == "LDCU" else tbl["UDP"])
-    elif b in ("LDS", "STS", "LDSM"):
+    if b == "CS2UR":
+        if akey == "sm120":
+            e = float(tbl["CS2UR_32" if ".32" in up else "CS2UR_64"])
+        else:
+            e = float(tbl["UDP"])
+    elif b == "CS2R":
+        e = float(tbl["CS2R_32" if ".32" in up else "CS2R_64"])
+    elif b == "S2UR":
+        e = float(tbl["S2UR"])
+    elif b == "S2R":
+        ops_u = ins.operands_text.upper()
+        if _PER_LANE_SR_RE.search(ops_u):
+            if akey == "sm120":
+                e = float(tbl["S2R_TIDX" if "SR_TID" in ops_u else "S2R_LANEID"])
+            else:
+                e = float(tbl["S2R_LANE"])
+        else:
+            e = float(tbl["S2R_UNI"])
+    elif b == "BAR":
+        e = float(tbl["BAR_RED_POPC"] if ".POPC" in up else tbl["BAR_SYNC"])
+    elif b == "SYNCS":
+        e = float(tbl["MBAR"])
+    elif b in PIPE_UDP:
+        if b in tbl:
+            e = float(tbl[b])
+        else:
+            e = float(tbl["LDCU"] if b == "LDCU" else tbl["UDP"])
+    elif b in ("LDS", "STS", "LDSM", "STSM"):
+        base_k = "STS" if b == "STSM" else b
         w = 128 if (".128" in up or ".4" in up or ".X4" in up) else (64 if (".64" in up or ".2" in up or ".X2" in up) else 32)
-        e = float(tbl[b]) * WIDTH_MULT[(akey, b)][w]
+        e = float(tbl[base_k]) * WIDTH_MULT[(akey, base_k)][w]
+    elif b in ("LDL", "STL"):
+        w = 128 if ".128" in up else (64 if ".64" in up else 32)
+        w_scale = 1.0 if w == 128 else (0.52 if w == 64 else 0.30)
+        e = float(tbl[b]) * w_scale
+    elif b == "ATOMS":
+        if ".POPC" in up:
+            e = float(tbl["ATOMS_POPC"])
+        elif ".CAST" in up and ".SPIN" in up:
+            e = float(tbl["ATOMS_CAST_SPIN"])
+        else:
+            e = float(tbl["ATOMS"])
+    elif b == "BRA":
+        if akey == "b300" and ins.stall < 4:
+            e = float(phy["bra_tk_s01_pj"])
+        else:
+            e = float(tbl["BRA"])
     elif b in ("LDG", "STG"):
         w = 256 if ".256" in up else (128 if ".128" in up else (64 if ".64" in up else 32))
         eff_miss = max(0.0, min(1.0, dram_miss_rate))
@@ -645,6 +1359,15 @@ def estimate_insn_pj_dyn(
             e = float(B300_PJ_DYN_WARP["UTCHMMA_BF16"]) / 4.0
     else:
         e = float(tbl.get(b, 200.0))
+        if b == "MUFU" and akey == "b300" and ".EX2" in up and ("BF16X2" in up or "F16X2" in up):
+            # RD11 CC-B300-2c: B300 MUFU.EX2.BF16x2 cuts pJ_dyn/elem by -40.5%..-55.5%
+            e *= 0.595
+        elif b == "FFMA2" and akey == "b300":
+            # RD11 CC-B300-3a: FFMA2_UR (-22.9%) vs 0%-.reuse 6-read-port wall (+54.5%)
+            if ins.src_uregs:
+                e *= 0.771
+            elif len(ins.src_regs) >= 3 and not any(ru for _, ru in ins.src_regs[:3]):
+                e *= 1.545
         if b == "LDC" and ".64" in up:
             e *= 1.32 if akey == "sm120" else 1.14
         elif b == "IMAD" and ".WIDE" in up:
@@ -673,14 +1396,17 @@ def estimate_insn_pj_dyn(
 
 
 def _estimate_rf_bank_model(insns: list[_PhysInsnView]) -> dict[str, float]:
-    """Simulate Blackwell's 2-bank (R%2) scalar RF + 6-entry RFC + 1-insn opposite-bank lookahead."""
+    """Simulate Blackwell's 2-bank (R%2) scalar RF + 6-entry (Slot, Bank) RFC + RD11 exact 1.5c alternating law."""
     rfc: dict[tuple[int, int], int] = {}
     extra_bank_cycles = 0.0
     imad_wide_same_parity = 0
     reuse_hits = 0
     reuse_marks = 0
     rfc_flushes = 0
+    rfc_live_flushes = 0
     prev_heavy_bank: int | None = None
+    prev_extra_added: float = 0.0
+    in_alt_run: bool = False
     opp_bank_overlaps = 0
     bank_run_len = 0
     max_bank_run = 0
@@ -690,6 +1416,8 @@ def _estimate_rf_bank_model(insns: list[_PhysInsnView]) -> dict[str, float]:
         if ins.label is not None or ins.base_op in PIPE_CTRL:
             rfc.clear()
             prev_heavy_bank = None
+            prev_extra_added = 0.0
+            in_alt_run = False
             bank_run_len = 0
 
         bank_reads = [0, 0]
@@ -727,21 +1455,34 @@ def _estimate_rf_bank_model(insns: list[_PhysInsnView]) -> dict[str, float]:
         if max_b > 1:
             extra = float(max_b - 1)
             if prev_heavy_bank is not None and heavy_bank is not None and heavy_bank != prev_heavy_bank:
-                extra = max(0.0, extra - 1.35)
+                # RD11 BB-SM120/B300 exact pairwise alternating law:
+                # (EEO)+(OOE) and (EEE)+(OOO) both average 1.50c/op (extra = 0.50c/op)!
+                if not in_alt_run and prev_extra_added > 0.5:
+                    extra_bank_cycles -= (prev_extra_added - 0.5)
+                extra = 0.5
+                in_alt_run = True
                 opp_bank_overlaps += 1
                 bank_run_len = 1
             elif heavy_bank is not None and heavy_bank == prev_heavy_bank:
+                in_alt_run = False
                 bank_run_len += 1
                 max_bank_run = max(max_bank_run, bank_run_len)
             else:
+                in_alt_run = False
                 bank_run_len = 1
             extra_bank_cycles += extra
+            prev_extra_added = extra
         else:
+            in_alt_run = False
+            prev_extra_added = 0.0
             bank_run_len = 0
 
         prev_heavy_bank = heavy_bank
 
         if not ins.yield_flag:
+            # RD11 BB-SM120/B300: yield (bit 109=0) flushes (Slot, Bank) RFC unconditionally across S01..S05!
+            if rfc:
+                rfc_live_flushes += 1
             rfc.clear()
             rfc_flushes += 1
 
@@ -757,6 +1498,7 @@ def _estimate_rf_bank_model(insns: list[_PhysInsnView]) -> dict[str, float]:
         "t_reuse_hits": float(reuse_hits),
         "t_reuse_hit_rate": reuse_hits / max(1, reuse_marks),
         "t_rfc_flushes_y0": float(rfc_flushes),
+        "t_rfc_live_flushes_y0": float(rfc_live_flushes),
     }
 
 
@@ -855,8 +1597,19 @@ def compute_blackwell_occupancy(
     shared_bytes: int = 0,
     *,
     arch: str = "sm120",
+    cluster_size: int = 1,
+    has_cluster_attr: bool = False,
+    tmem_cols: int = 0,
+    relinquishes_tmem_permit: bool = False,
 ) -> tuple[int, int, float]:
-    """Compute exact SM120 (48w, 100 KiB) or B300 sm_103a (64w, 228 KiB) occupancy."""
+    """Compute exact SM120 (48w, 100 KiB) or B300 sm_103a (64w, 228 KiB) occupancy.
+
+    Incorporates certified RD10 cluster & TMEM laws:
+    - SM120 (``X-SM120-1B``): setting ``clusterDim`` (even ``(1,1,1)``) caps residency at **2 CTAs/SM**.
+    - B300 (``X-B300-X3``): ``tcgen05`` kernels holding ``tmem_cols > 0`` without
+      ``relinquish_alloc_permit`` cap at **1 CTA/SM**; calling ``tcgen05.relinquish_alloc_permit``
+      unlocks ``floor(512 / tmem_cols)`` up to **16 CTAs/SM** (non-cluster) or **8 CTAs/SM** (clustered).
+    """
     akey = _norm_arch_key(arch)
     max_warps = B300_MAX_WARPS_PER_SM if akey == "b300" else SM120_MAX_WARPS_PER_SM
     max_smem = B300_MAX_SMEM_PER_SM if akey == "b300" else SM120_MAX_SMEM_PER_SM
@@ -866,6 +1619,22 @@ def compute_blackwell_occupancy(
     max_ctas_regs = SM120_MAX_REGS_PER_SM // (rc_g * 32 * w)
     max_ctas_smem = (max_smem // int(shared_bytes)) if int(shared_bytes) > 0 else SM120_MAX_CTAS_PER_SM
     ctas = max(1, min(SM120_MAX_CTAS_PER_SM, max_ctas_warps, max_ctas_regs, max_ctas_smem))
+
+    is_clustered = bool(has_cluster_attr) or int(cluster_size) > 1
+    if akey == "sm120" and is_clustered:
+        ctas = min(ctas, int(CLUSTER_DOMAINS["sm120"]["cluster_ctas_per_sm_cap"]))
+    elif akey == "b300" and int(tmem_cols) > 0:
+        if relinquishes_tmem_permit:
+            cap_tmem = (
+                int(CLUSTER_DOMAINS["b300"]["relinquish_cluster_max_ctas"])
+                if is_clustered
+                else int(CLUSTER_DOMAINS["b300"]["relinquish_non_cluster_max_ctas"])
+            )
+            tmem_limit = max(1, min(cap_tmem, int(CLUSTER_DOMAINS["b300"]["tmem_cols_per_sm"]) // int(tmem_cols)))
+            ctas = min(ctas, tmem_limit)
+        else:
+            ctas = 1
+
     active_warps = ctas * w
     return ctas, active_warps, active_warps / float(max_warps)
 
@@ -1040,6 +1809,20 @@ def extract_features(
     ldtm_16x256b_excess_cy = 0.0
     mufu_ex2_bf16x2_count = 0
     nonftz_ex2_wrapper_count = 0
+    stl_count = 0
+    ldl_count = 0
+    b300_bra_lt4_count = 0
+    s2r_uni_count = 0
+    s2r_lane_count = 0
+    s2ur_count = 0
+    cs2r_count = 0
+    cs2ur_count = 0
+    usetmaxreg_try_alloc_count = 0
+    bar_red_popc_count = 0
+    tma_gather4_count = 0
+    tma_scatter4_count = 0
+    tma_w128_count = 0
+    relinquish_alloc_permit_count = 0
 
     for b_idx, ins in enumerate(body):
         p = classify_pipe(ins.base_op)
@@ -1194,10 +1977,44 @@ def extract_features(
             if ".EF" in up or ".CS" in up or any(f"desc[UR{u}]" in ins.operands_text for u in ef_desc_urs):
                 stg_ef_count += 1
 
+        if ins.base_op == "STL":
+            stl_count += 1
+        elif ins.base_op == "LDL":
+            ldl_count += 1
+        elif ins.base_op == "BRA" and akey == "b300" and st < 4:
+            b300_bra_lt4_count += 1
+        elif ins.base_op == "S2R":
+            if _PER_LANE_SR_RE.search(ins.operands_text):
+                s2r_lane_count += 1
+            else:
+                s2r_uni_count += 1
+        elif ins.base_op == "S2UR":
+            s2ur_count += 1
+        elif ins.base_op == "CS2R":
+            cs2r_count += 1
+        elif ins.base_op == "CS2UR":
+            cs2ur_count += 1
+        elif ins.base_op in ("USETMAXREG", "SETMAXREG") and (".TRY_ALLOC" in up_full or ".INC" in up_full):
+            usetmaxreg_try_alloc_count += 1
+        elif ins.base_op == "BAR" and ".POPC" in up_full:
+            bar_red_popc_count += 1
+        elif ins.base_op == "UTMALDG":
+            if ".GATHER4" in up_full:
+                tma_gather4_count += 1
+            if ".W128" in up_full:
+                tma_w128_count += 1
+        elif ins.base_op == "UTMASTG" and ".SCATTER4" in up_full:
+            tma_scatter4_count += 1
+        elif ins.base_op == "UVIRTCOUNT":
+            relinquish_alloc_permit_count += 1
+
         if p == "UDP":
             udp_count += 1
             q128, p64 = urf_quad_cost(ins)
-            urf_quad_excess_cy += max(0, q128 - 1)
+            # RD10 Exact 128-bit Aligned-Quad URF Law:
+            # SM120: T = max(1, #q); B300: T = 1 (UMOV) else max(2, #q)
+            eff_u = urf_quad_issue_cycles(ins, arch=arch)
+            urf_quad_excess_cy += max(0, eff_u - 1)
             urf_pair_excess_cy += max(0, p64 - 1)
 
         for port, (r, _) in enumerate(ins.src_regs[:3]):
@@ -1251,11 +2068,18 @@ def extract_features(
     rfc_count = sum(1 for h in rfc_all if h.get("insn_idx") in body_idxs) if use_loop_body else len(rfc_all)
     rd8_counts = count_rd8_p0_soundness_violations(kernel, canon_arch) if kernel.insns else {}
     rd8_err_count = sum(rd8_counts.values())
+    usetmaxreg_ungated_spin_count = int(rd8_counts.get("COM-025:usetmaxreg_ungated_spin_leak", 0))
+    usetmaxreg_spin_leak_w = (
+        float(USETMAXREG_PHYSICS[akey]["ungated_spin_leak_1cta_w" if akey == "b300" else "ungated_spin_leak_sleep_w"])
+        if usetmaxreg_ungated_spin_count > 0
+        else 0.0
+    )
 
     reuse_pj_saved = rf_feats["t_reuse_hits"] * float(phy["reuse_hit_save"])
     bank_conflict_pj = rf_feats["c_rf_extra_bank_cy"] * float(phy["bank_conflict_cy_pj"])
+    y0_rfc_flush_pj = rf_feats.get("t_rfc_live_flushes_y0", 0.0) * float(phy.get("yield_rfc_flush_pj", 98.5))
     tc_exp_delta = tc_pj * float(phy["setd_tc_intra_exp_frac"]) * ((d_stats.exp_toggle_rate - 0.35) / 0.35)
-    total_pj_dyn = max(1.0, total_pj_dyn - reuse_pj_saved + bank_conflict_pj + tc_exp_delta)
+    total_pj_dyn = max(1.0, total_pj_dyn - reuse_pj_saved + bank_conflict_pj + y0_rfc_flush_pj + tc_exp_delta)
 
     n_bars_all = sum(1 for x in all_insns if x.base_op == "BAR")
     n_loops = len(_extract_all_loop_bodies(all_insns)) if use_loop_body else 1
@@ -1264,6 +2088,8 @@ def extract_features(
 
     warp_tc_count = max(0, hmma_count - tcgen05_count)
     eff_stall_sum = max(float(stall_sum), 16.0 * warp_tc_count) if warp_tc_count >= 4 else float(stall_sum)
+    # RD10 STL L2 write-through wall: chip-wide 4.11 TB/s (SM120) / 8.71 TB/s (B300)
+    stl_wall_extra_cy = float(stl_count) * (6.0 if akey == "sm120" else 3.0)
     est_cycles = (
         eff_stall_sum
         + rf_feats["c_rf_extra_bank_cy"]
@@ -1271,8 +2097,9 @@ def extract_features(
         + 0.5 * same_pipe_serial
         + sts128_throttle_run_cy
         + ldtm_16x256b_excess_cy
+        + stl_wall_extra_cy
     )
-    naive_cycles = float(stall_sum) + urf_pair_excess_cy
+    naive_cycles = float(stall_sum) + urf_quad_excess_cy
 
     raw_rc = kernel.regcount
     if raw_rc is not None and int(raw_rc) > 0:
@@ -1323,6 +2150,21 @@ def extract_features(
         "c_mufu_ex2_bf16x2_count": float(mufu_ex2_bf16x2_count),
         "c_mufu_ex2_bf16x2_frac": mufu_ex2_bf16x2_count / n,
         "c_nonftz_ex2_wrapper_count": float(nonftz_ex2_wrapper_count),
+        "c_stl_count": float(stl_count),
+        "c_ldl_count": float(ldl_count),
+        "c_b300_bra_lt4_count": float(b300_bra_lt4_count),
+        "c_s2r_uni_count": float(s2r_uni_count),
+        "c_s2r_lane_count": float(s2r_lane_count),
+        "c_s2ur_count": float(s2ur_count),
+        "c_cs2r_count": float(cs2r_count),
+        "c_cs2ur_count": float(cs2ur_count),
+        "c_usetmaxreg_try_alloc_count": float(usetmaxreg_try_alloc_count),
+        "c_usetmaxreg_ungated_spin_count": float(usetmaxreg_ungated_spin_count),
+        "c_bar_red_popc_count": float(bar_red_popc_count),
+        "c_tma_gather4_count": float(tma_gather4_count),
+        "c_tma_scatter4_count": float(tma_scatter4_count),
+        "c_tma_w128_count": float(tma_w128_count),
+        "c_relinquish_alloc_permit_count": float(relinquish_alloc_permit_count),
         "c_pipe_class_a_frac": pipe_counts["CLASS_A"] / n,
         "c_pipe_class_s_frac": pipe_counts["CLASS_S"] / n,
         "c_pipe_port_b_frac": pipe_counts["PORT_B"] / n,
@@ -1372,6 +2214,7 @@ def extract_features(
         "t_bank_conflict_pj_k": bank_conflict_pj / 1000.0,
         "t_rfc_hazard_count": float(rfc_count),
         "t_rd8_hazard_count": float(rd8_err_count),
+        "t_usetmaxreg_spin_leak_w": float(usetmaxreg_spin_leak_w),
         # ---- Set D ----
         "d_b_xor_toggle_density": d_stats.b_xor_toggle_density,
         "d_b_hamming_mean": d_stats.b_hamming_mean,

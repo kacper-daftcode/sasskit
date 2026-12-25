@@ -1,7 +1,7 @@
 """Unified `sasskit` v2 command-line interface.
 
 Subcommands:
-- `audit`        : Static 38-rule silicon-law linter for `.sass`, `.cubin`, `.o`, `.so`, `.whl`, `.nvlop`.
+- `audit`        : Static 56-rule silicon-law linter for `.sass`, `.cubin`, `.o`, `.so`, `.whl`, `.nvlop`.
 - `rewrite`      : Deterministic SASS->SASS silicon-law passes with Gate 0 + Gate 1 atomic rollback.
 - `tune`         : Two-stage certified portfolio + M4.7 replay search (local GPU, NVL-os Zone B, or CPU-only).
 - `graph`        : Track G multi-kernel dispatch, CUDA Graph update, and PDL sequence planner.
@@ -1093,7 +1093,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. audit
     p_audit = sub.add_parser(
         "audit",
-        help="Static 38-rule silicon-law audit of .sass / .cubin / .o / .so / .whl / .nvlop",
+        help="Static 56-rule silicon-law audit of .sass / .cubin / .o / .so / .whl / .nvlop",
     )
     p_audit.add_argument("input", help="Path to .sass, .cubin, .o, .so, .whl, or .nvlop file")
     p_audit.add_argument(

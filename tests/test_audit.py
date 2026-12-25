@@ -800,7 +800,7 @@ L_sm:
     assert rep_bad.findings[0].metadata["hw_cy_per_ex2"] > 6.2
     assert len(rep_bad.findings[0].metadata["b2b_s6_indices"]) == 4
 
-    # Positive 2: MUFU.EX2.BF16x2 (-9.86% regression trap)
+    # Positive 2: MUFU.EX2.BF16x2 (RD11 CC-B300-2e: flipped to +11.12% FA Serial / -40.5..-55.5% pJ_dyn advisory!)
     bad_bf16 = """
 .entry bf16_softmax
     [B------:R-:W0:Y:S04] MUFU.EX2.BF16x2 R10, R4 ;
@@ -810,8 +810,10 @@ L_sm:
 """
     rep_bf16 = engine.audit_sass(bad_bf16, arch="sm_103a")
     assert len(rep_bf16.findings) == 1
+    assert rep_bf16.findings[0].severity == "info"
     assert rep_bf16.findings[0].metadata["kind"] == "mufu_ex2_bf16x2"
-    assert rep_bf16.findings[0].metadata["regression_pct"] == pytest.approx(-9.86)
+    assert rep_bf16.findings[0].metadata["fa_serial_gain_pct"] == pytest.approx(11.12)
+    assert rep_bf16.findings[0].metadata["pj_dyn_reduction_pct"] == pytest.approx(-40.5)
 
     # Golden FA4 CLEAN NEGATIVE: 1x FFMA2 (Y:S01 -> hw=2) : 2x MUFU.EX2 (Y:S04, Y:S04 -> hw=8)
     # repeated 13 times + 12-cy loop tail -> (13*10 + 12) / 26 = 142 / 26 = 5.4615 hw_cy/EX2!
@@ -1315,10 +1317,10 @@ def test_com_008_bar_defer_blocking_slip_past_positive_and_negative() -> None:
     assert rep_v.findings[0].metadata["timer_indices"] == [3, 4]
     assert rep_v.findings[0].metadata["bar_indices"] == [0]
 
-    # Positive 2: Uniform CS2UR immediately after BAR.SYNC.DEFER_BLOCKING on B300
+    # Positive 2: Uniform CS2UR immediately after BAR.SYNC.DEFER_BLOCKING (with legal S08 on B300)
     bad_cs2ur = """
 .entry bar_slip_uniform
-    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
+    [B------:R-:W-:-:S08] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
     [B------:R-:W-:-:S06] CS2UR UR6, SR_CLOCKLO ;
     [B------:R-:W-:-:S05] EXIT ;
 .endentry
@@ -1327,7 +1329,7 @@ def test_com_008_bar_defer_blocking_slip_past_positive_and_negative() -> None:
     assert len(rep_u.findings) == 1
     assert rep_u.findings[0].metadata["timer_indices"] == [1]
 
-    # Clean negatives: every verified mio_pipe / cbu_pipe fence stops slip-past (Note #017)
+    # Clean negatives: every verified mio_pipe / cbu_pipe fence stops slip-past (Note #017; B300 requires >= S08 per RD11!)
     for fence_insn in (
         "MEMBAR.SC.CTA",
         "WARPSYNC 0xffffffff",
@@ -1340,7 +1342,7 @@ def test_com_008_bar_defer_blocking_slip_past_positive_and_negative() -> None:
     ):
         clean_fenced = f"""
 .entry bar_safe
-    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
+    [B------:R-:W-:-:S08] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;
     [B------:R-:W-:-:S06] {fence_insn} ;
 L_after:
     [B------:R-:W-:-:S06] CS2R R2, SR_CLOCKLO ;
@@ -1532,12 +1534,14 @@ def test_s103_008_icache_32kb_positive_and_negative() -> None:
         "    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n"
     )
     rep2 = engine.audit_sass(ws_mega, arch="sm_103a")
-    assert len(rep2.findings) == 1
-    assert rep2.findings[0].metadata["scope"] == "kernel"
-    assert rep2.findings[0].severity == "high"
+    kernel_l1 = [f for f in rep2.findings if f.metadata.get("scope") == "kernel"]
+    assert len(kernel_l1) == 1
+    assert kernel_l1[0].severity == "high"
+    # RD11: Each 17.6 KiB loop also exceeds B300's 6 KiB L0 I$ boundary (and L_b at 0x60 crosses 128 B)
+    assert any(f.metadata.get("kind") == "l0_icache_spill" for f in rep2.findings)
 
-    # Clean negative: 1,500-insn loop (24,000 bytes <= 32,768 bytes)
-    body_ok = "\n".join("    [B------:R-:W-:Y:S01] FFMA R4, R4, R5, R6 ;" for _ in range(1498))
+    # Clean negative: 300-insn loop (4,800 bytes <= 5,888 B L0 I$ and <= 32,768 B L1 I$)
+    body_ok = "\n".join("    [B------:R-:W-:Y:S01] FFMA R4, R4, R5, R6 ;" for _ in range(298))
     small = (
         f".entry b300_small_loop\nL_top:\n{body_ok}\n"
         "    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;\n"
@@ -1545,6 +1549,19 @@ def test_s103_008_icache_32kb_positive_and_negative() -> None:
         "    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n"
     )
     assert engine.audit_sass(small, arch="sm_103a").findings == []
+
+    # L0 spill advisory (24,000 B: > 5,888 B L0 I$, still <= 32,768 B L1 I$)
+    body_mid = "\n".join("    [B------:R-:W-:Y:S01] FFMA R4, R4, R5, R6 ;" for _ in range(1498))
+    mid = (
+        f".entry b300_mid_loop\nL_top:\n{body_mid}\n"
+        "    [B------:R-:W-:-:S13] ISETP.NE.AND P0, PT, R2, RZ, PT ;\n"
+        "    [B------:R-:W-:-:S05] @P0 BRA L_top ;\n"
+        "    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n"
+    )
+    rep_mid = engine.audit_sass(mid, arch="sm_103a")
+    assert len(rep_mid.findings) == 1
+    assert rep_mid.findings[0].severity == "low"
+    assert rep_mid.findings[0].metadata["kind"] == "l0_icache_spill"
 
 
 # ---------------------------------------------------------------------------

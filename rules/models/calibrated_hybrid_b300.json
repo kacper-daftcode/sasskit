@@ -29,7 +29,7 @@
     "tc_hw_cadence_cy": 8.0,
     "tcgen05_cadence_cy": 64.0,
     "b300_ldg_na_bypass_penalty": 0.055,
-    "b300_mufu_bf16x2_penalty": 1.3,
+    "b300_mufu_bf16x2_penalty": -0.105,
     "tc_interlock_s02_alu_bonus": -0.02,
     "qmma_tdp_interlock_penalty": 0.056,
     "tc_mid_stall_s11_penalty": 0.008,
