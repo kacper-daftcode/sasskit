@@ -1,0 +1,33 @@
+# Preset profile: GLM-5.4 B300 (SM103a SXM6)
+# Preserves ptxas [B:R:W] scoreboards verbatim via keep_barriers = true.
+
+[profile]
+name = "glm54-sm103a"
+arch = "sm_103a"
+description = "GLM-5.4 B300 (SM103a) portfolio with Q_hw=14 STS.128->2xSTS.64 split, BRA>=S04 guard, L2::LTC64B shrink, 54-op SB striping, FFMA2 UR lift, and keep_barriers=true."
+
+[passes]
+enabled = [
+    "b300-stsm-x2-split",
+    "b300-bra-s04",
+    "l2-policy:ltc64b",
+    "sb-balance",
+    "b300-ffma2-ur",
+]
+
+[cubit_config]
+keep_barriers = true
+sync_classes = true
+sched2 = true
+sched2_lat = "sm103a"
+sched2_memstall = "table"
+sched2_lower = true
+flag_rule = "alu"
+dep_table = "sm103a"
+
+[certify]
+warmup_min_us = 250
+ab_reps = 15
+min_ab_wins = 13
+min_speedup_pct = 1.0
+power_mode = "both"

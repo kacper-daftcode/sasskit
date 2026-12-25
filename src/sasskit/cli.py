@@ -253,15 +253,23 @@ def _cmd_rewrite(args: argparse.Namespace) -> int:
     profile_arch: str | None = None
 
     if args.profile:
-        prof = load_profile(args.profile)
-        prof_passes = prof.get("passes", {}).get("enabled", [])
+        from sasskit.tune.portfolio import glm54_profile
+
+        try:
+            gp = glm54_profile(args.profile)
+            prof_passes = list(gp.passes)
+            p_arch: str | None = gp.arch
+        except KeyError:
+            prof = load_profile(args.profile)
+            prof_passes = prof.get("passes", {}).get("enabled", [])
+            raw_arch = prof.get("profile", {}).get("arch")
+            p_arch = str(raw_arch) if raw_arch else None
         for p in prof_passes:
             p_str = str(p).strip()
             if p_str and p_str not in pass_specs:
                 pass_specs.append(p_str)
-        p_arch = prof.get("profile", {}).get("arch")
         if p_arch:
-            profile_arch = str(p_arch)
+            profile_arch = p_arch
 
     if args.passes:
         for item in args.passes.split(","):

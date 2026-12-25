@@ -1447,6 +1447,40 @@ class RewritePipeline:
             kernel_name=target_kname,
         )
 
+    def run_profile(
+        self,
+        sass_text: str,
+        profile_name: str,
+        *,
+        phase: str | None = None,
+        arch: str = "auto",
+        kernel_name: str | None = None,
+        template_bytes: bytes | None = None,
+        config: dict[str, Any] | None = None,
+        plan: AuditPlan | None = None,
+        driver_abi: int = 13,
+    ) -> PipelineResult:
+        """Resolve a named GLM-5.4 profile (e.g. ``glm54-sm120-decode`` / ``glm54-sm103a``) and run its passes."""
+        from sasskit.tune.portfolio import glm54_profile
+
+        gp = glm54_profile(profile_name, phase=phase)
+        eff_arch = gp.arch if canonical_arch(arch) in ("auto", "unknown") else arch
+        eff_config = dict(gp.cubit_config)
+        if config:
+            eff_config.update(config)
+        if gp.keep_barriers:
+            eff_config["keep_barriers"] = True
+        return self.run(
+            sass_text,
+            gp.passes,
+            arch=eff_arch,
+            kernel_name=kernel_name,
+            template_bytes=template_bytes,
+            config=eff_config,
+            plan=plan,
+            driver_abi=driver_abi,
+        )
+
 
 # ---------------------------------------------------------------------------
 # Pass Registry & Parameterized Pass Spec Resolver
@@ -1454,6 +1488,41 @@ class RewritePipeline:
 
 PassFactory = Callable[[str | None, CubitBridge | None], RewritePass]
 PASS_REGISTRY: dict[str, PassFactory] = {}
+
+GLM54_PROFILE_PASSES: dict[str, tuple[str, ...]] = {
+    "glm54-sm120-decode": (
+        "sm120-port-balance",
+        "reuse-inject",
+        "sb-balance",
+        "sm120-shfl-ffma-y0",
+        "l2-policy:evict-first",
+        "fhfma-peephole",
+        "pc128-loop-align",
+    ),
+    "glm54-sm120-decode:cycle-0": (
+        "sm120-port-balance",
+        "reuse-inject",
+        "sb-balance",
+        "sm120-shfl-ffma-y0",
+        "l2-policy:evict-normal",
+        "fhfma-peephole",
+        "pc128-loop-align",
+    ),
+    "glm54-sm103a": (
+        "b300-stsm-x2-split",
+        "b300-bra-s04",
+        "l2-policy:ltc64b",
+        "sb-balance",
+        "b300-ffma2-ur",
+    ),
+}
+
+
+def glm54_profile_passes(name: str, *, phase: str | None = None) -> tuple[str, ...]:
+    """Return the ordered rewrite-pass specs for a named GLM-5.4 profile and optional decode phase."""
+    from sasskit.tune.portfolio import glm54_profile
+
+    return glm54_profile(name, phase=phase).passes
 
 
 def register_pass(name: str, factory: PassFactory) -> None:
@@ -1464,13 +1533,16 @@ def register_pass(name: str, factory: PassFactory) -> None:
 def _ensure_builtin_passes_registered() -> None:
     if PASS_REGISTRY:
         return
+    from sasskit.rewrite.b300_bra_s04 import B300BraS04Pass
     from sasskit.rewrite.b300_credux import B300CreduxPass
     from sasskit.rewrite.b300_ffma2_ur import B300Ffma2UrPass
+    from sasskit.rewrite.b300_stsm_x2_split import B300StsmX2SplitPass
     from sasskit.rewrite.bank_parity import BankParityPass
     from sasskit.rewrite.coexec_polite import CoexecPolitePass
     from sasskit.rewrite.fhfma_peephole import FhfmaPeepholePass
     from sasskit.rewrite.l2_policy import L2PolicyPass
     from sasskit.rewrite.ldcu_offload import LdcuOffloadPass
+    from sasskit.rewrite.pc128_loop_align import Pc128LoopAlignPass
     from sasskit.rewrite.pred_to_bra import PredToBraPass
     from sasskit.rewrite.reg_rescue import RegRescuePass
     from sasskit.rewrite.reuse_inject import ReuseInjectPass
@@ -1493,6 +1565,27 @@ def _ensure_builtin_passes_registered() -> None:
     register_pass("sm120-port-balance", lambda _arg, b: Sm120PortBalancePass(bridge=b))
     register_pass("b300-ffma2-ur", lambda _arg, b: B300Ffma2UrPass(bridge=b))
     register_pass("b300-credux", lambda _arg, b: B300CreduxPass(bridge=b))
+    register_pass(
+        "b300-stsm-x2-split",
+        lambda arg, b: B300StsmX2SplitPass(
+            q_hw=(int(arg) if (arg and arg.isdigit()) else 14),
+            bridge=b,
+        ),
+    )
+    register_pass(
+        "b300-bra-s04",
+        lambda arg, b: B300BraS04Pass(
+            target_stall=(int(arg) if (arg and arg.isdigit()) else 4),
+            bridge=b,
+        ),
+    )
+    register_pass(
+        "pc128-loop-align",
+        lambda arg, b: Pc128LoopAlignPass(
+            mode=(arg or "pad"),
+            bridge=b,
+        ),
+    )
     register_pass("reg-rescue", lambda _arg, b: RegRescuePass(bridge=b))
     register_pass("coexec-polite", lambda _arg, b: CoexecPolitePass(bridge=b))
     register_pass("fhfma-peephole", lambda _arg, b: FhfmaPeepholePass(bridge=b))

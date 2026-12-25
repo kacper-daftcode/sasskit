@@ -72,10 +72,17 @@ def load_laws(arch: str, rules_dir: str | Path | None = None) -> dict[str, Any]:
 def load_profile(name: str, rules_dir: str | Path | None = None) -> dict[str, Any]:
     """Load a preset optimization profile from ``rules/profiles/<name>.toml``."""
     base = (Path(rules_dir) if rules_dir is not None else default_rules_dir()) / "profiles"
-    fname = name if name.endswith(".toml") else f"{name}.toml"
+    raw = name.strip()
+    if ":" in raw:
+        raw = raw.split(":", 1)[0].strip()
+    fname = raw if raw.endswith(".toml") else f"{raw}.toml"
     path = base / fname
     if not path.is_file():
-        raise FileNotFoundError(f"Profile not found: {path}")
+        alt = base / fname.replace("-", "_")
+        if alt.is_file():
+            path = alt
+        else:
+            raise FileNotFoundError(f"Profile not found: {path}")
     with path.open("rb") as fh:
         return tomllib.load(fh)
 

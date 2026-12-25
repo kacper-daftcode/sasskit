@@ -724,6 +724,255 @@ def _profile_entry(arch: str, profile: str) -> PortfolioEntry | None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Named GLM-5.4 Tuning Portfolios & Profiles (SM120a Decode & B300 SM103a)
+# ---------------------------------------------------------------------------
+
+GLM54_PROFILES: tuple[str, ...] = ("glm54-sm120-decode", "glm54-sm103a")
+
+_GLM54_SM120_PHASE_L2: dict[str, str] = {
+    "prelude": "l2-policy:evict-first",
+    "coda": "l2-policy:evict-first",
+    "cycle-1": "l2-policy:evict-first",
+    "cycle1": "l2-policy:evict-first",
+    "cycle-0": "l2-policy:evict-normal",
+    "cycle0": "l2-policy:evict-normal",
+    "hot-experts": "l2-policy:evict-normal",
+    "hot_experts": "l2-policy:evict-normal",
+}
+
+
+@dataclass(frozen=True)
+class Glm54Profile:
+    """Named GLM-5.4 optimization profile uniting rewrite passes and Stage 1 ``SchedConfig`` arms."""
+
+    name: str
+    arch: str
+    passes: tuple[str, ...]
+    cubit_config: dict[str, Any]
+    entries: tuple[PortfolioEntry, ...]
+    keep_barriers: bool = False
+    phase: str | None = None
+    l2_policy: str = ""
+    phase_l2_policies: dict[str, str] = field(default_factory=dict)
+    description: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "arch": self.arch,
+            "passes": list(self.passes),
+            "cubit_config": dict(self.cubit_config),
+            "keep_barriers": self.keep_barriers,
+            "phase": self.phase,
+            "l2_policy": self.l2_policy,
+            "phase_l2_policies": dict(self.phase_l2_policies),
+            "description": self.description,
+            "entries": [e.to_dict() for e in self.entries],
+        }
+
+
+def _normalize_glm54_profile_key(name: str, phase: str | None = None) -> tuple[str, str | None] | None:
+    """Normalize aliases for ``glm54-sm120-decode`` (with optional ``:phase``) and ``glm54-sm103a``."""
+    raw = name.strip().lower()
+    inline_phase: str | None = None
+    if ":" in raw:
+        raw, inline_phase = raw.split(":", 1)
+        raw = raw.strip()
+        inline_phase = inline_phase.strip() or None
+    eff_phase = phase.strip().lower() if phase else inline_phase
+    key = raw.replace("_", "-")
+    if key in ("glm54-sm120-decode", "glm54-sm120a-decode", "glm54-sm120", "glm54-sm120a"):
+        return ("glm54-sm120-decode", eff_phase)
+    if key in ("glm54-sm103a", "glm54-sm103", "glm54-b300"):
+        return ("glm54-sm103a", eff_phase)
+    return None
+
+
+def _glm54_sm120_decode_entries() -> tuple[PortfolioEntry, ...]:
+    base_v5: dict[str, Any] = {
+        "sync_classes": True,
+        "wait_policy": True,
+        "sm120_preset": "1",
+        "sb_sm120": "v5",
+        "sched2": True,
+        "sched2_lat": "sm120",
+        "sched2_memstall": "table",
+        "sched2_lower": True,
+    }
+    return (
+        PortfolioEntry(
+            name="glm54_sm120_decode_v5_dealias_alu",
+            arch="sm_120",
+            config={**base_v5, "sb_dealias": True, "flag_rule": "alu"},
+            ra_mode="orig",
+            description="GLM-5.4 SM120a decode: preset=1 + sb_sm120=v5 + sb_dealias + flag_rule=alu",
+            tags=("glm54", "profile", "llm", "decode", "preset"),
+        ),
+        PortfolioEntry(
+            name="glm54_sm120_decode_v5_load_cover1",
+            arch="sm_120",
+            config={**base_v5, "load_cover": "1", "sb_dealias": True},
+            ra_mode="orig",
+            description="GLM-5.4 SM120a decode: preset=1 + sb_sm120=v5 + load_cover=1 + sb_dealias",
+            tags=("glm54", "profile", "llm", "decode", "mem"),
+        ),
+        PortfolioEntry(
+            name="glm54_sm120_decode_tier2_v5",
+            arch="sm_120",
+            config={**base_v5, "sched_tier2": True, "flag_rule": "alu"},
+            ra_mode="orig",
+            description="GLM-5.4 SM120a decode: Tier-2 load-hoisting + preset=1 + v5 + flag_rule=alu",
+            tags=("glm54", "profile", "llm", "decode", "tier2"),
+        ),
+        PortfolioEntry(
+            name="glm54_sm120_decode_keep_sb_alu",
+            arch="sm_120",
+            config={
+                "keep_barriers": True,
+                "sync_classes": True,
+                "sched2": True,
+                "sched2_lat": "sm120",
+                "sched2_memstall": "table",
+                "sched2_lower": True,
+                "flag_rule": "alu",
+            },
+            ra_mode="orig",
+            description="GLM-5.4 SM120a decode barrier-preserving arm (keep_barriers=True + flag_rule=alu)",
+            tags=("glm54", "profile", "llm", "decode", "keep_barriers"),
+        ),
+    )
+
+
+def _glm54_sm103a_entries() -> tuple[PortfolioEntry, ...]:
+    keep_sb_base: dict[str, Any] = {
+        "keep_barriers": True,
+        "sync_classes": True,
+        "sched2": True,
+        "sched2_lat": "sm103a",
+        "sched2_memstall": "table",
+    }
+    return (
+        PortfolioEntry(
+            name="glm54_sm103a_keep_sb_lower_alu",
+            arch="sm_103a",
+            config={**keep_sb_base, "sched2_lower": True, "flag_rule": "alu"},
+            ra_mode="orig",
+            description="GLM-5.4 B300 (SM103a): keep_barriers=True + Mode A + sched2_lower + flag_rule=alu",
+            tags=("glm54", "profile", "b300", "keep_barriers", "attn"),
+        ),
+        PortfolioEntry(
+            name="glm54_sm103a_keep_sb_lower",
+            arch="sm_103a",
+            config={**keep_sb_base, "sched2_lower": True},
+            ra_mode="orig",
+            description="GLM-5.4 B300 (SM103a): keep_barriers=True + Mode A + sched2_lower",
+            tags=("glm54", "profile", "b300", "keep_barriers", "baseline"),
+        ),
+        PortfolioEntry(
+            name="glm54_sm103a_keep_sb_tensor_auto",
+            arch="sm_103a",
+            config={
+                **keep_sb_base,
+                "sched2_lower": True,
+                "sched2_pace": "tensor",
+                "tensor_yield": "auto",
+            },
+            ra_mode="orig",
+            description="GLM-5.4 B300 (SM103a): keep_barriers=True + tcgen05 tensor pacing + tensor_yield=auto",
+            tags=("glm54", "profile", "b300", "keep_barriers", "mma"),
+        ),
+        PortfolioEntry(
+            name="glm54_sm103a_keep_sb_safe",
+            arch="sm_103a",
+            config={**keep_sb_base, "sched2_lower": False, "flag_rule": "1"},
+            ra_mode="orig",
+            description="GLM-5.4 B300 (SM103a): conservative keep_barriers=True + flag_rule=1 (no stall lowering)",
+            tags=("glm54", "profile", "b300", "keep_barriers", "safe"),
+        ),
+    )
+
+
+def glm54_profile(name: str, *, phase: str | None = None) -> Glm54Profile:
+    """Resolve a named GLM-5.4 optimization profile (``glm54-sm120-decode`` or ``glm54-sm103a``).
+
+    For ``glm54-sm120-decode``, ``phase`` selects the L2 cache policy:
+    - ``"prelude"``, ``"coda"``, ``"cycle-1"`` (default): ``l2-policy:evict-first``
+    - ``"cycle-0"`` / ``"cycle0"`` / ``"hot-experts"``: ``l2-policy:evict-normal``
+    """
+    norm = _normalize_glm54_profile_key(name, phase=phase)
+    if norm is None:
+        valid = ", ".join(GLM54_PROFILES)
+        raise KeyError(f"Unknown GLM-5.4 profile `{name}`; expected one of: {valid}")
+
+    canon_name, eff_phase = norm
+    if canon_name == "glm54-sm120-decode":
+        resolved_phase = (eff_phase or "prelude").replace("_", "-")
+        if resolved_phase not in _GLM54_SM120_PHASE_L2:
+            valid_phases = ", ".join(sorted({"prelude", "coda", "cycle-1", "cycle-0", "hot-experts"}))
+            raise ValueError(
+                f"Unsupported glm54-sm120-decode phase `{eff_phase}`; expected one of: {valid_phases}"
+            )
+        l2_pass = _GLM54_SM120_PHASE_L2[resolved_phase]
+        passes = (
+            "sm120-port-balance",
+            "reuse-inject",
+            "sb-balance",
+            "sm120-shfl-ffma-y0",
+            l2_pass,
+            "fhfma-peephole",
+            "pc128-loop-align",
+        )
+        entries = _glm54_sm120_decode_entries()
+        return Glm54Profile(
+            name="glm54-sm120-decode",
+            arch="sm_120",
+            passes=passes,
+            cubit_config=dict(entries[0].config),
+            entries=entries,
+            keep_barriers=False,
+            phase=resolved_phase,
+            l2_policy=l2_pass,
+            phase_l2_policies={
+                "prelude": "l2-policy:evict-first",
+                "coda": "l2-policy:evict-first",
+                "cycle-1": "l2-policy:evict-first",
+                "cycle-0": "l2-policy:evict-normal",
+            },
+            description=(
+                "GLM-5.4 SM120a decode portfolio (Port-B balance, reuse, 54-op SB striping, "
+                "SHFL||FFMA Y=0, phase-aware L2 policy [evict-first prelude/coda/cycle-1 vs "
+                "evict-normal cycle-0 hot experts], FHFMA fusion, and PC%128 loop alignment)."
+            ),
+        )
+
+    # canon_name == "glm54-sm103a"
+    passes_103 = (
+        "b300-stsm-x2-split",
+        "b300-bra-s04",
+        "l2-policy:ltc64b",
+        "sb-balance",
+        "b300-ffma2-ur",
+    )
+    entries_103 = _glm54_sm103a_entries()
+    return Glm54Profile(
+        name="glm54-sm103a",
+        arch="sm_103a",
+        passes=passes_103,
+        cubit_config=dict(entries_103[0].config),
+        entries=entries_103,
+        keep_barriers=True,
+        phase=eff_phase,
+        l2_policy="l2-policy:ltc64b",
+        phase_l2_policies={},
+        description=(
+            "GLM-5.4 B300 (SM103a) portfolio (Q_hw=14 STS.128->2xSTS.64 split, BRA>=S04 "
+            "wrong-path guard, L2::LTC64B shrink, 54-op SB striping, FFMA2 UR RF-wall lift, "
+            "and strict keep_barriers=True scoreboard preservation)."
+        ),
+    )
+
+
 def build_portfolio(
     arch: str,
     profile: str | None = None,
@@ -743,9 +992,17 @@ def build_portfolio(
         entries = [e for e in entries if e.ra_mode == "orig"]
 
     if profile:
-        prof_e = _profile_entry(canon, profile)
-        if prof_e is not None:
-            entries = [prof_e, *entries]
+        glm_norm = _normalize_glm54_profile_key(profile)
+        if glm_norm is not None:
+            gp = glm54_profile(profile)
+            if gp.keep_barriers:
+                entries = [e for e in entries if e.config.get("keep_barriers")]
+            seen_names = {e.name for e in gp.entries}
+            entries = [*gp.entries, *(e for e in entries if e.name not in seen_names)]
+        else:
+            prof_e = _profile_entry(canon, profile)
+            if prof_e is not None:
+                entries = [prof_e, *entries]
 
     return entries
 

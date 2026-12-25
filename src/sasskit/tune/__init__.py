@@ -2,10 +2,13 @@
 
 from sasskit.tune.orchestrator import TuneConfig, TuneOrchestrator, TuneResult
 from sasskit.tune.portfolio import (
+    GLM54_PROFILES,
+    Glm54Profile,
     PortfolioCandidate,
     PortfolioEntry,
     PortfolioSpec,
     build_portfolio,
+    glm54_profile,
     run_portfolio_search,
     strip_control_codes,
 )
@@ -21,6 +24,8 @@ from sasskit.tune.window_search import (
 )
 
 __all__ = [
+    "GLM54_PROFILES",
+    "Glm54Profile",
     "PortfolioCandidate",
     "PortfolioEntry",
     "PortfolioSpec",
@@ -33,6 +38,7 @@ __all__ = [
     "WindowSearchResult",
     "build_portfolio",
     "discover_schedulable_subwindows",
+    "glm54_profile",
     "run_portfolio_search",
     "run_window_search",
     "search_window_orders",

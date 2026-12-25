@@ -1,0 +1,46 @@
+# Preset profile: GLM-5.4 SM120a Decode (RTX 5090 / PRO 6000 GB202)
+# Phase-aware L2 policy:
+#   - prelude / coda / cycle-1: l2-policy:evict-first (default below)
+#   - cycle-0 hot experts:      l2-policy:evict-normal (select via glm54_profile("glm54-sm120-decode", phase="cycle-0"))
+
+[profile]
+name = "glm54-sm120-decode"
+arch = "sm_120"
+description = "GLM-5.4 SM120a decode portfolio with Port-B balance, reuse, 54-op SB striping, SHFL||FFMA Y=0, phase-aware L2 policy, FHFMA fusion, and PC%128 loop alignment."
+
+[passes]
+enabled = [
+    "sm120-port-balance",
+    "reuse-inject",
+    "sb-balance",
+    "sm120-shfl-ffma-y0",
+    "l2-policy:evict-first",
+    "fhfma-peephole",
+    "pc128-loop-align",
+]
+
+[passes.phase_l2_policy]
+prelude = "l2-policy:evict-first"
+coda = "l2-policy:evict-first"
+cycle_1 = "l2-policy:evict-first"
+cycle_0 = "l2-policy:evict-normal"
+
+[cubit_config]
+sync_classes = true
+wait_policy = true
+sm120_preset = "1"
+sb_sm120 = "v5"
+sb_dealias = true
+sched2 = true
+sched2_lat = "sm120"
+sched2_memstall = "table"
+sched2_lower = true
+flag_rule = "alu"
+dep_table = "sm120"
+
+[certify]
+warmup_min_us = 250
+ab_reps = 15
+min_ab_wins = 13
+min_speedup_pct = 1.0
+power_mode = "both"
