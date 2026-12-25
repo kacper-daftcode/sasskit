@@ -41,6 +41,7 @@ from sasskit.backend.fatbin import (
     FATBIN_MAGIC,
     FATBIN_MAGIC_BYTES,
     FATBIN_SECTION_NAMES,
+    FATBIN_WRAPPER_MAGIC,
     FatbinDecompressionError,
     _decompress_member,
     compress_zstd,
@@ -52,7 +53,21 @@ from sasskit.backend.fatbin import (
     parse_fatbin_container,
 )
 
+SHT_SYMTAB = 2
+SHT_RELA = 4
 SHT_NOBITS = 8
+SHT_DYNSYM = 11
+
+PT_LOAD = 1
+PT_PHDR = 6
+PF_R = 4
+
+EM_X86_64 = 62
+EM_AARCH64 = 183
+R_X86_64_64 = 1
+R_X86_64_RELATIVE = 8
+R_AARCH64_ABS64 = 257
+R_AARCH64_RELATIVE = 1027
 
 
 class PatchError(RuntimeError):
@@ -127,7 +142,7 @@ def _validate_replacement_cubin(
     return info
 
 
-def _patch_fatbin_bytes(
+def _patch_fatbin_bytes_tracked(
     data: bytes,
     replacements: dict[str, bytes],
     bridge: CubitBridge | None,
@@ -135,8 +150,12 @@ def _patch_fatbin_bytes(
     allow_wildcard: bool,
     location_prefix: str = "fatbin",
     prefer_in_place: bool = False,
-) -> tuple[bytes, int, list[dict[str, Any]]]:
-    """Patch one or more concatenated ``0xBA55ED50`` fatbin containers in memory."""
+) -> tuple[bytes, int, list[dict[str, Any]], dict[int, int]]:
+    """Patch concatenated ``0xBA55ED50`` fatbin containers and track container offset shifts.
+
+    Returns ``(new_bytes, applied_count, details, container_offset_map)`` where
+    ``container_offset_map`` maps every container's ``old_rel_offset -> new_rel_offset``.
+    """
     wildcard_ok = False
     if allow_wildcard and "*" in replacements:
         existing = parse_fatbin_container(data, strict_decompression=False)
@@ -148,6 +167,7 @@ def _patch_fatbin_bytes(
     container_idx = 0
     applied = 0
     details: list[dict[str, Any]] = []
+    container_offset_map: dict[int, int] = {}
 
     while pos + 16 <= n:
         (magic,) = struct.unpack_from("<I", data, pos)
@@ -168,6 +188,8 @@ def _patch_fatbin_bytes(
         # Keep container start 8-byte aligned if prior containers grew/shrank
         if len(out) % 8:
             out.extend(b"\x00" * (8 - (len(out) % 8)))
+
+        container_offset_map[pos] = len(out)
 
         container_end = min(n, pos + hdr_size + fat_size)
         hdr_extra = data[pos + 16 : pos + hdr_size]
@@ -219,20 +241,31 @@ def _patch_fatbin_bytes(
 
                     if flags & FATBIN_FLAG_COMPRESSED_ZLIB:
                         stored = zlib.compress(repl_cubin)
+                        if prefer_in_place and _align_up(len(stored), 8) > padded_size:
+                            stored_hi = zlib.compress(repl_cubin, level=9)
+                            if len(stored_hi) < len(stored):
+                                stored = stored_hi
                         new_flags = flags
                         new_comp_size = len(stored)
                         new_decomp_size = len(repl_cubin)
                     elif flags & FATBIN_FLAG_COMPRESSED_ZSTD_ANY:
                         stored = compress_zstd(repl_cubin, level=3)
                         if prefer_in_place and _align_up(len(stored), 8) > padded_size:
-                            stored_hi = compress_zstd(repl_cubin, level=9)
-                            if len(stored_hi) < len(stored):
-                                stored = stored_hi
+                            for lvl in (9, 19):
+                                stored_hi = compress_zstd(repl_cubin, level=lvl)
+                                if len(stored_hi) < len(stored):
+                                    stored = stored_hi
+                                if _align_up(len(stored), 8) <= padded_size:
+                                    break
                         new_flags = flags  # preserves 0x4000 or 0x8000
                         new_comp_size = len(stored)
                         new_decomp_size = len(repl_cubin)
                     elif prefer_in_place and len(repl_cubin) > padded_size:
                         z_stored = zlib.compress(repl_cubin, level=6)
+                        if _align_up(len(z_stored), 8) > padded_size:
+                            z_hi = zlib.compress(repl_cubin, level=9)
+                            if len(z_hi) < len(z_stored):
+                                z_stored = z_hi
                         z_padded_len = _align_up(len(z_stored), 8)
                         if z_padded_len <= padded_size:
                             stored = z_stored
@@ -244,9 +277,11 @@ def _patch_fatbin_bytes(
                         else:
                             zstd_stored: bytes | None = None
                             try:
-                                cand = compress_zstd(repl_cubin, level=6)
-                                if _align_up(len(cand), 8) <= padded_size:
-                                    zstd_stored = cand
+                                for lvl in (6, 19):
+                                    cand = compress_zstd(repl_cubin, level=lvl)
+                                    if _align_up(len(cand), 8) <= padded_size:
+                                        zstd_stored = cand
+                                        break
                             except FatbinDecompressionError:
                                 zstd_stored = None
                             if zstd_stored is not None:
@@ -267,9 +302,17 @@ def _patch_fatbin_bytes(
                         new_comp_size = 0
                         new_decomp_size = 0
 
-                    pad_len = (8 - (len(stored) % 8)) % 8
+                    # Rule A (zero-shift in-place): whenever prefer_in_place is set and the
+                    # replacement fits in the original member slot, pad back to exact original
+                    # padded_size so container byte size changes by 0 bytes and ZERO later
+                    # containers shift offset.
+                    min_padded_size = _align_up(len(stored), 8)
+                    if prefer_in_place and min_padded_size <= padded_size:
+                        new_padded_size = padded_size
+                    else:
+                        new_padded_size = min_padded_size
+                    pad_len = new_padded_size - len(stored)
                     new_padded = stored + (b"\x00" * pad_len)
-                    new_padded_size = len(new_padded)
 
                     new_mhdr = struct.pack(
                         "<HHIQIIHHIIIQQQ",
@@ -303,6 +346,7 @@ def _patch_fatbin_bytes(
                             "new_cubin_size": len(repl_cubin),
                             "orig_body_size": padded_size,
                             "new_body_size": new_padded_size,
+                            "in_place": new_padded_size == padded_size,
                             "arch": val_info["arch"],
                             "cubit_disasm_verified": val_info["cubit_disasm_verified"],
                         }
@@ -327,11 +371,10 @@ def _patch_fatbin_bytes(
 
         next_pos = pos + hdr_size + fat_size
         aligned_next = _align_up(next_pos, 8)
-        if aligned_next <= n and aligned_next > next_pos:
+        if aligned_next < n and aligned_next > next_pos:
             # Preserve 8-byte inter-container padding only if another container follows
-            if aligned_next < n:
-                pad_between = (8 - (len(out) % 8)) % 8
-                out.extend(b"\x00" * pad_between)
+            pad_between = (8 - (len(out) % 8)) % 8
+            out.extend(b"\x00" * pad_between)
             next_pos = aligned_next
         if next_pos <= pos:
             break
@@ -341,7 +384,28 @@ def _patch_fatbin_bytes(
     if pos < n:
         out.extend(data[pos:])
 
-    return bytes(out), applied, details
+    return bytes(out), applied, details, container_offset_map
+
+
+def _patch_fatbin_bytes(
+    data: bytes,
+    replacements: dict[str, bytes],
+    bridge: CubitBridge | None,
+    *,
+    allow_wildcard: bool,
+    location_prefix: str = "fatbin",
+    prefer_in_place: bool = False,
+) -> tuple[bytes, int, list[dict[str, Any]]]:
+    """Patch one or more concatenated ``0xBA55ED50`` fatbin containers in memory."""
+    out, applied, details, _offset_map = _patch_fatbin_bytes_tracked(
+        data,
+        replacements,
+        bridge,
+        allow_wildcard=allow_wildcard,
+        location_prefix=location_prefix,
+        prefer_in_place=prefer_in_place,
+    )
+    return out, applied, details
 
 
 def _splice_elf64_section(
@@ -453,6 +517,373 @@ def _splice_elf64_section(
     return bytes(out)
 
 
+def _vaddr_to_file_offset(elf_bytes: bytes | bytearray, vaddr: int) -> int | None:
+    """Translate a virtual address to its file offset using ELF64 ``PT_LOAD`` program headers."""
+    hdr = parse_elf64_header(bytes(elf_bytes[:64]))
+    phoff = hdr["e_phoff"]
+    phentsize = hdr["e_phentsize"]
+    phnum = hdr["e_phnum"]
+    if phoff == 0 or phnum == 0 or phentsize < 56:
+        return None
+    for pidx in range(phnum):
+        ph_pos = phoff + pidx * phentsize
+        if ph_pos + 56 > len(elf_bytes):
+            break
+        p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = (
+            struct.unpack_from("<IIQQQQQQ", elf_bytes, ph_pos)
+        )
+        if p_type == PT_LOAD and p_vaddr <= vaddr < p_vaddr + p_filesz:
+            return p_offset + (vaddr - p_vaddr)
+    return None
+
+
+def _rewrite_elf64_fatbin_references(
+    out: bytearray,
+    sec_index: int,
+    old_sec_addr: int,
+    old_sec_size: int,
+    new_sec_addr: int,
+    vaddr_map: dict[int, int],
+) -> dict[str, int]:
+    """Rewrite all ELF64 references pointing into relocated/shifted ``.nv_fatbin`` containers.
+
+    Updates:
+    - ``SHT_RELA`` entries (``.rela.dyn`` / ``.rela.plt``) with ``R_X86_64_RELATIVE`` /
+      ``R_AARCH64_RELATIVE`` (and section-relative ABS64 entries) whose target lies inside
+      ``[old_sec_addr, old_sec_addr + old_sec_size)``, plus the matching in-file pointer slot.
+    - ``.nvFatBinSegment`` ``__fatBinC_Wrapper_t.data`` 64-bit pointers (supports both
+      24-byte and 32-byte wrapper strides, as well as ``ET_EXEC`` and ``SHT_RELR`` binaries).
+    - ``SHT_SYMTAB`` and ``SHT_DYNSYM`` symbols bound to ``sec_index`` (e.g. ``fatbinData``).
+    """
+    stats = {"rela_updated": 0, "wrappers_updated": 0, "symbols_updated": 0}
+    if old_sec_addr == 0 or old_sec_size == 0 or not vaddr_map:
+        return stats
+
+    old_sec_end = old_sec_addr + old_sec_size
+    hdr = parse_elf64_header(bytes(out[:64]))
+    shoff = hdr["e_shoff"]
+    shentsize = hdr["e_shentsize"]
+    shnum = hdr["e_shnum"]
+    if shoff == 0 or shnum == 0 or shentsize < 64:
+        return stats
+
+    raw_secs: list[tuple[int, int, int, int, int, int, int, int, int, int]] = []
+    for idx in range(shnum):
+        raw_secs.append(struct.unpack_from("<IIQQQQIIQQ", out, shoff + idx * shentsize))
+    sec_views = parse_elf64_sections(bytes(out))
+
+    e_machine = hdr["e_machine"]
+    if e_machine == EM_X86_64:
+        rel_types: tuple[int, ...] = (R_X86_64_RELATIVE,)
+        abs64_types: tuple[int, ...] = (R_X86_64_64,)
+    elif e_machine == EM_AARCH64:
+        rel_types = (R_AARCH64_RELATIVE,)
+        abs64_types = (R_AARCH64_ABS64,)
+    else:
+        rel_types = (R_X86_64_RELATIVE, R_AARCH64_RELATIVE)
+        abs64_types = ()
+
+    patched_data_foffs: set[int] = set()
+
+    # Pass 1: SHT_RELA sections (.rela.dyn, .rela.plt, etc.)
+    for s_idx, sec_raw in enumerate(raw_secs):
+        _sn, sh_type, _sf, _sa, sh_offset, sh_size, sh_link, _si, _sal, sh_entsize = sec_raw
+        if sh_type != SHT_RELA or sh_size < 24:
+            continue
+        sec_name = sec_views[s_idx].name if s_idx < len(sec_views) else f"sec[{s_idx}]"
+        entsize = sh_entsize if sh_entsize >= 24 else 24
+        for off in range(0, sh_size - 23, entsize):
+            entry_foff = sh_offset + off
+            r_offset, r_info, r_addend = struct.unpack_from("<QQq", out, entry_foff)
+            r_type = r_info & 0xFFFFFFFF
+            r_sym = r_info >> 32
+
+            if r_type in rel_types and old_sec_addr <= r_addend < old_sec_end:
+                new_v = vaddr_map.get(r_addend)
+                if new_v is None:
+                    raise PatchError(
+                        f"Unmapped fatbin relocation target 0x{r_addend:x} in {sec_name} "
+                        f"(r_offset=0x{r_offset:x})"
+                    )
+                struct.pack_into("<q", out, entry_foff + 16, new_v)
+                stats["rela_updated"] += 1
+
+                target_foff = _vaddr_to_file_offset(out, r_offset)
+                if (
+                    target_foff is not None
+                    and target_foff + 8 <= len(out)
+                    and target_foff not in patched_data_foffs
+                ):
+                    cur_val = struct.unpack_from("<Q", out, target_foff)[0]
+                    if cur_val == r_addend:
+                        struct.pack_into("<Q", out, target_foff, new_v)
+                        patched_data_foffs.add(target_foff)
+
+            elif r_type in abs64_types and r_sym != 0 and 0 < sh_link < len(raw_secs):
+                sym_sec = raw_secs[sh_link]
+                sym_entsize = sym_sec[9] if sym_sec[9] >= 24 else 24
+                sym_foff = sym_sec[4] + r_sym * sym_entsize
+                if sym_foff + 24 <= sym_sec[4] + sym_sec[5]:
+                    _ssn, _ssi, _sso, st_shndx, st_value, _sss = struct.unpack_from(
+                        "<IBBHQQ", out, sym_foff
+                    )
+                    if st_shndx == sec_index:
+                        target_old = st_value + r_addend
+                        if old_sec_addr <= target_old < old_sec_end:
+                            new_target = vaddr_map.get(target_old)
+                            if new_target is None:
+                                raise PatchError(
+                                    f"Unmapped fatbin ABS64 target 0x{target_old:x} in {sec_name}"
+                                )
+                            new_sym_val = vaddr_map.get(
+                                st_value,
+                                new_sec_addr if st_value == old_sec_addr else st_value,
+                            )
+                            struct.pack_into("<q", out, entry_foff + 16, new_target - new_sym_val)
+                            stats["rela_updated"] += 1
+
+    # Pass 2: .nvFatBinSegment __fatBinC_Wrapper_t.data pointers
+    for s_idx, sec_raw in enumerate(raw_secs):
+        sec_name = sec_views[s_idx].name if s_idx < len(sec_views) else ""
+        sh_type, sh_offset, sh_size = sec_raw[1], sec_raw[4], sec_raw[5]
+        if sec_name != ".nvFatBinSegment" or sh_type == SHT_NOBITS or sh_size < 16:
+            continue
+        for off in range(0, sh_size - 15, 8):
+            magic, version, data_ptr = struct.unpack_from("<IIQ", out, sh_offset + off)
+            if magic != FATBIN_WRAPPER_MAGIC or version not in (1, 2):
+                continue
+            ptr_foff = sh_offset + off + 8
+            if ptr_foff in patched_data_foffs:
+                stats["wrappers_updated"] += 1
+                continue
+            if old_sec_addr <= data_ptr < old_sec_end:
+                new_v = vaddr_map.get(data_ptr)
+                if new_v is None:
+                    raise PatchError(
+                        f".nvFatBinSegment wrapper at +0x{off:x} points to unmapped "
+                        f"fatbin address 0x{data_ptr:x}"
+                    )
+                struct.pack_into("<Q", out, ptr_foff, new_v)
+                patched_data_foffs.add(ptr_foff)
+                stats["wrappers_updated"] += 1
+
+    # Pass 3: .symtab and .dynsym symbols referencing sec_index
+    for sec_raw in raw_secs:
+        sh_type, sh_offset, sh_size, sh_entsize = sec_raw[1], sec_raw[4], sec_raw[5], sec_raw[9]
+        if sh_type not in (SHT_SYMTAB, SHT_DYNSYM) or sh_size < 24:
+            continue
+        entsize = sh_entsize if sh_entsize >= 24 else 24
+        for off in range(0, sh_size - 23, entsize):
+            sym_foff = sh_offset + off
+            _ssn, _ssi, _sso, st_shndx, st_value, _sss = struct.unpack_from("<IBBHQQ", out, sym_foff)
+            if st_shndx == sec_index:
+                if st_value in vaddr_map:
+                    struct.pack_into("<Q", out, sym_foff + 8, vaddr_map[st_value])
+                    stats["symbols_updated"] += 1
+                elif st_value == old_sec_addr:
+                    struct.pack_into("<Q", out, sym_foff + 8, new_sec_addr)
+                    stats["symbols_updated"] += 1
+
+    return stats
+
+
+def _relocate_elf64_fatbin_section(
+    elf_bytes: bytes,
+    sec_index: int,
+    new_sec_bytes: bytes,
+    container_offset_map: dict[int, int],
+) -> bytes:
+    """Relocate a grown fatbin section inside a linked ELF64 (``e_phnum > 0``) without shifting
+    ANY existing section's virtual address.
+
+    - If ``sec_index`` is already the tail of the last ``PT_LOAD`` segment (e.g. when re-patching
+      a previously relocated ``.so``), extends that ``PT_LOAD`` segment in place at EOF.
+    - Otherwise, zeroes out the old fatbin slot and appends a NEW read-only ``PT_LOAD`` segment
+      at EOF containing the relocated Program Header Table + relocated fatbin section, updates
+      ``sec_index``'s ``(sh_addr, sh_offset, sh_size)``, moves the Section Header Table to EOF,
+      and rewrites every ``.nvFatBinSegment``, ``.rela.dyn`` (``R_X86_64_RELATIVE`` /
+      ``R_AARCH64_RELATIVE``), and symbol-table reference to the new container virtual addresses.
+    """
+    hdr = parse_elf64_header(elf_bytes)
+    shoff = hdr["e_shoff"]
+    shentsize = hdr["e_shentsize"]
+    shnum = hdr["e_shnum"]
+    phoff = hdr["e_phoff"]
+    phentsize = hdr["e_phentsize"]
+    phnum = hdr["e_phnum"]
+
+    if shoff == 0 or sec_index < 0 or sec_index >= shnum:
+        raise PatchError(f"Invalid ELF64 section index {sec_index} (shnum={shnum})")
+    if phoff == 0 or phnum == 0 or phentsize < 56:
+        return _splice_elf64_section(elf_bytes, sec_index, new_sec_bytes)
+
+    sec_entries: list[tuple[int, int, int, int, int, int, int, int, int, int]] = []
+    for idx in range(shnum):
+        sec_entries.append(struct.unpack_from("<IIQQQQIIQQ", elf_bytes, shoff + idx * shentsize))
+
+    target = sec_entries[sec_index]
+    old_addr = target[3]
+    old_off = target[4]
+    old_size = target[5]
+    old_end = old_off + old_size
+    new_size = len(new_sec_bytes)
+
+    phdrs: list[tuple[int, int, int, int, int, int, int, int]] = []
+    for pidx in range(phnum):
+        phdrs.append(struct.unpack_from("<IIQQQQQQ", elf_bytes, phoff + pidx * phentsize))
+
+    load_indices = [i for i, ph in enumerate(phdrs) if ph[0] == PT_LOAD]
+    if not load_indices:
+        return _splice_elf64_section(elf_bytes, sec_index, new_sec_bytes)
+
+    # Fast path: if sec_index is ALREADY at the tail of the highest-vaddr PT_LOAD segment
+    # with no .bss and no following non-NOBITS sections, extend that PT_LOAD directly at EOF.
+    last_load_idx = max(load_indices, key=lambda i: phdrs[i][3])
+    last_load = phdrs[last_load_idx]
+    _lt, _lf, l_off, _lv, _lp, l_filesz, l_memsz, _la = last_load
+    has_trailing_sec = any(
+        idx != sec_index and sec[1] != SHT_NOBITS and sec[5] > 0 and sec[4] >= old_end
+        for idx, sec in enumerate(sec_entries)
+    )
+    if (
+        l_off <= old_off
+        and old_end == l_off + l_filesz
+        and l_filesz == l_memsz
+        and not has_trailing_sec
+        and shoff >= old_end
+        and phoff + phnum * phentsize <= old_off
+    ):
+        raw_sht = bytearray(elf_bytes[shoff : shoff + shnum * shentsize])
+        struct.pack_into("<Q", raw_sht, sec_index * shentsize + 32, new_size)
+
+        out = bytearray(elf_bytes[:old_off])
+        out.extend(new_sec_bytes)
+        new_shoff = _align_up(len(out), 8)
+        if new_shoff > len(out):
+            out.extend(b"\x00" * (new_shoff - len(out)))
+        out.extend(raw_sht)
+
+        size_delta = new_size - old_size
+        ph_pos = phoff + last_load_idx * phentsize
+        struct.pack_into("<Q", out, ph_pos + 32, l_filesz + size_delta)
+        struct.pack_into("<Q", out, ph_pos + 40, l_memsz + size_delta)
+        struct.pack_into("<Q", out, 40, new_shoff)
+
+        vaddr_map = {old_addr + old_r: old_addr + new_r for old_r, new_r in container_offset_map.items()}
+        _rewrite_elf64_fatbin_references(out, sec_index, old_addr, old_size, old_addr, vaddr_map)
+        return bytes(out)
+
+    # General path: append a NEW read-only PT_LOAD segment at EOF containing the relocated
+    # Program Header Table + relocated fatbin section so ZERO existing sections move vaddr.
+    raw_sht = bytearray(elf_bytes[shoff : shoff + shnum * shentsize])
+    out = bytearray(elf_bytes)
+
+    # Zero out the old fatbin slot so no stale 0xBA55ED50 magic remains in PT_LOAD[old]
+    out[old_off:old_end] = b"\x00" * old_size
+
+    # Trim dead old Section Header Table if it sits cleanly at EOF with no overlapping data
+    sh_table_end = shoff + shnum * shentsize
+    if sh_table_end == len(out):
+        sht_overlapped = any(
+            sec[1] != SHT_NOBITS and sec[5] > 0 and sec[4] + sec[5] > shoff
+            for sec in sec_entries
+        ) or any(
+            ph[0] == PT_LOAD and ph[2] + ph[5] > shoff
+            for ph in phdrs
+        )
+        if not sht_overlapped:
+            del out[shoff:]
+
+    max_vaddr_end = max(phdrs[i][3] + phdrs[i][6] for i in load_indices)
+    seg_align = max(
+        (
+            phdrs[i][7]
+            for i in load_indices
+            if phdrs[i][7] >= 4096 and (phdrs[i][7] & (phdrs[i][7] - 1)) == 0
+        ),
+        default=4096,
+    )
+
+    new_seg_off = _align_up(len(out), 4096)
+    new_seg_vaddr = _align_up(max_vaddr_end, seg_align) + (new_seg_off % seg_align)
+
+    new_phnum = phnum + 1
+    new_pht_size = new_phnum * phentsize
+
+    raw_fb_align = target[8]
+    if raw_fb_align >= 8 and raw_fb_align <= 4096 and (raw_fb_align & (raw_fb_align - 1)) == 0:
+        fb_align = raw_fb_align
+    else:
+        fb_align = 8
+
+    fb_rel_in_seg = _align_up(new_pht_size, fb_align)
+    new_fb_off = new_seg_off + fb_rel_in_seg
+    new_fb_vaddr = new_seg_vaddr + fb_rel_in_seg
+    new_seg_size = fb_rel_in_seg + new_size
+
+    # Build relocated Program Header Table with new PT_LOAD inserted right after the last PT_LOAD
+    ph_chunks: list[bytearray] = []
+    for pidx in range(phnum):
+        chunk = bytearray(elf_bytes[phoff + pidx * phentsize : phoff + (pidx + 1) * phentsize])
+        if phdrs[pidx][0] == PT_PHDR:
+            struct.pack_into(
+                "<QQQQQ",
+                chunk,
+                8,
+                new_seg_off,
+                new_seg_vaddr,
+                new_seg_vaddr,
+                new_pht_size,
+                new_pht_size,
+            )
+        ph_chunks.append(chunk)
+
+    new_load_chunk = bytearray(phentsize)
+    struct.pack_into(
+        "<IIQQQQQQ",
+        new_load_chunk,
+        0,
+        PT_LOAD,
+        PF_R,
+        new_seg_off,
+        new_seg_vaddr,
+        new_seg_vaddr,
+        new_seg_size,
+        new_seg_size,
+        seg_align,
+    )
+    insert_pos = max(load_indices) + 1
+    ph_chunks.insert(insert_pos, new_load_chunk)
+    new_pht_bytes = b"".join(ph_chunks)
+
+    # Append [padding -> new PHT -> padding -> new fatbin section -> padding -> updated SHT]
+    if new_seg_off > len(out):
+        out.extend(b"\x00" * (new_seg_off - len(out)))
+    out.extend(new_pht_bytes)
+    if new_fb_off > len(out):
+        out.extend(b"\x00" * (new_fb_off - len(out)))
+    out.extend(new_sec_bytes)
+
+    new_shoff = _align_up(len(out), 8)
+    if new_shoff > len(out):
+        out.extend(b"\x00" * (new_shoff - len(out)))
+
+    # Update sec_index's sh_addr (+16), sh_offset (+24), sh_size (+32) in SHT
+    sh_ent_off = sec_index * shentsize
+    struct.pack_into("<QQQ", raw_sht, sh_ent_off + 16, new_fb_vaddr, new_fb_off, new_size)
+    out.extend(raw_sht)
+
+    # Patch ELF64 header: e_phoff (+32), e_shoff (+40), e_phnum (+56)
+    struct.pack_into("<Q", out, 32, new_seg_off)
+    struct.pack_into("<Q", out, 40, new_shoff)
+    struct.pack_into("<H", out, 56, new_phnum)
+
+    # Rewrite every .nvFatBinSegment pointer, .rela.dyn R_*_RELATIVE addend, and symbol entry
+    vaddr_map = {old_addr + old_r: new_fb_vaddr + new_r for old_r, new_r in container_offset_map.items()}
+    _rewrite_elf64_fatbin_references(out, sec_index, old_addr, old_size, new_fb_vaddr, vaddr_map)
+    return bytes(out)
+
+
 def _patch_host_elf_bytes(
     data: bytes,
     replacements: dict[str, bytes],
@@ -502,7 +933,7 @@ def _patch_host_elf_bytes(
         sec_bytes = current[sec.sh_offset : sec_end]
         prefix = f"{location_prefix}{sec.name}" if location_prefix else sec.name
 
-        new_sec_bytes, sec_applied, sec_details = _patch_fatbin_bytes(
+        new_sec_bytes, sec_applied, sec_details, offset_map = _patch_fatbin_bytes_tracked(
             sec_bytes,
             replacements,
             bridge,
@@ -511,7 +942,49 @@ def _patch_host_elf_bytes(
             prefer_in_place=has_phdrs,
         )
         if sec_applied > 0:
-            current = _splice_elf64_section(current, sec_idx, new_sec_bytes)
+            offsets_unchanged = all(old_r == new_r for old_r, new_r in offset_map.items())
+            if has_phdrs and sec.sh_addr > 0:
+                if len(new_sec_bytes) <= sec.sh_size and offsets_unchanged:
+                    # Rule A: exact zero-shift in-place replacement (0 bytes moved anywhere)
+                    out_buf = bytearray(current)
+                    out_buf[sec.sh_offset : sec.sh_offset + len(new_sec_bytes)] = new_sec_bytes
+                    if len(new_sec_bytes) < sec.sh_size:
+                        out_buf[sec.sh_offset + len(new_sec_bytes) : sec_end] = b"\x00" * (
+                            sec.sh_size - len(new_sec_bytes)
+                        )
+                    current = bytes(out_buf)
+                elif len(new_sec_bytes) <= sec.sh_size:
+                    # Fits inside existing section slot, but internal containers shifted ->
+                    # keep section in place and rewrite .nvFatBinSegment / .rela.dyn / symbols.
+                    out_buf = bytearray(current)
+                    out_buf[sec.sh_offset : sec.sh_offset + len(new_sec_bytes)] = new_sec_bytes
+                    if len(new_sec_bytes) < sec.sh_size:
+                        out_buf[sec.sh_offset + len(new_sec_bytes) : sec_end] = b"\x00" * (
+                            sec.sh_size - len(new_sec_bytes)
+                        )
+                    vaddr_map = {
+                        sec.sh_addr + old_r: sec.sh_addr + new_r
+                        for old_r, new_r in offset_map.items()
+                    }
+                    _rewrite_elf64_fatbin_references(
+                        out_buf,
+                        sec_idx,
+                        sec.sh_addr,
+                        sec.sh_size,
+                        sec.sh_addr,
+                        vaddr_map,
+                    )
+                    current = bytes(out_buf)
+                else:
+                    # Rule B: grown fatbin section -> relocate into appended PT_LOAD + rewrite refs
+                    current = _relocate_elf64_fatbin_section(
+                        current,
+                        sec_idx,
+                        new_sec_bytes,
+                        offset_map,
+                    )
+            else:
+                current = _splice_elf64_section(current, sec_idx, new_sec_bytes)
             total_applied += sec_applied
             all_details.extend(sec_details)
 
