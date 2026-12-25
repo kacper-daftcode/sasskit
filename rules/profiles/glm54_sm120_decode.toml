@@ -1,14 +1,32 @@
 # Preset profile: GLM-5.4 SM120a Decode (RTX 5090 / PRO 6000 GB202)
-# Phase-aware L2 policy:
-#   - prelude / coda / cycle-1: l2-policy:evict-first (default below)
-#   - cycle-0 hot experts:      l2-policy:evict-normal (select via glm54_profile("glm54-sm120-decode", phase="cycle-0"))
+# Grounded in live SM120 silicon measurements (Swarm-6A & Swarm-6B):
+#
+# 1. Routed MoE (> 128 MiB across 28 loop layers):
+#    - Use `l2-policy:evict-first` (l2ef) on BOTH Cycle-0 AND Cycle-1:
+#      measured -28.6 us loop win and 2.18x-3.32x 48 MiB KV-cache protection.
+#    - Reserve `l2-policy:evict-normal` (l2norm) STRICTLY for compact looped
+#      weights <= 128 MiB (select via phase="compact-loop" / "hot-experts").
+#
+# 2. Workload-class separation (Swarm-6A live SM120 ABBA ablations):
+#    - Single-pass streaming (prelude / coda / cycle-0 / cycle-1 / streaming):
+#      `l2-policy:evict-first` ON, `sm120-port-balance` ON
+#      (MLA NVFP4/Trellis T1 sp1 +0.14%/+0.16% 16/16; DSA MQA UE8M0 Q1 +0.54% 15/16).
+#    - Multi-pass / shared-L2 (phase="multi-pass" / "shared-l2", e.g. DSA MQA Q16,
+#      batched MLA T64, DSA Top-K FP16):
+#      `l2-policy` OFF (evict-first regressed shared-L2 MQA Q16 by -1.55% / 0-16;
+#      restored to +0.03% with l2-policy OFF).
+#    - Serial single-CTA latency chains (phase="serial-latency" / "single-cta-latency",
+#      e.g. DSA FP32 radix Top-K):
+#      `l2-policy` OFF AND `sm120-port-balance` OFF (LOP3->SGXT.U32 offload on a
+#      serial single-CTA latency chain regressed -0.54% to -0.59% / 0-16).
 
 [profile]
 name = "glm54-sm120-decode"
 arch = "sm_120"
-description = "GLM-5.4 SM120a decode portfolio with Port-B balance, reuse, 54-op SB striping, SHFL||FFMA Y=0, phase-aware L2 policy, FHFMA fusion, and PC%128 loop alignment."
+description = "GLM-5.4 SM120a decode portfolio grounded in live GB202 silicon: l2ef on both Cycle-0 & Cycle-1 for >128 MiB routed MoE (-28.6 us loop win, 2.18x-3.32x 48 MiB KV protection), l2norm strictly for <=128 MiB compact looped weights, and workload-separated streaming vs multi-pass/shared-L2 vs serial single-CTA latency passes."
 
 [passes]
+# Default: single-pass streaming & routed MoE (> 128 MiB across 28 loop layers)
 enabled = [
     "sm120-port-balance",
     "reuse-inject",
@@ -20,10 +38,59 @@ enabled = [
 ]
 
 [passes.phase_l2_policy]
+# Routed MoE (> 128 MiB across 28 loop layers): l2ef on BOTH Cycle-0 & Cycle-1
 prelude = "l2-policy:evict-first"
 coda = "l2-policy:evict-first"
+cycle_0 = "l2-policy:evict-first"
 cycle_1 = "l2-policy:evict-first"
-cycle_0 = "l2-policy:evict-normal"
+streaming = "l2-policy:evict-first"
+routed_moe = "l2-policy:evict-first"
+# Compact looped weights <= 128 MiB ONLY: l2norm preserves L2 residency
+compact_loop = "l2-policy:evict-normal"
+hot_experts = "l2-policy:evict-normal"
+# Multi-pass / shared-L2 & serial single-CTA latency chains: l2-policy OFF
+multi_pass = ""
+shared_l2 = ""
+serial_latency = ""
+
+[passes.workloads]
+# Single-pass streaming & routed MoE (> 128 MiB): l2-policy:evict-first ON, sm120-port-balance ON
+streaming = [
+    "sm120-port-balance",
+    "reuse-inject",
+    "sb-balance",
+    "sm120-shfl-ffma-y0",
+    "l2-policy:evict-first",
+    "fhfma-peephole",
+    "pc128-loop-align",
+]
+# Compact looped weights <= 128 MiB ONLY: l2-policy:evict-normal ON
+compact_loop = [
+    "sm120-port-balance",
+    "reuse-inject",
+    "sb-balance",
+    "sm120-shfl-ffma-y0",
+    "l2-policy:evict-normal",
+    "fhfma-peephole",
+    "pc128-loop-align",
+]
+# Multi-pass / shared-L2 (e.g. DSA MQA Q16, batched MLA T64): l2-policy OFF
+multi_pass = [
+    "sm120-port-balance",
+    "reuse-inject",
+    "sb-balance",
+    "sm120-shfl-ffma-y0",
+    "fhfma-peephole",
+    "pc128-loop-align",
+]
+# Serial single-CTA latency chains (e.g. DSA FP32 Top-K): l2-policy OFF & sm120-port-balance OFF
+serial_latency = [
+    "reuse-inject",
+    "sb-balance",
+    "sm120-shfl-ffma-y0",
+    "fhfma-peephole",
+    "pc128-loop-align",
+]
 
 [cubit_config]
 sync_classes = true

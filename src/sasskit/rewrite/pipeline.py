@@ -972,6 +972,31 @@ def _validate_length_changed_legality(
         if cand_worst > pre_worst:
             reasons.append(f"dep worst stall deficit worsened {pre_worst}->{cand_worst}")
 
+    for p0_list in (
+        "warpsync_collective_targets",
+        "arch_illegal_trap715",
+        "cctl_rml2_dirty_hazard",
+        "umemsets_missing_fence_view",
+        "utccp_to_ldtm_raw",
+        "tcgen05_2cta_hazards",
+        "bar0_partial_count",
+        "expect_tx_20bit",
+        "bar_defer_blocking_slip_past",
+        "usetmaxreg_ungated_inc",
+    ):
+        pre_err = sum(
+            1
+            for f in (pre_rep.get(p0_list) or ())
+            if isinstance(f, dict) and f.get("severity", "error") == "error"
+        )
+        cand_err = sum(
+            1
+            for f in (cand_rep.get(p0_list) or ())
+            if isinstance(f, dict) and f.get("severity", "error") == "error"
+        )
+        if cand_err > pre_err:
+            reasons.append(f"{p0_list} errors increased {pre_err}->{cand_err}")
+
     if reasons:
         return False, "; ".join(reasons)
     return True, ""
@@ -1504,7 +1529,31 @@ GLM54_PROFILE_PASSES: dict[str, tuple[str, ...]] = {
         "reuse-inject",
         "sb-balance",
         "sm120-shfl-ffma-y0",
+        "l2-policy:evict-first",
+        "fhfma-peephole",
+        "pc128-loop-align",
+    ),
+    "glm54-sm120-decode:compact-loop": (
+        "sm120-port-balance",
+        "reuse-inject",
+        "sb-balance",
+        "sm120-shfl-ffma-y0",
         "l2-policy:evict-normal",
+        "fhfma-peephole",
+        "pc128-loop-align",
+    ),
+    "glm54-sm120-decode:multi-pass": (
+        "sm120-port-balance",
+        "reuse-inject",
+        "sb-balance",
+        "sm120-shfl-ffma-y0",
+        "fhfma-peephole",
+        "pc128-loop-align",
+    ),
+    "glm54-sm120-decode:serial-latency": (
+        "reuse-inject",
+        "sb-balance",
+        "sm120-shfl-ffma-y0",
         "fhfma-peephole",
         "pc128-loop-align",
     ),

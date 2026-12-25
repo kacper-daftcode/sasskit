@@ -730,16 +730,35 @@ def _profile_entry(arch: str, profile: str) -> PortfolioEntry | None:
 
 GLM54_PROFILES: tuple[str, ...] = ("glm54-sm120-decode", "glm54-sm103a")
 
+# Live SM120 silicon findings (Swarm-6A & Swarm-6B):
+# - Routed MoE (> 128 MiB across 28 loop layers): l2-policy:evict-first (l2ef) on BOTH
+#   Cycle-0 and Cycle-1 (-28.6 us loop win, 2.18x-3.32x 48 MiB KV protection).
+# - Compact looped weights <= 128 MiB ONLY: reserve l2-policy:evict-normal (l2norm).
+# - Multi-pass / shared-L2 workloads (e.g. DSA MQA Q16, batched MLA T64): l2-policy OFF.
+# - Serial single-CTA latency chains (e.g. DSA FP32 Top-K): l2-policy OFF AND sm120-port-balance OFF.
 _GLM54_SM120_PHASE_L2: dict[str, str] = {
     "prelude": "l2-policy:evict-first",
     "coda": "l2-policy:evict-first",
+    "cycle-0": "l2-policy:evict-first",
+    "cycle0": "l2-policy:evict-first",
     "cycle-1": "l2-policy:evict-first",
     "cycle1": "l2-policy:evict-first",
-    "cycle-0": "l2-policy:evict-normal",
-    "cycle0": "l2-policy:evict-normal",
+    "streaming": "l2-policy:evict-first",
+    "single-pass": "l2-policy:evict-first",
+    "routed-moe": "l2-policy:evict-first",
+    # Strictly reserved for compact looped weights <= 128 MiB:
+    "compact-loop": "l2-policy:evict-normal",
+    "compact-weights": "l2-policy:evict-normal",
     "hot-experts": "l2-policy:evict-normal",
-    "hot_experts": "l2-policy:evict-normal",
+    # Multi-pass / shared-L2 (l2-policy OFF):
+    "multi-pass": "",
+    "shared-l2": "",
+    # Serial single-CTA latency chains (l2-policy OFF & sm120-port-balance OFF):
+    "serial-latency": "",
+    "single-cta-latency": "",
 }
+
+_GLM54_SM120_NO_PORT_BALANCE_PHASES = frozenset({"serial-latency", "single-cta-latency"})
 
 
 @dataclass(frozen=True)
@@ -896,9 +915,16 @@ def _glm54_sm103a_entries() -> tuple[PortfolioEntry, ...]:
 def glm54_profile(name: str, *, phase: str | None = None) -> Glm54Profile:
     """Resolve a named GLM-5.4 optimization profile (``glm54-sm120-decode`` or ``glm54-sm103a``).
 
-    For ``glm54-sm120-decode``, ``phase`` selects the L2 cache policy:
-    - ``"prelude"``, ``"coda"``, ``"cycle-1"`` (default): ``l2-policy:evict-first``
-    - ``"cycle-0"`` / ``"cycle0"`` / ``"hot-experts"``: ``l2-policy:evict-normal``
+    For ``glm54-sm120-decode``, ``phase`` selects the live SM120 silicon-validated policy
+    (Swarm-6A & Swarm-6B):
+    - ``"prelude"``, ``"coda"``, ``"cycle-0"``, ``"cycle-1"``, ``"streaming"``, ``"single-pass"``,
+      ``"routed-moe"`` (default): ``l2-policy:evict-first`` ON & ``sm120-port-balance`` ON
+      (routed MoE > 128 MiB across 28 loop layers uses ``l2ef`` on BOTH Cycle-0 & Cycle-1:
+      -28.6 us loop win, 2.18x-3.32x 48 MiB KV protection).
+    - ``"compact-loop"`` / ``"compact-weights"`` / ``"hot-experts"``: ``l2-policy:evict-normal``
+      strictly for compact looped weights ``<= 128 MiB``.
+    - ``"multi-pass"`` / ``"shared-l2"``: ``l2-policy`` OFF, ``sm120-port-balance`` ON.
+    - ``"serial-latency"`` / ``"single-cta-latency"``: ``l2-policy`` OFF AND ``sm120-port-balance`` OFF.
     """
     norm = _normalize_glm54_profile_key(name, phase=phase)
     if norm is None:
@@ -909,20 +935,49 @@ def glm54_profile(name: str, *, phase: str | None = None) -> Glm54Profile:
     if canon_name == "glm54-sm120-decode":
         resolved_phase = (eff_phase or "prelude").replace("_", "-")
         if resolved_phase not in _GLM54_SM120_PHASE_L2:
-            valid_phases = ", ".join(sorted({"prelude", "coda", "cycle-1", "cycle-0", "hot-experts"}))
+            valid_phases = ", ".join(
+                sorted(
+                    {
+                        "prelude",
+                        "coda",
+                        "cycle-0",
+                        "cycle-1",
+                        "streaming",
+                        "single-pass",
+                        "routed-moe",
+                        "compact-loop",
+                        "compact-weights",
+                        "hot-experts",
+                        "multi-pass",
+                        "shared-l2",
+                        "serial-latency",
+                        "single-cta-latency",
+                    }
+                )
+            )
             raise ValueError(
                 f"Unsupported glm54-sm120-decode phase `{eff_phase}`; expected one of: {valid_phases}"
             )
         l2_pass = _GLM54_SM120_PHASE_L2[resolved_phase]
-        passes = (
-            "sm120-port-balance",
-            "reuse-inject",
-            "sb-balance",
-            "sm120-shfl-ffma-y0",
-            l2_pass,
-            "fhfma-peephole",
-            "pc128-loop-align",
+        pass_list: list[str] = []
+        if resolved_phase not in _GLM54_SM120_NO_PORT_BALANCE_PHASES:
+            pass_list.append("sm120-port-balance")
+        pass_list.extend(
+            [
+                "reuse-inject",
+                "sb-balance",
+                "sm120-shfl-ffma-y0",
+            ]
         )
+        if l2_pass:
+            pass_list.append(l2_pass)
+        pass_list.extend(
+            [
+                "fhfma-peephole",
+                "pc128-loop-align",
+            ]
+        )
+        passes = tuple(pass_list)
         entries = _glm54_sm120_decode_entries()
         return Glm54Profile(
             name="glm54-sm120-decode",
@@ -936,13 +991,19 @@ def glm54_profile(name: str, *, phase: str | None = None) -> Glm54Profile:
             phase_l2_policies={
                 "prelude": "l2-policy:evict-first",
                 "coda": "l2-policy:evict-first",
+                "cycle-0": "l2-policy:evict-first",
                 "cycle-1": "l2-policy:evict-first",
-                "cycle-0": "l2-policy:evict-normal",
+                "streaming": "l2-policy:evict-first",
+                "compact-loop": "l2-policy:evict-normal",
+                "multi-pass": "",
+                "serial-latency": "",
             },
             description=(
-                "GLM-5.4 SM120a decode portfolio (Port-B balance, reuse, 54-op SB striping, "
-                "SHFL||FFMA Y=0, phase-aware L2 policy [evict-first prelude/coda/cycle-1 vs "
-                "evict-normal cycle-0 hot experts], FHFMA fusion, and PC%128 loop alignment)."
+                "GLM-5.4 SM120a decode portfolio grounded in live GB202 silicon "
+                "(l2ef on BOTH Cycle-0 & Cycle-1 for >128 MiB routed MoE [-28.6 us loop win, "
+                "2.18x-3.32x 48 MiB KV protection]; l2norm strictly for <=128 MiB compact looped "
+                "weights; l2-policy OFF for multi-pass/shared-L2; l2-policy & sm120-port-balance "
+                "OFF for serial single-CTA latency chains)."
             ),
         )
 

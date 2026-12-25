@@ -63,7 +63,9 @@ _PC_SENSITIVE_OPS = frozenset({
     "CALL", "RET", "PRET", "BRX", "BRXU", "JMX", "JMXU", "LEPC",
     "BSSY", "PBK", "PCNT",
 })
-_NUMERIC_TARGET_OPS = frozenset({"BRA", "JMP", "BSSY", "PBK", "PCNT"})
+_NUMERIC_TARGET_OPS = frozenset({"BRA", "JMP", "BSSY", "PBK", "PCNT", "WARPSYNC"})
+_ABS_HEX_TARGET_RE = re.compile(r"^0x[0-9a-fA-F]+$")
+_INSN_BYTES = 16
 _BURST_BREAK_OPS = frozenset({
     "BAR", "SYNCS", "DEPBAR", "MEMBAR", "FENCE", "WARPSYNC", "BSYNC", "BSSY",
     "BRA", "JMP", "EXIT", "RET", "TRAP", "CALL", "ERRBAR", "CGAERRBAR",
@@ -93,10 +95,58 @@ def _is_128b_smem_store(ins: SassInsn) -> bool:
     return False
 
 
-def _has_numeric_branch_target(kernel: KernelIR) -> bool:
-    """Fail-closed check: True if any BRA/JMP/BSSY/PBK/PCNT uses a raw numeric target instead of a label."""
+def _is_warpsync_collective(ins: SassInsn) -> bool:
+    return ins.base_op.upper() == "WARPSYNC" and ins.has_modifier("COLLECTIVE")
+
+
+def _scan_warpsync_collective_targets(kernel: KernelIR) -> tuple[bool, list[tuple[int, int]]]:
+    """Inspect ``WARPSYNC.COLLECTIVE`` targets for store-split offset-shift safety.
+
+    Returns ``(all_adjustable, [(insn_idx, abs_hex_addr), ...])``:
+    - Symbolic labels defined in ``kernel.labels`` auto-relocate.
+    - Absolute 16B-aligned hex targets (``0xXXXX``) are returned for ``+delta_bytes`` relocation.
+    - Missing, misaligned, signed/decimal, or unresolved labels fail closed ``(False, [])``.
+    """
+    numeric: list[tuple[int, int]] = []
     for ins in kernel.insns:
-        if ins.base_op.upper() not in _NUMERIC_TARGET_OPS or not ins.operands:
+        if not _is_warpsync_collective(ins):
+            continue
+        if not ins.operands:
+            return (False, [])
+        tgt = ins.operands[-1].strip()
+        if tgt in kernel.labels:
+            continue
+        if _ABS_HEX_TARGET_RE.match(tgt):
+            addr = int(tgt, 16)
+            if addr % _INSN_BYTES != 0:
+                return (False, [])
+            numeric.append((ins.idx, addr))
+            continue
+        return (False, [])
+    return (True, numeric)
+
+
+def _has_numeric_branch_target(kernel: KernelIR) -> bool:
+    """Fail-closed check: True if any BRA/JMP/BSSY/PBK/PCNT (or WARPSYNC.COLLECTIVE) uses a raw numeric target."""
+    for ins in kernel.insns:
+        op_up = ins.base_op.upper()
+        if op_up not in _NUMERIC_TARGET_OPS:
+            continue
+        if op_up == "WARPSYNC" and not ins.has_modifier("COLLECTIVE"):
+            continue
+        if not ins.operands:
+            continue
+        tgt = ins.operands[-1].strip()
+        if _NUMERIC_BRANCH_RE.match(tgt):
+            return True
+    return False
+
+
+def _has_non_warpsync_numeric_branch_target(kernel: KernelIR) -> bool:
+    """True if any BRA/JMP/BSSY/PBK/PCNT uses a raw numeric target instead of a label."""
+    for ins in kernel.insns:
+        op_up = ins.base_op.upper()
+        if op_up not in ("BRA", "JMP", "BSSY", "PBK", "PCNT") or not ins.operands:
             continue
         tgt = ins.operands[-1].strip()
         if _NUMERIC_BRANCH_RE.match(tgt):
@@ -298,7 +348,10 @@ class B300StsmX2SplitPass:
             ins.base_op.lower().startswith("__raw__") for ins in kernel.insns
         ):
             return []
-        if _has_numeric_branch_target(kernel):
+        if _has_non_warpsync_numeric_branch_target(kernel):
+            return []
+        ws_adjustable, _ws_numeric = _scan_warpsync_collective_targets(kernel)
+        if not ws_adjustable:
             return []
 
         tight_depbar_sbs = _depbar_le_tight_sbs(kernel)
@@ -466,12 +519,27 @@ class B300StsmX2SplitPass:
                 detail=f"No un-interleaved STS.128/STSM.x4 bursts > Q_hw={self.q_hw} eligible for split.",
             )
 
+        ws_adjustable, ws_numeric = _scan_warpsync_collective_targets(kernel)
+        if not ws_adjustable:
+            return RewriteResult(
+                pass_name=self.name,
+                applied=False,
+                sites_found=len(sites),
+                sites_applied=0,
+                sass_text=kernel.raw_text,
+                detail="b300-stsm-x2-split fail-closed: unresolvable WARPSYNC.COLLECTIVE target.",
+            )
+
         lines = kernel.raw_text.splitlines()
         insn_lines = locate_insn_lines(kernel.raw_text)
         replacements: dict[int, list[str]] = {}
+        split_addrs: list[int] = []
 
         for s in sites:
             ins = kernel.insns[s.insn_idx]
+            split_addrs.append(
+                ins.addr if (ins.addr > 0 or s.insn_idx == 0) else s.insn_idx * _INSN_BYTES
+            )
             indent, inline_lbl, _ = split_inline_label(lines[insn_lines[s.insn_idx]])
             new_opcode = str(s.metadata["new_opcode"])
             addr1 = str(s.metadata["addr1"])
@@ -498,15 +566,40 @@ class B300StsmX2SplitPass:
             )
             replacements[s.insn_idx] = [line1, line2]
 
+        # Relocate any raw numeric WARPSYNC.COLLECTIVE 0xXXXX targets shifted by prior splits
+        ws_relocated = 0
+        for ws_idx, old_addr in ws_numeric:
+            delta = sum(_INSN_BYTES for sa in split_addrs if old_addr > sa)
+            if delta > 0:
+                ws_ins = kernel.insns[ws_idx]
+                w_indent, w_lbl, _ = split_inline_label(lines[insn_lines[ws_idx]])
+                new_ops = (*ws_ins.operands[:-1], f"0x{old_addr + delta:x}")
+                replacements[ws_idx] = [
+                    format_insn_line(
+                        ws_ins.ctrl,
+                        ws_ins.guard,
+                        ws_ins.opcode_full,
+                        new_ops,
+                        indent=w_indent,
+                        inline_label=w_lbl,
+                    )
+                ]
+                ws_relocated += 1
+
         new_sass = rewrite_insn_lines(kernel.raw_text, replacements)
+        ws_note = (
+            f"; relocated {ws_relocated} numeric WARPSYNC.COLLECTIVE target(s)"
+            if ws_relocated
+            else ""
+        )
         return RewriteResult(
             pass_name=self.name,
             applied=True,
             sites_found=len(sites),
-            sites_applied=len(replacements),
+            sites_applied=len(sites),
             sass_text=new_sass,
             detail=(
-                f"b300-stsm-x2-split split {len(replacements)} STS.128 store(s) into "
-                f"{2 * len(replacements)} STS.64 stores (bursts > Q_hw={self.q_hw})."
+                f"b300-stsm-x2-split split {len(sites)} STS.128 store(s) into "
+                f"{2 * len(sites)} STS.64 stores (bursts > Q_hw={self.q_hw}{ws_note})."
             ),
         )

@@ -333,6 +333,39 @@ def _choose_fix_enl2_opcode(
 
 
 _PC_SENSITIVE_OPS = frozenset({"CALL", "RET", "PRET", "BRX", "BRXU", "JMX", "JMXU", "LEPC"})
+_ABS_HEX_TARGET_RE = re.compile(r"^0x[0-9a-fA-F]+$")
+_INSN_BYTES = 16
+
+
+def _is_warpsync_collective(ins: SassInsn) -> bool:
+    return ins.base_op.upper() == "WARPSYNC" and ins.has_modifier("COLLECTIVE")
+
+
+def _scan_warpsync_targets(kernel: KernelIR) -> tuple[bool, list[tuple[int, int]]]:
+    """Inspect ``WARPSYNC.COLLECTIVE`` targets for prologue offset-shift safety.
+
+    Returns ``(all_adjustable, [(insn_idx, abs_hex_addr), ...])``:
+    - Symbolic labels defined in ``kernel.labels`` auto-relocate via cubit.
+    - Absolute 16B-aligned hex targets (``0xXXXX``) are returned for ``+delta_bytes`` relocation.
+    - Missing, misaligned, signed/decimal, or unresolved labels fail closed ``(False, [])``.
+    """
+    numeric: list[tuple[int, int]] = []
+    for ins in kernel.insns:
+        if not _is_warpsync_collective(ins):
+            continue
+        if not ins.operands:
+            return (False, [])
+        tgt = ins.operands[-1].strip()
+        if tgt in kernel.labels:
+            continue
+        if _ABS_HEX_TARGET_RE.match(tgt):
+            addr = int(tgt, 16)
+            if addr % _INSN_BYTES != 0:
+                return (False, [])
+            numeric.append((ins.idx, addr))
+            continue
+        return (False, [])
+    return (True, numeric)
 
 
 class L2PolicyPass:
@@ -752,12 +785,14 @@ class L2PolicyPass:
         if not path2_sites:
             return inplace_sites
 
-        # Check NOP scavenging BEFORE rejecting for has_pc_sensitive (or opaque __raw__):
-        # if 2 safe NOP slots can be scavenged, offset shift == 0 and CALL/RET/BRX/__raw__ never move!
+        # Check NOP scavenging BEFORE rejecting for has_pc_sensitive (or opaque __raw__ /
+        # unresolvable WARPSYNC.COLLECTIVE targets): if 2 safe NOP slots can be scavenged,
+        # offset shift == 0 and CALL/RET/BRX/WARPSYNC/__raw__ never move!
+        ws_adjustable, _ws_numeric = _scan_warpsync_targets(kernel)
         blocked = {s.insn_idx for s in inplace_sites} | {s.insn_idx for s in path2_sites} | pre_raw_guarded
         first_target = min(s.insn_idx for s in path2_sites)
         scav_slots = _find_scavengeable_nops(kernel, first_target, needed=2, blocked_idxs=blocked)
-        if (has_pc_sensitive or has_opaque_raw) and len(scav_slots) < 2:
+        if (has_pc_sensitive or has_opaque_raw or not ws_adjustable) and len(scav_slots) < 2:
             return inplace_sites
 
         return [*inplace_sites, *path2_sites]
@@ -899,6 +934,7 @@ class L2PolicyPass:
             blocked_idxs=blocked,
         )
 
+        ws_reloc_note = ""
         if len(scavenged_slots) == len(prologue_insns):
             for slot_idx, pline in zip(scavenged_slots, prologue_insns):
                 s_indent, s_lbl, _ = split_inline_label(lines[insn_lines[slot_idx]])
@@ -906,6 +942,35 @@ class L2PolicyPass:
             new_sass = rewrite_insn_lines(kernel.raw_text, replacements)
             scav_note = " via in-place NOP scavenging (0 offset shift)"
         else:
+            ws_adjustable, ws_numeric = _scan_warpsync_targets(kernel)
+            if not ws_adjustable:
+                return RewriteResult(
+                    pass_name=self.name,
+                    applied=False,
+                    sites_found=len(sites),
+                    sites_applied=0,
+                    sass_text=kernel.raw_text,
+                    detail="l2-policy fail-closed: unresolvable WARPSYNC.COLLECTIVE target prevents prologue insertion.",
+                )
+            delta_bytes = len(prologue_insns) * _INSN_BYTES
+            for ws_idx, old_addr in ws_numeric:
+                ws_ins = kernel.insns[ws_idx]
+                w_indent, w_lbl, _ = split_inline_label(lines[insn_lines[ws_idx]])
+                new_ops = (*ws_ins.operands[:-1], f"0x{old_addr + delta_bytes:x}")
+                replacements[ws_idx] = [
+                    format_insn_line(
+                        ws_ins.ctrl,
+                        ws_ins.guard,
+                        ws_ins.opcode_full,
+                        new_ops,
+                        indent=w_indent,
+                        inline_label=w_lbl,
+                    )
+                ]
+            if ws_numeric:
+                ws_reloc_note = (
+                    f" and relocated {len(ws_numeric)} numeric WARPSYNC.COLLECTIVE target(s) (+0x{delta_bytes:x})"
+                )
             new_sass = rewrite_insn_lines(
                 kernel.raw_text,
                 replacements,
@@ -927,6 +992,6 @@ class L2PolicyPass:
             detail=(
                 f"l2-policy:{self.mode} allocated UR{free_ur}:UR{free_ur + 1} "
                 f"(UR{free_ur}=URZ, UR{free_ur + 1}=0x{desc_val:08x}) "
-                f"and retargeted {len(desc_sites)} load(s){inplace_note}{scav_note}."
+                f"and retargeted {len(desc_sites)} load(s){inplace_note}{ws_reloc_note}{scav_note}."
             ),
         )

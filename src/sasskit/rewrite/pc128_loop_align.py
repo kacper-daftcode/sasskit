@@ -48,7 +48,7 @@ _PC_SENSITIVE_OPS = frozenset({
     "BSSY", "PBK", "PCNT",
 })
 _BRANCH_OPS = frozenset({"BRA", "JMP"})
-_TARGET_SHIFT_OPS = _BRANCH_OPS | frozenset({"BSSY", "PBK", "PCNT"})
+_TARGET_SHIFT_OPS = _BRANCH_OPS | frozenset({"BSSY", "PBK", "PCNT", "WARPSYNC"})
 _CROSSING_OFFSETS = frozenset({0x60, 0x70})
 _INSN_BYTES = 16
 _SM120_L0_BYTES = 4336
@@ -132,11 +132,18 @@ def _collect_backward_branch_loops(kernel: KernelIR) -> list[_LoopSpan]:
 
 
 def _scan_branch_targets(kernel: KernelIR) -> tuple[bool, list[tuple[int, int]]]:
-    """Inspect branch & reconvergence targets; return ``(all_adjustable, [(insn_idx, abs_hex_addr), ...])``."""
+    """Inspect branch, reconvergence, and ``WARPSYNC.COLLECTIVE`` targets; return ``(all_adjustable, [(insn_idx, abs_hex_addr), ...])``."""
     abs_hex_branches: list[tuple[int, int]] = []
     for ins in kernel.insns:
         op_up = ins.base_op.upper()
-        if op_up not in _TARGET_SHIFT_OPS or not ins.operands:
+        if op_up not in _TARGET_SHIFT_OPS:
+            continue
+        if op_up == "WARPSYNC":
+            if not ins.has_modifier("COLLECTIVE"):
+                continue
+            if not ins.operands:
+                return (False, [])
+        elif not ins.operands:
             continue
         tgt = ins.operands[-1].strip()
         if tgt in kernel.labels:
@@ -145,7 +152,10 @@ def _scan_branch_targets(kernel: KernelIR) -> tuple[bool, list[tuple[int, int]]]
             # Numeric or unresolved reconvergence / break / continue target -> fail closed
             return (False, [])
         if _ABS_HEX_TARGET_RE.match(tgt):
-            abs_hex_branches.append((ins.idx, int(tgt, 16)))
+            addr = int(tgt, 16)
+            if op_up == "WARPSYNC" and addr % _INSN_BYTES != 0:
+                return (False, [])
+            abs_hex_branches.append((ins.idx, addr))
             continue
         if _SIGNED_NUM_TARGET_RE.match(tgt) or _DEC_TARGET_RE.match(tgt):
             # Relative signed or ambiguous decimal offset -> fail closed to advisory mode
@@ -457,11 +467,13 @@ class Pc128LoopAlignPass:
             pad_events.append((orig_addr, n_nops * _INSN_BYTES))
             total_nops += n_nops
 
-        # Adjust any absolute hex branch targets affected by pre-header NOP insertions
+        # Adjust any absolute hex branch or WARPSYNC.COLLECTIVE targets affected by pre-header NOP insertions
         replacements: dict[int, list[str]] = {}
         adjusted_branches = 0
         for ins in kernel.insns:
-            if ins.base_op.upper() not in _BRANCH_OPS or not ins.operands:
+            op_up = ins.base_op.upper()
+            is_ws_col = op_up == "WARPSYNC" and ins.has_modifier("COLLECTIVE")
+            if (op_up not in _BRANCH_OPS and not is_ws_col) or not ins.operands:
                 continue
             tgt = ins.operands[-1].strip()
             if not _ABS_HEX_TARGET_RE.match(tgt):

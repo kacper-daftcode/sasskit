@@ -603,8 +603,9 @@ def test_glm54_profiles_phase_l2_policies_and_portfolios() -> None:
     assert "glm54-sm120-decode" in GLM54_PROFILE_PASSES
     assert "glm54-sm103a" in GLM54_PROFILE_PASSES
 
-    # 1. SM120a decode: prelude / coda / cycle-1 -> l2-policy:evict-first
-    for phase in (None, "prelude", "coda", "cycle-1", "cycle1"):
+    # 1. SM120a decode: prelude / coda / cycle-0 / cycle-1 / streaming / routed-moe -> l2-policy:evict-first
+    #    (Swarm-6B live silicon: >128 MiB routed MoE across 28 loop layers uses l2ef on BOTH Cycle-0 & Cycle-1!)
+    for phase in (None, "prelude", "coda", "cycle-0", "cycle0", "cycle-1", "cycle1", "streaming", "routed-moe"):
         gp = glm54_profile("glm54-sm120-decode", phase=phase)
         assert isinstance(gp, Glm54Profile)
         assert gp.arch == "sm_120"
@@ -619,18 +620,40 @@ def test_glm54_profiles_phase_l2_policies_and_portfolios() -> None:
         )
         assert gp.l2_policy == "l2-policy:evict-first"
 
-    # 2. SM120a decode: cycle-0 hot experts -> l2-policy:evict-normal (both kwarg and colon syntax)
+    # 2. SM120a decode: compact looped weights <= 128 MiB ONLY -> l2-policy:evict-normal
     for spec, ph in (
-        ("glm54-sm120-decode", "cycle-0"),
+        ("glm54-sm120-decode", "compact-loop"),
+        ("glm54-sm120-decode", "compact-weights"),
         ("glm54-sm120-decode", "hot-experts"),
-        ("glm54-sm120-decode:cycle-0", None),
-        ("glm54-sm120-decode:cycle0", None),
+        ("glm54-sm120-decode:compact-loop", None),
+        ("glm54-sm120-decode:hot-experts", None),
     ):
         gp0 = glm54_profile(spec, phase=ph)
         assert gp0.l2_policy == "l2-policy:evict-normal"
         assert "l2-policy:evict-normal" in gp0.passes
         assert "l2-policy:evict-first" not in gp0.passes
+        assert "sm120-port-balance" in gp0.passes
         assert glm54_profile_passes(spec, phase=ph) == gp0.passes
+
+    # 2b. Swarm-6A workload separation: multi-pass/shared-L2 (l2-policy OFF) &
+    #     serial single-CTA latency chains (l2-policy OFF AND sm120-port-balance OFF)
+    for spec, ph in (
+        ("glm54-sm120-decode", "multi-pass"),
+        ("glm54-sm120-decode:shared-l2", None),
+    ):
+        gp_mp = glm54_profile(spec, phase=ph)
+        assert gp_mp.l2_policy == ""
+        assert not any(ps.startswith("l2-policy") for ps in gp_mp.passes)
+        assert "sm120-port-balance" in gp_mp.passes
+
+    for spec, ph in (
+        ("glm54-sm120-decode", "serial-latency"),
+        ("glm54-sm120-decode:single-cta-latency", None),
+    ):
+        gp_sl = glm54_profile(spec, phase=ph)
+        assert gp_sl.l2_policy == ""
+        assert not any(ps.startswith("l2-policy") for ps in gp_sl.passes)
+        assert "sm120-port-balance" not in gp_sl.passes
 
     # 3. SM103a (B300): exact passes + strict keep_barriers=True
     gp103 = glm54_profile("glm54-sm103a")
@@ -668,6 +691,11 @@ def test_glm54_profiles_phase_l2_policies_and_portfolios() -> None:
     toml_120 = load_profile("glm54-sm120-decode")
     assert toml_120["profile"]["arch"] == "sm_120"
     assert "pc128-loop-align" in toml_120["passes"]["enabled"]
+    assert toml_120["passes"]["phase_l2_policy"]["cycle_0"] == "l2-policy:evict-first"
+    assert toml_120["passes"]["phase_l2_policy"]["cycle_1"] == "l2-policy:evict-first"
+    assert toml_120["passes"]["phase_l2_policy"]["compact_loop"] == "l2-policy:evict-normal"
+    assert "l2-policy:evict-first" not in toml_120["passes"]["workloads"]["multi_pass"]
+    assert "sm120-port-balance" not in toml_120["passes"]["workloads"]["serial_latency"]
     toml_103 = load_profile("glm54-sm103a")
     assert toml_103["profile"]["arch"] == "sm_103a"
     assert toml_103["cubit_config"]["keep_barriers"] is True
@@ -706,7 +734,11 @@ L_dec:
     res_pre = pipe.run_profile(sm120_sass, "glm54-sm120-decode", phase="prelude")
     assert "0x12f00000" in res_pre.final_sass  # evict-first!
     res_c0 = pipe.run_profile(sm120_sass, "glm54-sm120-decode", phase="cycle-0")
-    assert "0x16f00000" in res_c0.final_sass   # evict-normal for cycle-0 hot experts!
+    assert "0x12f00000" in res_c0.final_sass   # Swarm-6B: routed MoE >128 MiB uses l2ef on BOTH Cycle-0 & Cycle-1!
+    res_cmp = pipe.run_profile(sm120_sass, "glm54-sm120-decode", phase="compact-loop")
+    assert "0x16f00000" in res_cmp.final_sass  # l2norm strictly for compact looped weights <=128 MiB!
+    res_mp = pipe.run_profile(sm120_sass, "glm54-sm120-decode", phase="multi-pass")
+    assert "0x12f00000" not in res_mp.final_sass and "0x16f00000" not in res_mp.final_sass
     # Loop header aligned to 0x00 (after prologue + UMOV pair + NOPs)
     k_c0 = parse_frozen_sass(res_c0.final_sass, arch="sm_120")[0]
     assert k_c0.insns[k_c0.loops[0].header].addr % 128 not in (0x60, 0x70)
@@ -774,7 +806,19 @@ L_loop:
     ])
     assert rc == 0
     out_txt = out_sm120.read_text(encoding="utf-8")
-    assert "0x16f00000" in out_txt  # cycle-0 hot-experts -> evict-normal!
+    assert "0x12f00000" in out_txt  # Swarm-6B: Cycle-0 routed MoE uses l2ef!
+
+    out_cmp = tmp_path / "dec.compact.sass"
+    rc_cmp = cli_main([
+        "rewrite",
+        str(in_sm120),
+        "--profile",
+        "glm54-sm120-decode:compact-loop",
+        "-o",
+        str(out_cmp),
+    ])
+    assert rc_cmp == 0
+    assert "0x16f00000" in out_cmp.read_text(encoding="utf-8")  # <=128 MiB compact loop -> l2norm!
 
     in_b300 = tmp_path / "b300.frozen.sass"
     out_b300 = tmp_path / "b300.out.sass"
@@ -1279,5 +1323,192 @@ L_top:
     for good_arch in ("sm_103a", "sm_100a"):
         k_good = parse_frozen_sass(sass, arch=good_arch)[0]
         assert len(p.analyze(k_good)) == 1
+
+
+# ===========================================================================
+# 7. Swarm-7A Live SM120 P0 Remediation: WARPSYNC.COLLECTIVE Target Relocation
+# ===========================================================================
+
+
+def test_swarm7a_warpsync_collective_relocation_and_fail_closed_in_l2_policy() -> None:
+    p = L2PolicyPass(mode="evict-first", bridge=_offline_bridge())
+
+    # 1. Raw numeric WARPSYNC.COLLECTIVE targets relocate by +0x20 when 2 prologue UMOVs inserted
+    sass_num = """.entry ws_l2_num
+    .regcount 96
+    [B------:R-:W-:Y:S01] MOV R81, 0xffffffff ;
+    [B------:R-:W0:Y:S04] LDG.E.128 R12, desc[UR4][R2.64] ;
+    [B0-----:R-:W-:-:S05] WARPSYNC.COLLECTIVE R81, 0x50 ;
+    [B------:R-:W1:Y:S02] SHFL.IDX P5, R53, R66, R67, R80 ;
+    [B-1----:R-:W-:-:S05] ENDCOLLECTIVE ;
+    [B------:R-:W-:Y:S01] MOV R66, R57 ;
+    [B------:R-:W-:-:S05] WARPSYNC.ALL.COLLECTIVE 0x80 ;
+    [B------:R-:W-:-:S05] ENDCOLLECTIVE ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    k_num = parse_frozen_sass(sass_num, arch="sm_120")[0]
+    sites = p.analyze(k_num)
+    assert len(sites) == 1
+    res = p.apply(k_num, sites)
+    assert res.applied is True
+    assert "0x12f00000" in res.sass_text
+    assert "WARPSYNC.COLLECTIVE R81, 0x70 ;" in res.sass_text
+    assert "WARPSYNC.ALL.COLLECTIVE 0xa0 ;" in res.sass_text
+    assert "WARPSYNC.COLLECTIVE R81, 0x50 ;" not in res.sass_text
+
+    # 2. Symbolic WARPSYNC.COLLECTIVE labels stay symbolic and auto-relocate cleanly
+    sass_sym = """.entry ws_l2_sym
+    .regcount 96
+    [B------:R-:W-:Y:S01] MOV R81, 0xffffffff ;
+    [B------:R-:W0:Y:S04] LDG.E.128 R12, desc[UR4][R2.64] ;
+    [B0-----:R-:W-:-:S05] WARPSYNC.COLLECTIVE R81, L_after ;
+    [B------:R-:W1:Y:S02] SHFL.IDX P5, R53, R66, R67, R80 ;
+    [B-1----:R-:W-:-:S05] ENDCOLLECTIVE ;
+L_after:  [B------:R-:W-:Y:S01] MOV R66, R57 ;
+    [B------:R-:W-:-:S05] EXIT ;
+.endentry
+"""
+    k_sym = parse_frozen_sass(sass_sym, arch="sm_120")[0]
+    res_sym = p.apply(k_sym, p.analyze(k_sym))
+    assert res_sym.applied is True
+    assert "WARPSYNC.COLLECTIVE R81, L_after ;" in res_sym.sass_text
+    k_sym_out = parse_frozen_sass(res_sym.sass_text, arch="sm_120")[0]
+    assert k_sym_out.labels["L_after"] == k_sym.labels["L_after"] + 2
+
+    # 3. Unresolvable / misaligned / signed WARPSYNC.COLLECTIVE targets fail closed (unless 2 NOPs scavenged)
+    for bad_tgt in ("L_missing", "0x54", "-0x10"):
+        bad_sass = sass_num.replace("0x50", bad_tgt)
+        k_bad = parse_frozen_sass(bad_sass, arch="sm_120")[0]
+        assert p.analyze(k_bad) == [], f"must fail closed for unresolvable target {bad_tgt}"
+
+    # 4. With 2 scavengeable prologue NOPs (0 offset shift), even unresolved target is untouched & safe
+    sass_scav = (
+        sass_num.replace("0x50", "L_missing")
+        .replace("0x80", "0xa0")
+        .replace(
+            "    [B------:R-:W-:Y:S01] MOV R81",
+            "    [B------:R-:W-:Y:S01] NOP ;\n    [B------:R-:W-:Y:S01] NOP ;\n    [B------:R-:W-:Y:S01] MOV R81",
+        )
+    )
+    k_scav = parse_frozen_sass(sass_scav, arch="sm_120")[0]
+    res_scav = p.apply(k_scav, p.analyze(k_scav))
+    assert res_scav.applied is True
+    assert "NOP scavenging" in res_scav.detail
+
+
+def test_swarm7a_warpsync_collective_relocation_and_fail_closed_in_pc128_loop_align() -> None:
+    p = Pc128LoopAlignPass(bridge=_offline_bridge())
+
+    # Loop header at PC 0x70 (+1 pre-header NOP = +0x10 B):
+    # - pre-header WARPSYNC.COLLECTIVE at 0x00 targeting 0x30 (< 0x70) stays 0x30
+    # - inside-loop WARPSYNC.COLLECTIVE at 0x80 targeting 0xb0 (>= 0x70) relocates to 0xc0
+    lines = [
+        ".entry ws_pc128_num",
+        "    [B------:R-:W-:-:S05] WARPSYNC.COLLECTIVE R81, 0x30 ;",  # 0x00
+        "    [B------:R-:W0:Y:S02] SHFL.IDX P5, R53, R66, R67, R80 ;",  # 0x10
+        "    [B0-----:R-:W-:-:S05] ENDCOLLECTIVE ;",  # 0x20
+        "    [B------:R-:W-:Y:S04] MOV R2, 0x1 ;",  # 0x30
+        "    [B------:R-:W-:Y:S04] MOV R3, 0x1 ;",  # 0x40
+        "    [B------:R-:W-:Y:S04] MOV R4, 0x1 ;",  # 0x50
+        "    [B------:R-:W-:Y:S04] MOV R5, 0x1 ;",  # 0x60
+        "L_hdr:",  # 0x70 -> crossing! +1 NOP -> 0x80
+        "    [B------:R-:W-:Y:S01] FFMA R4, R4, R5, R6 ;",  # 0x70 -> 0x80
+        "    [B------:R-:W-:Y:S01] WARPSYNC.COLLECTIVE R81, 0xb0 ;",  # 0x80 -> 0x90 (target 0xb0 -> 0xc0)
+        "    [B------:R-:W0:Y:S01] SHFL.IDX P5, R53, R66, R67, R80 ;",  # 0x90 -> 0xa0
+        "    [B0-----:R-:W-:Y:S01] ENDCOLLECTIVE ;",  # 0xa0 -> 0xb0
+        "    [B------:R-:W-:Y:S01] FFMA R4, R4, R5, R6 ;",  # 0xb0 -> 0xc0
+        "    [B------:R-:W-:-:S05] @P0 BRA L_hdr ;",  # 0xc0 -> 0xd0
+        "    [B------:R-:W-:-:S05] EXIT ;",  # 0xd0 -> 0xe0
+        ".endentry",
+    ]
+    k = parse_frozen_sass("\n".join(lines) + "\n", arch="sm_120")[0]
+    sites = p.analyze(k)
+    assert len(sites) == 1 and sites[0].metadata["action"] == "pad_nop"
+    res = p.apply(k, sites)
+    assert res.applied is True
+    assert "WARPSYNC.COLLECTIVE R81, 0x30 ;" in res.sass_text
+    assert "WARPSYNC.COLLECTIVE R81, 0xc0 ;" in res.sass_text
+    assert "WARPSYNC.COLLECTIVE R81, 0xb0 ;" not in res.sass_text
+
+    # Unresolvable / misaligned / signed WARPSYNC.COLLECTIVE fails closed to advisory mode
+    for bad_tgt in ("L_missing", "0xb4", "-0x10"):
+        k_bad = parse_frozen_sass(
+            ("\n".join(lines) + "\n").replace("0xb0", bad_tgt),
+            arch="sm_120",
+        )[0]
+        sb = p.analyze(k_bad)
+        assert len(sb) == 1
+        assert sb[0].metadata["action"] == "advisory"
+        assert sb[0].metadata["reason"] == "unadjustable_branch_or_nop"
+
+
+def test_swarm7a_warpsync_collective_relocation_and_fail_closed_in_b300_stsm_x2_split() -> None:
+    from sasskit.rewrite.b300_stsm_x2_split import _has_numeric_branch_target
+
+    p = B300StsmX2SplitPass(bridge=_offline_bridge())
+
+    # Build a 16-store STS.128 burst with:
+    # - a pre-burst WARPSYNC.COLLECTIVE at 0x00 targeting 0x30 (before burst -> stays 0x30)
+    # - a post-burst WARPSYNC.COLLECTIVE targeting old PC right after its ENDCOLLECTIVE (+0x100 B shift!)
+    lines = [".entry ws_b300_split", "    .regcount 64"]
+    lines.append("    [B------:R-:W-:-:S05] WARPSYNC.COLLECTIVE R81, 0x30 ;")   # idx 0 (0x00)
+    lines.append("    [B------:R-:W0:Y:S02] SHFL.IDX P5, R53, R66, R67, R80 ;")  # idx 1 (0x10)
+    lines.append("    [B0-----:R-:W-:-:S05] ENDCOLLECTIVE ;")                     # idx 2 (0x20)
+    for r in (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
+        lines.append(f"    [B------:R-:W-:Y:S01] MOV R{r}, 0x1 ;")
+    # 3 + 17 = 20 insns so far (burst starts at idx 20 = 0x140, 16 stores -> idx 20..35 = 0x140..0x230)
+    for i in range(16):
+        reg = 4 + (i % 4) * 4
+        off_str = f"[R2+0x{i * 16:x}]" if i > 0 else "[R2]"
+        lines.append(f"    [B------:R0:W-:Y:S04] STS.128 {off_str}, R{reg} ;")
+    # Post-burst WARPSYNC.COLLECTIVE at idx 36 (0x240), SHFL at 0x250, ENDCOLLECTIVE at 0x260, EXIT at 0x270
+    lines.append("    [B------:R-:W-:-:S05] WARPSYNC.COLLECTIVE R81, 0x270 ;")  # idx 36 (0x240)
+    lines.append("    [B------:R-:W1:Y:S02] SHFL.IDX P5, R53, R66, R67, R80 ;")
+    lines.append("    [B-1----:R-:W-:-:S05] ENDCOLLECTIVE ;")
+    lines.append("    [B0-----:R-:W-:-:S05] EXIT ;")  # idx 39 (0x270 -> shifts +16*16 = +0x100 -> 0x370!)
+    lines.append(".endentry")
+    sass = "\n".join(lines) + "\n"
+
+    k = parse_frozen_sass(sass, arch="sm_103a")[0]
+    assert _has_numeric_branch_target(k) is True
+    sites = p.analyze(k)
+    assert len(sites) == 16
+    res = p.apply(k, sites)
+    assert res.applied is True
+    assert "WARPSYNC.COLLECTIVE R81, 0x30 ;" in res.sass_text
+    assert "WARPSYNC.COLLECTIVE R81, 0x370 ;" in res.sass_text
+    assert "WARPSYNC.COLLECTIVE R81, 0x270 ;" not in res.sass_text
+
+    # Unresolvable / misaligned / signed WARPSYNC.COLLECTIVE fails closed
+    for bad_tgt in ("L_missing", "0x274", "-0x10"):
+        k_bad = parse_frozen_sass(sass.replace("0x270", bad_tgt), arch="sm_103a")[0]
+        assert p.analyze(k_bad) == [], f"must fail closed for unresolvable target {bad_tgt}"
+
+
+def test_swarm7a_length_changed_legality_rejects_warpsync_collective_target_errors() -> None:
+    from sasskit.rewrite.pipeline import _validate_length_changed_legality
+
+    base_rep = {
+        "scoreboard": {"findings": []},
+        "flow": {"findings": []},
+        "store_paths": {"findings": []},
+        "reuse": {"findings": [], "flags_rewritten": 0, "without_yield": 0, "undecoded": 0},
+        "dep": {"findings": []},
+    }
+    bad_rep = {
+        **base_rep,
+        "warpsync_collective_targets": [
+            {
+                "severity": "error",
+                "at": 10,
+                "reason": "warpsync_collective_target_before_endcollective",
+            }
+        ],
+    }
+    ok, reason = _validate_length_changed_legality(base_rep, bad_rep)
+    assert ok is False
+    assert "warpsync_collective_targets" in reason
+
 
 
