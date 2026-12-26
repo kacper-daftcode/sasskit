@@ -1585,6 +1585,8 @@ def _ensure_builtin_passes_registered() -> None:
     from sasskit.rewrite.b300_bra_s04 import B300BraS04Pass
     from sasskit.rewrite.b300_credux import B300CreduxPass
     from sasskit.rewrite.b300_ffma2_ur import B300Ffma2UrPass
+    from sasskit.rewrite.b300_lds_addr_war import B300LdsAddrWarPass
+    from sasskit.rewrite.b300_ldtm_stat_max import B300LdtmStatMaxPass
     from sasskit.rewrite.b300_stsm_x2_split import B300StsmX2SplitPass
     from sasskit.rewrite.bank_parity import BankParityPass
     from sasskit.rewrite.coexec_polite import CoexecPolitePass
@@ -1614,6 +1616,11 @@ def _ensure_builtin_passes_registered() -> None:
     register_pass("sm120-port-balance", lambda _arg, b: Sm120PortBalancePass(bridge=b))
     register_pass("b300-ffma2-ur", lambda _arg, b: B300Ffma2UrPass(bridge=b))
     register_pass("b300-credux", lambda _arg, b: B300CreduxPass(bridge=b))
+    register_pass(
+        "b300-ldtm-stat-max",
+        lambda arg, b: B300LdtmStatMaxPass(mode=(arg or "max"), bridge=b),
+    )
+    register_pass("b300-lds-addr-war", lambda _arg, b: B300LdsAddrWarPass(bridge=b))
     register_pass(
         "b300-stsm-x2-split",
         lambda arg, b: B300StsmX2SplitPass(

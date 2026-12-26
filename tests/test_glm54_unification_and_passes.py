@@ -75,13 +75,15 @@ def test_canonical_unification_56_rules_18_passes_and_dual_branch_invariants() -
     assert {"S120-008", "S120-009", "S120-010"} <= sm120_ids
     assert {f"S103-{i:03d}" for i in range(14, 20)} <= sm103_ids
 
-    # All 18 built-in passes registered (14 original + sb-balance + 3 new GLM-5.4 passes)
+    # All 20 built-in passes registered (18 GLM-5.4 canonical + b300-ldtm-stat-max + b300-lds-addr-war)
     _ensure_builtin_passes_registered()
-    assert len(PASS_REGISTRY) == 18
+    assert len(PASS_REGISTRY) == 20
     for expected in (
         "sb-balance",
         "b300-stsm-x2-split",
         "b300-bra-s04",
+        "b300-ldtm-stat-max",
+        "b300-lds-addr-war",
         "pc128-loop-align",
         "l2-policy",
         "fhfma-peephole",

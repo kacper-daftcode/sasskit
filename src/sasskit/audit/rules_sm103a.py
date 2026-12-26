@@ -628,7 +628,7 @@ def rule_s103_004_tmem_cliffs(ctx: AuditContext) -> list[AuditFinding]:
                         "reductions; fuse row-max into LDTM.F32.MAX.STAT (Note #007)."
                     ),
                     estimated_impact="+5%..+12% softmax row-max",
-                    recommended_pass="forge",
+                    recommended_pass="rewrite:b300-ldtm-stat-max",
                     metadata={
                         "kind": "missing_ldtm_max_stat",
                         "ldtm_count": len(ldtm_idxs),

@@ -3,6 +3,8 @@
 from sasskit.rewrite.b300_bra_s04 import B300BraS04Pass
 from sasskit.rewrite.b300_credux import B300CreduxPass
 from sasskit.rewrite.b300_ffma2_ur import B300Ffma2UrPass
+from sasskit.rewrite.b300_lds_addr_war import B300LdsAddrWarPass
+from sasskit.rewrite.b300_ldtm_stat_max import B300LdtmStatMaxPass
 from sasskit.rewrite.b300_stsm_x2_split import B300StsmX2SplitPass
 from sasskit.rewrite.bank_parity import BankParityPass
 from sasskit.rewrite.coexec_polite import CoexecPolitePass
@@ -37,6 +39,8 @@ __all__ = [
     "B300BraS04Pass",
     "B300CreduxPass",
     "B300Ffma2UrPass",
+    "B300LdsAddrWarPass",
+    "B300LdtmStatMaxPass",
     "B300StsmX2SplitPass",
     "BankParityPass",
     "CoexecPolitePass",
