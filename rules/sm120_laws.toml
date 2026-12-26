@@ -31,7 +31,8 @@ l1d_carveout_spill_cliff_kb = 24 # RD10 Y-SM120-4c: exact 24 KiB/SM carveout spi
 carveout_default_mshr_trap_kb = 8
 carveout_maxl1_mshr_cliff_kb = 64
 stl_l2_wall_tb_s = 4.11          # RD10 Y-SM120-4a: 3-tier STL L2 write-through wall (32 -> 16 -> 4.11 TB/s)
-bar_defer_blocking_min_stall = 1 # SM120 cured by MEMBAR.SC.CTA (S06 standard; B300 requires >= S08)
+bar_defer_blocking_min_stall = 6 # RD14 KK-1/KK-S1: cumulative d = S_bar + sum(S_ALU) >= 6 before ANY Class 1-3 op (B300 requires >= S08 before MEMBAR.SC.CTA)
+bar_defer_arm_min_cycles = 6     # RD14 KK-1/KK-S1: 0/357,200 slips at d >= 6 on SM120 ([S00,Y=0] hard drain)
 match_any_base_cy = 17.75        # RD10 Y-SM120-3b: L_net(U) = 17.75 + 11.00 * U (U64: +13.00 * U)
 match_any_per_u_cy = 11.0        # RD10 Y-SM120-3b: Tput(U) = 1 / (8 * U), 15.0x-21.25x energy cliff
 
@@ -59,6 +60,18 @@ bar_red_popc_staircase_warps = 4 # RD13 JJ-6: discrete ceil(W/4) SMSP staircase 
 mbar_expect_tx_max_single_bytes = 1048575  # RD13 HH-B300-2b: 20-bit single-call limit (< 2^20 -> rc=719)
 mbar_expect_tx_max_cum_bytes = 1048576     # signed 21-bit internal tx-count (cumulative > 2^20 -> rc=719)
 tma_smem_min_align_bytes = 128   # RD13 HH-SM120-2f: 128 B align Trap 716 even under SWZ_NONE
+
+# COM-028..COM-031: RD14 (Wave 10: KK/LL/MM/NN) Scheduler Marks, TMU Coherency, Carry Floors & IMAD.WIDE/HI Traps
+forbid_bar_exempt = true                 # RD14 KK-3/KK-S3: BAR.* [EXEMPT] (bits[124:122]=101) clobbers 1-bit pending_bar latch (SYNCS.ARRIVE [EX] allowed!)
+forbid_dual_exempt_async_proxy = true    # RD14 KK-4/KK-S3: FENCE.VIEW.ASYNC.S [EX] + UBLKCP* [EX] without MEMBAR.ALL.CTA -> 100% stale!
+forbid_sust_to_tld_same_kernel = true    # RD14 LL-8/LL-S5: SUST -> TLD/TEX/TLD4 stale L1 (CCTL.IVALL wipes ONLY LDG L1; cured by SULD or kernel boundary!)
+sb_max_loads_before_next_load = 53       # RD14 LL-4/LL-S3: FIRST_N 53->54 cross-barrier freeze across unified LDG+TLD/TLD4/SULD
+carry_iadd3_to_iadd3x_floor = 4          # RD14 LL-9: intra-Port-B IADD3/IADD3.X -> IADD3.X floor S04
+carry_iadd_to_iaddx_floor = 5            # RD14 LL-S6 (SM120 Explorer-measured): native IADD/IADD.X -> IADD.X/IADD3.X requires S05!
+carry_iadd_to_imadx_floor = 4            # RD14 LL-S6 (SM120 Explorer-measured): IADD -> IMAD.X passes at S04
+imad_wide_rd_hi_min_stall = 4            # RD14 LL-11/LL-S7: IMAD.WIDE Rd+1 (Rd_hi) -> Ra/Rb silent corruption at S01..S03
+forbid_imad_hi_odd_rc = true             # RD14 LL-11: IMAD.HI* with odd non-RZ Rc throws Trap 715!
+dfma_unpadded_lat_cy = 55.011            # RD14 MM-SM120 (GPU 6 clean-room): unpadded SM120 DFMA hardware latency (+1.00c vs B300 54.008c)
 
 # COM-003: Over-stalled ALU / Guard vs Silicon Floor
 overstall_excess_threshold = 4
@@ -167,6 +180,7 @@ warn_mufu_bf16x2_fp32_alias = true
 forbid_utmaldg_w128 = true
 allow_live_scatter4 = true
 allow_live_utmapf_gather4 = true
+forbid_imad_hi_odd_rc = true             # RD14 LL-11: IMAD.HI* odd non-RZ Rc Trap 715 guard
 
 [s120_009]
 # SM120 Bifurcated L2::128B Policy (RD11 AA-SM120-4B, RD12 GG-P4, RD13 HH-SM120-2e)

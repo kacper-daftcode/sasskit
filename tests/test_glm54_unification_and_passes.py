@@ -62,16 +62,16 @@ def _offline_engine(*, rules: set[str] | None = None) -> AuditEngine:
 
 
 def test_canonical_unification_56_rules_18_passes_and_dual_branch_invariants() -> None:
-    # Exact 56 RD1-RD13 audit rules (27 common + 10 SM120 + 19 SM103a)
-    assert len(COMMON_RULES) == 27
+    # Exact 60 RD1-RD14 audit rules (31 common + 10 SM120 + 19 SM103a)
+    assert len(COMMON_RULES) == 31
     assert len(SM120_RULES) == 10
     assert len(SM103A_RULES) == 19
-    assert len(COMMON_RULES) + len(SM120_RULES) + len(SM103A_RULES) == 56
+    assert len(COMMON_RULES) + len(SM120_RULES) + len(SM103A_RULES) == 60
 
     common_ids = {r for r, _ in COMMON_RULES}
     sm120_ids = {r for r, _ in SM120_RULES}
     sm103_ids = {r for r, _ in SM103A_RULES}
-    assert {f"COM-{i:03d}" for i in range(19, 28)} <= common_ids
+    assert {f"COM-{i:03d}" for i in range(19, 32)} <= common_ids
     assert {"S120-008", "S120-009", "S120-010"} <= sm120_ids
     assert {f"S103-{i:03d}" for i in range(14, 20)} <= sm103_ids
 

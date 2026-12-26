@@ -441,7 +441,10 @@ def test_gate1_funnel_and_pipeline_reject_s103_013_tcgen05_regressions() -> None
     cert_bg, _ = g_funnel.evaluate_cpu_gates(bad_guard, candidate_id="bad_guard_s09", standalone=True)
     assert cert_bg.accepted is False
     g1_bg = next(g for g in cert_bg.gates if g.gate == "gate1_legality")
-    assert g1_bg.ok is False and "legality_diff REJECTED" in g1_bg.detail and "raw UP0" in g1_bg.detail
+    assert g1_bg.ok is False and (
+        ("legality_diff REJECTED" in g1_bg.detail and "raw UP0" in g1_bg.detail)
+        or "S103-013:tcgen05_ur_up_latency" in g1_bg.detail
+    )
     assert count_rd8_p0_soundness_violations(parse_frozen_sass(bad_guard, arch="sm_103a")[0], "sm_103a") == {
         "S103-013:tcgen05_ur_up_latency": 1
     }
@@ -496,7 +499,10 @@ def test_gate1_funnel_and_pipeline_reject_s103_013_tcgen05_regressions() -> None
     assert pres.final_sass == clean_guard_seed
     assert pres.pass_results[0].applied is False
     assert pres.pass_results[0].rolled_back is True
-    assert "legality_diff" in pres.pass_results[0].rollback_reason and "raw UP0" in pres.pass_results[0].rollback_reason
+    assert (
+        ("legality_diff" in pres.pass_results[0].rollback_reason and "raw UP0" in pres.pass_results[0].rollback_reason)
+        or "S103-013:tcgen05_ur_up_latency" in pres.pass_results[0].rollback_reason
+    )
 
     # 5. RewritePipeline atomically rolls back S103-013 UMOV hi-word Y=1 hazard (beyond dep_latency_sm103a.json)
     class _FaultyS103UmovPass:

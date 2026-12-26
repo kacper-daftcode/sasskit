@@ -74,10 +74,10 @@ def _offline_engine(*, rules: set[str] | None = None) -> AuditEngine:
 
 
 def test_rd10_rd11_rd12_rule_registry_and_toml_laws() -> None:
-    assert len(COMMON_RULES) == 27
+    assert len(COMMON_RULES) == 31
     assert len(SM120_RULES) == 10
     assert len(SM103A_RULES) == 19
-    assert len(COMMON_RULES) + len(SM120_RULES) + len(SM103A_RULES) == 56
+    assert len(COMMON_RULES) + len(SM120_RULES) + len(SM103A_RULES) == 60
 
     common_ids = {rid for rid, _ in COMMON_RULES}
     sm120_ids = {rid for rid, _ in SM120_RULES}
@@ -466,8 +466,18 @@ def test_com_008_b300_bar_defer_s08_prohibits_s01_plus_membar() -> None:
     k = parse_frozen_sass(s01_membar, arch="sm_103a")[0]
     assert "COM-008:b300_bar_defer_blocking_stall_lt8" in count_rd8_p0_soundness_violations(k, "sm_103a")
 
-    # SM120 is cured by MEMBAR.SC.CTA -> 0 findings!
-    assert eng.audit_sass(s01_membar, arch="sm_120").findings == []
+    # RD14 KK-1/KK-S1: SM120 ALSO requires cumulative d >= 6 before MEMBAR.SC.CTA (S01 slips 100%, S06 is CLEAN!);
+    # B300 still requires >= S08 before MEMBAR.SC.CTA (S06 still flagged on B300)!
+    rep_sm120_s01 = eng.audit_sass(s01_membar, arch="sm_120")
+    assert len(rep_sm120_s01.findings) == 1
+    assert rep_sm120_s01.findings[0].severity == "critical"
+    assert rep_sm120_s01.findings[0].metadata["trap"] == "bar_defer_blocking_arm_d_lt6"
+
+    s06_membar = s01_membar.replace(":S01]", ":S06]")
+    assert eng.audit_sass(s06_membar, arch="sm_120").findings == []
+    rep_b300_s06 = eng.audit_sass(s06_membar, arch="sm_103a")
+    assert len(rep_b300_s06.findings) == 1
+    assert rep_b300_s06.findings[0].metadata["trap"] == "b300_bar_defer_blocking_stall_lt8"
 
     # B300 with >= S08 + MEMBAR.SC.CTA -> CLEAN!
     s08_membar = s01_membar.replace(":S01]", ":S08]")

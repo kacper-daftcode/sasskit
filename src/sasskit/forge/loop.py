@@ -270,7 +270,10 @@ def format_audit_feedback(
                     metric_bits.append(
                         f"ucgabar_full_arrive={md.get('count')} site(s) -> use .relaxed"
                     )
-                elif f.rule_id in ("COM-024", "COM-025", "COM-026", "COM-027"):
+                elif f.rule_id in (
+                    "COM-024", "COM-025", "COM-026", "COM-027",
+                    "COM-028", "COM-029", "COM-030", "COM-031",
+                ):
                     metric_bits.append(
                         f"{md.get('kind')}={md.get('hazard_count', md.get('count', md.get('pool_sum', 1)))}"
                     )

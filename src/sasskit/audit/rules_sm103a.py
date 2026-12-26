@@ -1,4 +1,4 @@
-"""B300 (SM103a / SM100a) silicon-law audit rules S103-001 through S103-019 (RD1-RD13)."""
+"""B300 (SM103a / SM100a) silicon-law audit rules S103-001 through S103-019 (RD1-RD14)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from sasskit.audit.engine import AuditContext, AuditFinding
-from sasskit.audit.rules_common import analyze_r2ur_hazards
+from sasskit.audit.rules_common import _extract_imad_hi_rc_gpr, analyze_r2ur_hazards
 from sasskit.ir.model import SassInsn, analyze_desc_ur_policies
 
 _DIRECT_GPR_RE = re.compile(r"^[+-|!]*R(\d+)\b")
@@ -2433,7 +2433,7 @@ def _is_raw_cs2ur_word(ins: SassInsn) -> bool:
 
 
 def rule_s103_016_sm103a_trap715_guards(ctx: AuditContext) -> list[AuditFinding]:
-    """S103-016: P0 B300 Cross-Arch Trap 715 Guards (17 SM120 UFPU/SIMD + 14 Non-EX2 Packed MUFU + `UF2FP` + `CS2UR` Absent, RD10-RD13)."""
+    """S103-016: P0 B300 Cross-Arch Trap 715 Guards (17 SM120 UFPU/SIMD + 14 Non-EX2 Packed MUFU + `UF2FP` + `CS2UR` Absent + `IMAD.HI` Odd `Rc`, RD10-RD14)."""
     k = ctx.kernel
     if not k.insns:
         return []
@@ -2443,6 +2443,7 @@ def rule_s103_016_sm103a_trap715_guards(ctx: AuditContext) -> list[AuditFinding]
     uf2fp_trap_sites: list[dict[str, Any]] = []
     uf2fp_fmt_sites: list[dict[str, Any]] = []
     cs2ur_sites: list[dict[str, Any]] = []
+    imad_hi_odd_rc_sites: list[dict[str, Any]] = []
 
     for ins in k.insns:
         if ins.guard == "@!PT":
@@ -2480,6 +2481,12 @@ def rule_s103_016_sm103a_trap715_guards(ctx: AuditContext) -> list[AuditFinding]
         # 4. RD13 II-11: CS2UR (0x8cb) is SM120-only and ABSENT/ILLEGAL on B300 sm_103a!
         elif op == "CS2UR" or _is_raw_cs2ur_word(ins):
             cs2ur_sites.append({"idx": ins.idx, "opcode": ins.opcode_full})
+
+        # 5. RD14 LL-11: IMAD.HI* with odd non-RZ Rc throws unconditional Trap 715!
+        elif op == "IMAD" and ins.has_modifier("HI"):
+            rc = _extract_imad_hi_rc_gpr(ins)
+            if rc is not None and (rc % 2 == 1):
+                imad_hi_odd_rc_sites.append({"idx": ins.idx, "opcode": ins.opcode_full, "rc_reg": f"R{rc}"})
 
     findings: list[AuditFinding] = []
     if ufpu_sites:
@@ -2597,6 +2604,30 @@ def rule_s103_016_sm103a_trap715_guards(ctx: AuditContext) -> list[AuditFinding]
                 estimated_impact="Fatal Trap 715 (absent opcode on sm_103a)",
                 recommended_pass=None,
                 metadata={"kind": "b300_cs2ur_absent_trap715", "count": len(idxs), "opcodes": ops},
+            )
+        )
+
+    if imad_hi_odd_rc_sites:
+        idxs = [int(s["idx"]) for s in imad_hi_odd_rc_sites]
+        s0 = imad_hi_odd_rc_sites[0]
+        findings.append(
+            AuditFinding(
+                rule_id="S103-016",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 B300 IMAD.HI* Odd Non-RZ Rc Unconditional Trap 715",
+                detail=(
+                    f"{len(idxs)} IMAD.HI* instruction(s) on B300 sm_103a pass an odd non-RZ Rc "
+                    f"(e.g. `{s0['opcode']}` with Rc={s0['rc_reg']} at insn {s0['idx']}). IMAD.HI.U32 "
+                    "requires an even Rc register pair R[c+1:c] or RZ and unconditionally throws "
+                    "CUDA_ERROR_ILLEGAL_INSTRUCTION (715) on odd non-RZ Rc (RD14 LL-11; mirrors COM-031)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "imad_hi_odd_rc_trap715", "count": len(idxs), "sites": imad_hi_odd_rc_sites[:32]},
             )
         )
 

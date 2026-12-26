@@ -32,7 +32,8 @@ carveout_default_mshr_trap_low_kb = 98   # RD11 AA-B300-8: non-monotonic Default
 carveout_default_mshr_trap_high_kb = 113
 carveout_maxl1_mshr_cliff_kb = 196       # RD11 AA-B300-8: MaxL1 holds full L1D MSHRs through 195 KiB
 stl_l2_wall_tb_s = 8.71                  # RD10 Y-B300-4b: 8.71 TB/s steady-state STL L2 write-through wall
-bar_defer_blocking_min_stall = 8         # RD11 BB-B300-6: [Y:S01]+MEMBAR.SC.CTA STILL bypasses 8,101c; requires >= S08!
+bar_defer_blocking_min_stall = 8         # RD11 BB-B300-6: [Y:S01]+MEMBAR.SC.CTA STILL bypasses 8,101c; requires >= S08 before MEMBAR.SC.CTA!
+bar_defer_arm_min_cycles = 6             # RD14 KK-1: cumulative d = S_bar + sum(S_ALU) >= 6 before ANY Class 1-3 op (0/192,400 slips; [S00,Y=0] hard drain)
 credux_ur_floor = 8                      # RD10 Y-B300-3a: exact 8c UR / 10c R (ptxas 13.3 S13 over-stalls +3..+5c)
 credux_r_floor = 10
 match_any_base_cy = 27.38                # RD10 Y-B300-3b: L_net(U) = 27.38 + 11.00 * U (U64: +13.00 * U)
@@ -61,6 +62,17 @@ bar_red_popc_staircase_warps = 4         # RD13 II-10: discrete ceil(W/4) SMSP s
 mbar_expect_tx_max_single_bytes = 1048575  # RD13 HH-B300-2b: 20-bit single-call limit (>= 2^20 -> rc=719)
 mbar_expect_tx_max_cum_bytes = 1048576     # signed 21-bit internal tx-count (cumulative > 2^20 -> rc=719)
 tma_smem_min_align_bytes = 128           # RD13 HH-B300-1g: 128 B align Trap 716 even under SWZ_NONE
+
+# COM-028..COM-031: RD14 (Wave 10: KK/LL/MM/NN) Scheduler Marks, TMU Coherency, Carry Floors & IMAD.WIDE/HI Traps
+forbid_bar_exempt = true                 # RD14 KK-3: BAR.* [EXEMPT] (bits[124:122]=101) clobbers 1-bit pending_bar latch (444/444; SYNCS.ARRIVE [EX] allowed!)
+forbid_dual_exempt_async_proxy = true    # RD14 KK-4: FENCE.VIEW.ASYNC.S [EX] + UBLKCP* [EX] without MEMBAR.ALL.CTA -> 444/444 stale!
+forbid_sust_to_tld_same_kernel = true    # RD14 LL-8: SUST -> TLD/TEX/TLD4 stale L1 (CCTL.IVALL wipes ONLY LDG L1; cured by SULD or kernel boundary!)
+sb_max_loads_before_next_load = 53       # RD14 LL-4: FIRST_N 53->54 cross-barrier freeze across unified LDG+TLD/TLD4/SULD (54 ok only if no load follows!)
+carry_iadd3_to_iadd3x_floor = 4          # RD14 LL-9: intra-Port-B P0-carry floor S04 (zero interlock Y=0/1 W=1/4)
+carry_iadd3_to_imadx_floor = 5           # RD14 LL-9 P0: cross-pipe Port-B -> Class-A IADD3 -> IMAD.X FAILS 32/32 at S04, requires S05!
+imad_wide_rd_hi_min_stall = 4            # RD14 LL-11 P0: IMAD.WIDE Rd+1 (Rd_hi) -> Ra/Rb corrupts 26/32 at S01..S03 (3-tier 4.24/7.14/9.14c!)
+forbid_imad_hi_odd_rc = true             # RD14 LL-11 P0: IMAD.HI* with odd non-RZ Rc throws Trap 715!
+dfma_unpadded_lat_cy = 54.008            # RD14 MM-4: unpadded B300 DFMA hardware latency (both C- & A-port; SM-wide shared 16.0 c/wo pipe)
 
 # COM-003: Over-stalled ALU / Guard vs Silicon Floor (dep_latency_sm103a.json)
 overstall_excess_threshold = 4
@@ -256,6 +268,7 @@ forbid_non_ex2_packed_mufu = true
 uf2fp_fp16_only = true
 forbid_cs2ur = true
 allow_live_w128 = true
+forbid_imad_hi_odd_rc = true             # RD14 LL-11: IMAD.HI* odd non-RZ Rc Trap 715 guard
 
 [s103_017]
 # B300 P0 NVFP4 cvt.rs.e2m1x4 0x00ff00ff PRNG bias bug ((r16<<16)|r16 -> +1.938e-3), odd-lane rho(k), & zero-PRMT .RN fusion (RD11 CC1a-1c)

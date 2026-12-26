@@ -14,8 +14,15 @@ from typing import Any
 
 from sasskit.backend.cubit_bridge import canonical_arch
 
-# Regex patterns for cubit frozen SASS syntax
-_CTRL_RE = re.compile(r"^\[B([0-5-]{6}):R([0-5-]):W([0-5-]):([Y-]):S(\d{2})\]\s*(.*)$")
+# Regex patterns for cubit frozen SASS syntax (optional non-capturing :M<3b|name> / :EXEMPT suffix preserves group 6 = body!)
+_CTRL_RE = re.compile(
+    r"^\[B([0-5-]{6}):R([0-5-]):W([0-5-]):([Y-]):S(\d{2})(?::(?:M)?(?:[01]{3}|[0-7]|EXEMPT|EX|START|TILE|END|NONE))?\]\s*(.*)$",
+    re.IGNORECASE,
+)
+_CTRL_SCHED_MARK_RE = re.compile(
+    r"^\[B[0-5-]{6}:R[0-5-]:W[0-5-]:[Y-]:S\d{2}:(?:M)?([01]{3}|[0-7]|EXEMPT|EX|START|TILE|END|NONE)\]",
+    re.IGNORECASE,
+)
 _LABEL_ONLY_RE = re.compile(r"^([A-Za-z_.][A-Za-z0-9_.$]*):$")
 _INLINE_LABEL_RE = re.compile(r"^([A-Za-z_.][A-Za-z0-9_.$]*):\s+(.+)$")
 _GUARD_RE = re.compile(r"^(@!?U?P(?:[0-6]|T))\s+(.*)$")
@@ -123,15 +130,40 @@ _PRED_THEN_GPR_DST_OPS = frozenset({
 })
 
 
+_SCHED_MARK_TOKEN_MAP = {
+    "NONE": 0,
+    "START": 1,
+    "TILE": 2,
+    "END": 4,
+    "EXEMPT": 5,
+    "EX": 5,
+}
+
+
+def _parse_sched_mark_token(tok: str | None) -> int:
+    if not tok:
+        return 0
+    u = tok.strip().upper()
+    if u in _SCHED_MARK_TOKEN_MAP:
+        return _SCHED_MARK_TOKEN_MAP[u]
+    if len(u) == 3 and set(u) <= {"0", "1"}:
+        return int(u, 2)
+    if u.isdigit():
+        v = int(u)
+        return v & 0x7
+    return 0
+
+
 @dataclass(frozen=True)
 class ControlWord:
-    """Blackwell 23-bit scheduling control word parsed from ``[B......:R.:W.:.:S..]``."""
+    """Blackwell 23-bit scheduling control word parsed from ``[B......:R.:W.:.:S..]`` (+ optional ``bits[124:122]`` mark)."""
 
     wait_mask: int = 0
     read_bar: int | None = None
     write_bar: int | None = None
     yield_flag: bool = False
     stall: int = 1
+    sched_mark: int = 0
 
     def hw_stall(self) -> int:
         """Effective hardware issue cycles: ``max(2, stall)`` when ``Y=1`` else ``max(1, stall)``."""
@@ -149,12 +181,15 @@ class ControlWord:
         r_ch = "-" if self.read_bar is None else str(self.read_bar)
         w_ch = "-" if self.write_bar is None else str(self.write_bar)
         y_ch = "Y" if self.yield_flag else "-"
+        if self.sched_mark:
+            return f"[B{b_chars}:R{r_ch}:W{w_ch}:{y_ch}:S{self.stall:02d}:M{self.sched_mark & 0x7:03b}]"
         return f"[B{b_chars}:R{r_ch}:W{w_ch}:{y_ch}:S{self.stall:02d}]"
 
 
 def parse_control_word(text: str) -> ControlWord | None:
     """Parse a standalone ``[B......:R.:W.:.:S..]`` control word string."""
-    m = _CTRL_RE.match(text.strip())
+    s = text.strip()
+    m = _CTRL_RE.match(s)
     if not m:
         return None
     b_str, r_str, w_str, y_str, s_str, _rest = m.groups()
@@ -164,14 +199,17 @@ def parse_control_word(text: str) -> ControlWord | None:
             wait_mask |= 1 << int(ch)
     read_bar = None if r_str == "-" else int(r_str)
     write_bar = None if w_str == "-" else int(w_str)
-    yield_flag = y_str == "Y"
+    yield_flag = y_str.upper() == "Y"
     stall = int(s_str)
+    m_mark = _CTRL_SCHED_MARK_RE.match(s)
+    sched_mark = _parse_sched_mark_token(m_mark.group(1) if m_mark else None)
     return ControlWord(
         wait_mask=wait_mask,
         read_bar=read_bar,
         write_bar=write_bar,
         yield_flag=yield_flag,
         stall=stall,
+        sched_mark=sched_mark,
     )
 
 
@@ -608,7 +646,7 @@ class SassInsn:
             return (0,) if _is_pred_tok(self.operands[0]) else ()
         if b in ("LOP3", "SYNCS"):
             return (0,) if _is_pred_tok(self.operands[0]) else ()
-        if b == "IADD3":
+        if b in ("IADD3", "IADD"):
             if len(self.operands) >= 2 and _is_pred_tok(self.operands[1]):
                 return tuple(i for i in (1, 2) if i < len(self.operands) and _is_pred_tok(self.operands[i]))
             return ()

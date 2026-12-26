@@ -82,10 +82,10 @@ def _offline_engine(*, rules: set[str] | None = None) -> AuditEngine:
 
 
 def test_rd13_rule_registry_toml_laws_and_anti_killed_invariants() -> None:
-    assert len(COMMON_RULES) == 27
+    assert len(COMMON_RULES) == 31
     assert len(SM120_RULES) == 10
     assert len(SM103A_RULES) == 19
-    assert len(COMMON_RULES) + len(SM120_RULES) + len(SM103A_RULES) == 56
+    assert len(COMMON_RULES) + len(SM120_RULES) + len(SM103A_RULES) == 60
 
     common_ids = {rid for rid, _ in COMMON_RULES}
     assert {"COM-024", "COM-025", "COM-026", "COM-027"} <= common_ids

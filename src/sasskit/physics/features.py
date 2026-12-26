@@ -42,7 +42,7 @@ PIPE_CLASS_A = frozenset({
     "IMAD", "IDP", "HFMA2", "HADD2", "HMUL2", "FFMA", "FHFMA", "FHADD", "FADD", "FMUL", "F2FP",
     "I2FP", "F2IP", "FMNMX", "FMNMX3", "FSEL", "FSETP", "HSET2", "HSETP2",
     "FRND", "IADD3", "IADD", "LEA", "SEL", "MOV", "ISETP", "IMNMX", "IABS",
-    "VIADD", "VIMNMX", "VIADDMNMX", "VIMNMX3", "PLOP3", "BREV", "VOTE",
+    "VIADD", "VIMNMX", "VIADDMNMX", "VIMNMX3", "PLOP3", "VOTE",
     "VOTEU", "R2UR", "CS2R", "DFMA", "DADD", "DMUL", "DSETP", "FFMA2", "FADD2", "FMUL2",
 })
 PIPE_CLASS_S = frozenset({"SHF", "SGXT", "BMSK"})
@@ -59,6 +59,7 @@ PIPE_LSU = frozenset({
     "LDG", "LD", "LDS", "LDSM", "LDL", "LDC", "STG", "ST", "STS", "STSM",
     "STL", "STAS", "UMEMSETS", "LDGSTS", "ATOM", "ATOMG", "ATOMS", "RED", "REDG",
     "UBLKCP", "UBLKPF", "UBLKRED", "UTMALDG", "UTMASTG", "UTMAPF", "UTCCP", "UTCSHIFT", "LDTM", "STTM",
+    "TLD", "TLD4", "TEX", "SULD", "SUST", "TXQ",
 })
 PIPE_UDP = frozenset({
     "UIADD3", "UIMAD", "ULEA", "ULOP3", "UMOV", "USHF", "USEL", "UISETP",
@@ -68,7 +69,7 @@ PIPE_UDP = frozenset({
     "S2UR", "CS2UR", "LDCU",
 })
 PIPE_XU = frozenset({
-    "MUFU", "SHFL", "REDUX", "CREDUX", "I2F", "F2I", "F2F", "FLO", "POPC", "MATCH", "S2R",
+    "MUFU", "SHFL", "REDUX", "CREDUX", "I2F", "F2I", "F2F", "FLO", "POPC", "BREV", "MATCH", "S2R",
 })
 PIPE_CTRL = frozenset({
     "BRA", "BRX", "BRXU", "JMP", "CALL", "RET", "EXIT", "NOP", "BAR", "BSSY",
@@ -148,6 +149,19 @@ SM120_PJ_DYN_WARP: dict[str, float] = {
     "UF2FP": 38.0,         # RD10 Y-SM120-1c (live F16/BF16/FP8, 4c RAW, T=max(1,#q))
     "BRA": 23.6,           # RD11 BB-SM120-2.3 (warm-L0 taken BRA vs P_nop(S01); NT=14.3)
     "BSSY": 156.2,         # RD11 BB-SM120-2.3 (17c bare; DIV50=385.0 pJ)
+    # RD14 LL-S9 & MM-SM120 (provenance: explorer_only_sm120 — single-card, un-red-teamed)
+    "IADD": 325.2,         # RD14 LL-S9 (explorer_only_sm120)
+    "IADD_64": 561.2,      # RD14 LL-S9 (explorer_only_sm120: Port B + Class A)
+    "IADD3_RD14": 385.9,   # RD14 LL-S9 (explorer_only_sm120 iso-clock atlas)
+    "POPC": 111.2,         # RD14 LL-S9 (explorer_only_sm120: 18c 0.125/cy SFU)
+    "FLO": 85.9,           # RD14 LL-S9 (explorer_only_sm120: 18c 0.125/cy SFU)
+    "BREV": 178.9,         # RD14 LL-S9 (explorer_only_sm120: 18c 0.125/cy SFU)
+    "UPOPC": 31.8,         # RD14 LL-S9 (explorer_only_sm120: 1.0/cy UDP)
+    "UFLO": 31.2,          # RD14 LL-S9 (explorer_only_sm120: 1.0/cy UDP)
+    "UBREV": 36.1,         # RD14 LL-S9 (explorer_only_sm120: 1.0/cy UDP)
+    "UIADD3_64": 37.7,     # RD14 LL-S9 (explorer_only_sm120: UDP)
+    "UIMAD_WIDE": 44.9,    # RD14 LL-S9 (explorer_only_sm120: UDP)
+    "DFMA": 2890.0,        # RD14 MM-SM120 Explorer GPU 7 (explorer_only_sm120; GPU 6 clean-room verified pJ_tot=8584.3 only!)
     "NOP": 15.0,
     "NANOSLEEP": 0.0,
 }
@@ -220,6 +234,30 @@ B300_PJ_DYN_WARP: dict[str, float] = {
     "UF2FP": 30.82,        # RD10 Y-B300-1c (0x2ba/0x8ba FP16-only: 11.34x pJ_dyn, 1.571x pJ_tot, 0.961x tput, 4c)
     "BRA": 23.1,           # RD11 BB-B300-9 (legal BRA [Y:S05]: 22.2-24.0 pJ; [S01] wrong-path = 57.9 pJ!)
     "BSSY": 169.3,         # RD11 BB-B300-9 (19c bare, 2.00 c/SM cap; DIV50=368.7 pJ)
+    # RD14 LL-13/LL-14/LL-17 & MM-8 (provenance: blind_certified_b300, iso-clock 2032 MHz)
+    "IADD3_RD14": 375.4,   # RD14 LL-17 (blind_certified_b300: IADD3 == IADD3.X clean null p=0.092)
+    "IADD3_X": 384.7,      # RD14 LL-17 (blind_certified_b300)
+    "PRMT_IMM": 298.2,     # RD14 LL-14 (blind_certified_b300, bank-clean EEO)
+    "PRMT_DYN": 387.9,     # RD14 LL-14 (blind_certified_b300: +87.65 pJ_dyn EEO vs PRMT_IMM)
+    "BMSK": 217.9,         # RD14 LL-14 (blind_certified_b300)
+    "BMSK_W": 275.3,       # RD14 LL-14 (blind_certified_b300: +58.85 pJ_dyn vs BMSK)
+    "IDP_4A_U8": 394.3,    # RD14 LL-17 (blind_certified_b300: 394.27; U8==S8 null p=0.063)
+    "IDP_4A_S8": 396.6,    # RD14 LL-17 (blind_certified_b300: 396.64)
+    "IMAD_WIDE_RZ": 527.5, # RD14 LL-14 (blind_certified_b300)
+    "IMAD_WIDE_RC": 690.8, # RD14 LL-11/14 (blind_certified_b300: +179.89 vs RZ; -38.85% vs ptxas split)
+    "IMAD_HI_RZ": 491.5,   # RD14 LL-14 (blind_certified_b300)
+    "IMAD_HI_RC": 670.6,   # RD14 LL-14 (blind_certified_b300: +173.10 vs RZ)
+    "POPC": 142.6,         # RD14 LL-13 (blind_certified_b300: 18c 0.125/cy SFU)
+    "FLO": 104.2,          # RD14 LL-13 (blind_certified_b300: 18c 0.125/cy SFU)
+    "BREV": 216.2,         # RD14 LL-13 (blind_certified_b300: 18c 0.125/cy SFU)
+    "UPOPC": 2.53,         # RD14 LL-13 (blind_certified_b300: 4.25c 0.481/cy UDP = 56.4x lower pJ_dyn!)
+    "UFLO": 3.13,          # RD14 LL-13 (blind_certified_b300: 4.25c 0.481/cy UDP = 33.3x lower!)
+    "UBREV": 9.33,         # RD14 LL-13 (blind_certified_b300: 4.25c 0.481/cy UDP = 23.2x lower!)
+    "UIMAD_WIDE": 14.57,   # RD14 LL-13 (blind_certified_b300: 47.3x lower vs IMAD.WIDE 689.7!)
+    "DFMA": 2103.8,        # RD14 MM-8 (blind_certified_b300: DFMA/FFMA = 5.57x = 2103.81 / 377.85)
+    "FFMA_NORM50_RD14": 377.9,       # RD14 MM-8 (blind_certified_b300 norm50 reference for 5.57x DFMA ratio)
+    "HFMA2_FP16_NORM50_RD14": 467.1, # RD14 MM-8 (blind_certified_b300 norm50: 467.06 pJ_dyn)
+    "HFMA2_BF16_NORM50_RD14": 444.8, # RD14 MM-8 (blind_certified_b300 norm50: 444.81 = -4.76% vs FP16x2!)
     "NOP": 12.0,
     "NANOSLEEP": 0.0,
 }
@@ -268,6 +306,16 @@ SUBINSN_PHYSICS: dict[str, dict[str, Any]] = {
         "bra_nt_pj": 14.3,
         "bra_tk_pj": 23.6,
         "div50_pj": 385.0,
+        # RD14 KK-S5 & LL-S9 (provenance: explorer_only_sm120)
+        "rd14_provenance": "explorer_only_sm120",
+        "y0_rfc_flush_total_pj": 230.39,
+        "y0_rfc_flush_rf_sram_pj_range": (63.02, 89.50),
+        "y0_rfc_flush_rf_sram_share_range": (0.27, 0.39),
+        "y0_rfc_flush_serial_share_range": (0.61, 0.73),
+        "eeo_reuse_1hit_save_pj": 26.5,
+        "eeo_reuse_2hit_save_pj_range": (79.98, 95.98),
+        "eeo_reuse_pj_per_lane_range": (1.25, 1.50),
+        "entropy_data_switch_frac_range": (0.600, 0.721),
     },
     "b300": {
         "reuse_hit_save": 23.253,          # RD11 BB-B300-11: 1 RF read = -23.253 pJ_dyn (3x.reuse = -112.53 pJ)
@@ -296,15 +344,42 @@ SUBINSN_PHYSICS: dict[str, dict[str, Any]] = {
         "bra_tk_s05_pj": 23.1,             # RD11 BB-B300-9: legal [Y:S05] = 22.2-24.0 pJ_dyn
         "bra_tk_s01_pj": 57.9,             # RD11 BB-B300-9: under-scheduled [Y:S01] = +141.3% wrong-path!
         "div50_pj": 368.7,
+        # RD14 KK-9, LL-15 & LL-16 (provenance: blind_certified_b300; Red-Team corrected RF-SRAM split!)
+        "rd14_provenance": "blind_certified_b300",
+        "y0_rfc_flush_total_pj": 303.31,   # RD14 KK-9: bank-conflicted EEE 2x2 DiD
+        "y0_rfc_flush_rf_sram_pj_range": (73.36, 111.40),   # 25-37% RF-SRAM + collector (NOT <2%!)
+        "y0_rfc_flush_rf_sram_share_range": (0.25, 0.37),
+        "y0_rfc_flush_serial_share_range": (0.63, 0.75),    # 63-75% bank serialization (NOT ~98%!)
+        "eeo_reuse_1hit_save_pj": 25.52,   # RD14 LL-16: IMAD 1-hit pure EEO .reuse
+        "eeo_reuse_2hit_save_pj_range": (69.41, 70.79),     # RD14 LL-16: IDP4A/PRMT 2-hit pure EEO
+        "eeo_reuse_pj_per_lane_range": (0.80, 1.11),
+        "entropy_data_switch_frac_range": (0.627, 0.908),   # RD14 LL-15: 0x0 -> delta_XOR=0.50
     },
 }
 
-# RD9 Wave 5 RedTeam-P Certified & Corrected Special-Value Multipliers
+# RD9 Wave 5 + RD14 Wave 10 RedTeam Certified & Corrected Special-Value Multipliers
 SPECIAL_VALUE_MULT_CERTIFIED: dict[str, dict[str, dict[str, float]]] = {
     "sm120": {
-        "FFMA":            {"zero": 0.397, "subnorm": 0.529, "subnorm_ftz": 0.488, "inf": 0.455, "qnan": 0.486},
-        "HFMA2_FP16":      {"zero": 0.556, "subnorm": 0.818, "subnorm_ftz": 0.711, "inf": 0.628, "qnan": 0.666},
-        "HFMA2_BF16":      {"zero": 0.609, "subnorm": 0.843, "qnan": 0.709},
+        "FFMA": {
+            "zero": 0.397, "subnorm": 0.529, "subnorm_ftz": 0.488, "inf": 0.455, "qnan": 0.486,
+            # RD14 MM-SM120 GPU 6 clean-room raw (provenance: clean_room_gpu6_sm120)
+            "ftz_sub_in_vs_rn_sub_in": 0.6536,          # -34.64% (-104.56 pJ)
+            "ftz_sub_in_no_ovf_vs_rn": 0.5813,          # -41.87% (-137.68 pJ)
+            "ftz_sub_out_vs_rn_sub_out": 0.8270,        # -17.30% (-50.19 pJ)
+            "zero_in_vs_rn_sub_in": 0.5506,             # -44.94%
+            "sat_pure_gate_mult": 1.000,                # +0.70% null (p=0.653)
+        },
+        "HFMA2_FP16": {
+            "zero": 0.556, "subnorm": 0.818, "subnorm_ftz": 0.711, "inf": 0.628, "qnan": 0.666,
+            # RD14 MM-SM120 GPU 6 clean-room raw (provenance: clean_room_gpu6_sm120)
+            "ftz_sub_in_vs_rn_sub_in": 0.6931,          # -30.69% (-98.90 pJ)
+            "ftz_sub_out_vs_rn_sub_out": 0.8497,        # -15.03% (-46.34 pJ)
+            "zero_in_vs_rn_sub_in": 0.5981,             # -40.19%
+        },
+        "HFMA2_BF16": {
+            "zero": 0.609, "subnorm": 0.843, "qnan": 0.709,
+            "vs_fp16x2_norm50": 0.9322,                 # -6.78% (-26.07 pJ, GPU 6 clean-room)
+        },
         "MUFU_EX2":        {"zero": 0.309, "sub_in": 0.293, "neg_127": 0.713, "neg_128": 0.314, "sub_out_m130": 0.258, "neg_inf": 0.181, "qnan": 0.203},
         "MUFU_RCP":        {"zero": 0.197, "sub_in": 0.253, "pos_inf": 0.283, "qnan": 0.380},
         "HMMA_BF16":       {"zero": 0.321, "subnorm": 0.460, "inf": 0.321, "qnan": 0.368},
@@ -313,10 +388,37 @@ SPECIAL_VALUE_MULT_CERTIFIED: dict[str, dict[str, dict[str, float]]] = {
         "QMMA_SF_SP_E4M3": {"zero": 0.337, "sp_unif_nan_vs_rand": 0.507},
     },
     "b300": {
-        "FFMA":            {"zero": 0.332, "subnorm": 0.539, "subnorm_ftz": 0.462, "inf": 0.416, "qnan": 0.430},
+        "FFMA": {
+            "zero": 0.332, "subnorm": 0.539, "subnorm_ftz": 0.462, "inf": 0.416, "qnan": 0.430,
+            # RD14 MM-6/7/8 Red-Team corrected full-mantissa B300 (provenance: blind_certified_b300)
+            "sub_in_vs_norm50": 0.8934,                 # -10.66% (full 23b b; NOT -19.75%!)
+            "ftz_sub_in_vs_rn_sub_in": 0.6293,          # -37.07% (-125.15 pJ; NOT -42.30%!)
+            "ftz_sub_out_vs_rn_sub_out": 0.8595,        # -14.05% (-39.93 pJ)
+            "ovf_fltmax_vs_inf": 1.0181,                # +1.81% (+4.39 pJ; NOT +3.48%!)
+            "sat_pure_gate_mult": 1.000,                # -0.21% null (p=0.807)
+            "sat_active_clamp_ovf": 0.6929,             # -30.71%
+        },
         "FFMA2":           {"zero": 0.333, "subnorm": 0.544, "inf": 0.413, "qnan": 0.412},
-        "HFMA2_FP16":      {"zero": 0.476, "subnorm": 0.825, "subnorm_ftz": 0.695, "inf": 0.602, "qnan": 0.638},
-        "HFMA2_BF16":      {"zero": 0.550, "subnorm": 0.851, "qnan": 0.689},
+        "HFMA2_FP16": {
+            "zero": 0.476, "subnorm": 0.825, "subnorm_ftz": 0.695, "inf": 0.602, "qnan": 0.638,
+            # RD14 MM-6/7 B300 (provenance: blind_certified_b300)
+            "ftz_sub_in_vs_rn_sub_in": 0.6352,          # -36.48% (-147.63 pJ)
+            "ftz_sub_out_vs_rn_sub_out": 0.8847,        # -11.53% (-39.06 pJ)
+            "sat_pure_gate_mult": 1.000,                # -0.43% null (p=0.402)
+        },
+        "HFMA2_BF16": {
+            "zero": 0.550, "subnorm": 0.851, "qnan": 0.689,
+            # RD14 MM-6/8 Red-Team corrected B300 (provenance: blind_certified_b300)
+            "vs_fp16x2_norm50": 0.9524,                 # -4.76% (-22.25 pJ; NOT -6.85%!)
+            "relu_pure_gate_mult": 1.0112,              # +1.12% (+3.83 pJ, n=8)
+            "relu_active_clamp_ovf": 0.7500,            # -25.00%
+        },
+        "DFMA": {
+            # RD14 MM-5/8 Red-Team corrected full 52b-b B300 (provenance: blind_certified_b300)
+            "sub_in_vs_norm50": 0.9589,                 # -4.11% (-86.39 pJ; NOT -19.76%!)
+            "ovf_vs_norm50": 0.7927,                    # -20.73%
+            "rounding_mode_mult": 1.000,                # zero-drift null (p>=0.518)
+        },
         "QFMA4_E4M3":      {"zero": 0.370, "subnorm": 0.561, "qnan": 0.533},
         "MUFU_EX2":        {"zero": 0.334, "sub_in": 0.384, "neg_127p5": 0.723, "neg_128p5": 0.440, "neg_130p5": 0.401, "neg_inf": 0.296, "pos_inf": 0.296, "qnan": 0.366},
         "MUFU_RCP":        {"zero": 0.335, "sub_in": 0.312, "pos_inf": 0.264, "qnan": 0.330},
@@ -821,6 +923,245 @@ B300_TCGEN05_PRODUCTION_PAYOFFS: dict[str, dict[str, Any]] = {
     },
 }
 
+# RD14 (Wave 10: Front KK) Certified `bits[124:122]` Scheduler Marks, 4-Class Map & `Y=0` RFC Flush
+SCHED_MARK_PHYSICS: dict[str, Any] = {
+    "bit_range": (122, 124),
+    "hi_word_shift": 58,
+    "yield_bit": 109,
+    "codes": {0: "NONE", 1: "START", 2: "TILE", 3: "NOOP", 4: "END", 5: "EXEMPT", 6: "NOOP", 7: "NOOP"},
+    "bar_defer_arm_min_cycles": 6,
+    "b300_bar_defer_before_membar_min_stall": 8,
+    "tile_quantizer_formula": "4 * ceil(S / 4) + 0.44",
+    "scheduler_hierarchy": ("Priority", "Greedy", "Oldest", "max(hwid)"),
+    "b300": {
+        "provenance": "blind_certified_b300",
+        "class0_pppp": ("UIADD3", "ULOP3", "USEL", "ULEA", "UF2FP", "CREDUX"),
+        "class1_bbpp": (
+            "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCHMMA.2CTA", "UTCBAR", "UTCBAR.2CTA",
+            "LDTM", "STTM", "BAR.ARV", "BAR.RED", "B2R", "SYNCS", "NANOSLEEP",
+            "FENCE.VIEW.ASYNC.S", "@P BRA", "USETMAXREG.TRY_ALLOC", "USETMAXREG.DEALLOC[S=2]",
+        ),
+        "class2_bbbp": ("UMOV", "DADD", "DFMA", "DSETP", "NOP", "DEPBAR", "BRA_uncond"),
+        "class3_bbbb": ("MEMBAR.SC.CTA", "MEMBAR.SC.GPU", "MEMBAR.SC.SYS", "MEMBAR.ALL.CTA"),
+        "y0_rfc_flush_total_pj": 303.31,
+        "y0_rfc_flush_rf_sram_pj_range": (73.36, 111.40),
+        "y0_rfc_flush_rf_sram_share_range": (0.25, 0.37),
+        "y0_rfc_flush_serial_share_range": (0.63, 0.75),
+        "tile_every8_ffma_time_pct": 19.49,
+        "tile_every8_ffma_power_w": -42.4,
+        "tile_every8_ffma_energy_tax_pct": 8.77,
+        "start_skew_energy_null_pct": 0.49,
+        "bar_exempt_clobber_rate": 1.0,
+        "bar_arv_exempt_clobber_law": "exact N - 1 non-completing warps",
+        "syncs_arrive_exempt_disjoint": True,
+        "dual_exempt_async_proxy_stale_rate": 1.0,
+        "nanosleep_syncs_embag_power_save_w": -16.1,
+        "nanosleep_syncs_closes_exempt_edge_pct": 89.0,
+        "balanced_tcgen05_gemm_exempt_time_pct": (0.18, 0.26),
+        "nvcc133_ws_gemm_priority_gain_pct": (-0.14, -0.13),
+    },
+    "sm120": {
+        "provenance": "explorer_only_sm120",
+        "class0_pppp": (
+            "HMMA", "OMMA.SF", "UFFMA", "UFADD", "UFMUL", "UFHADD", "UFHFMA",
+            "UF2FP", "CS2UR", "CS2R", "UIADD3", "ULOP3", "USEL", "ULEA",
+        ),
+        "class1_bbpp": (
+            "S2UR", "UTMALDG", "UTMASTG", "SYNCS", "NANOSLEEP.SYNCS",
+            "USETMAXREG.TRY_ALLOC", "USETMAXREG.DEALLOC[S=2]", "BAR.ARV",
+            "BAR.RED", "FENCE.VIEW.ASYNC.S", "@P BRA",
+        ),
+        "class2_bbbp": ("UMOV", "DADD", "DFMA", "DSETP", "NOP", "DEPBAR", "BRA_uncond"),
+        "class3_bbbb": ("MEMBAR.SC.CTA", "MEMBAR.SC.GPU", "MEMBAR.SC.SYS", "MEMBAR.ALL.CTA"),
+        "y0_rfc_flush_total_pj": 230.39,
+        "y0_rfc_flush_rf_sram_pj_range": (63.02, 89.50),
+        "y0_rfc_flush_rf_sram_share_range": (0.27, 0.39),
+        "y0_rfc_flush_serial_share_range": (0.61, 0.73),
+        "tdp400w_tile_clock_boost_mhz": 234.4,
+        "tdp400w_tile_time_pct": 8.45,
+        "tdp400w_tile_energy_tax_pct": 8.74,
+        "mbar_sleep_w32_livelock_rescue_pct": (-32.91, -52.72),
+        "mbar_sleep_iso192_power_save_w": -18.48,
+    },
+}
+
+# RD14 (Wave 10: Front LL) Certified Integer/Uniform Sub-Pipe, Carry, Entropy, .reuse & TMU Laws
+INT_SUBPIPE_PHYSICS: dict[str, dict[str, Any]] = {
+    "b300": {
+        "provenance": "blind_certified_b300",
+        "p0_carry_iadd3_to_iadd3_x_floor": 4,
+        "p0_carry_iadd3_to_imad_x_floor": 5,
+        "imad_wide_bypass_cy": {"rd_to_rc": 4.235, "rd_lo_to_ra": 7.142, "rd_hi_to_ra": 9.142},
+        "imad_wide_rd_hi_min_stall": 4,
+        "imad_hi_even_rc_required": True,
+        "imad_wide_fused_tput_gain_vs_ptx_pct": 27.2,
+        "imad_wide_fused_pj_dyn_vs_ptx_pct": -38.85,
+        "pj_dyn": {
+            "IADD3": 375.4,
+            "IADD3_X": 384.7,
+            "PRMT_IMM": 298.2,
+            "PRMT_DYN": 387.9,
+            "PRMT_DYN_DELTA_EEO": 87.65,
+            "BMSK": 217.9,
+            "BMSK_W": 275.3,
+            "BMSK_W_DELTA": 58.85,
+            "IDP_4A_U8": 394.27,
+            "IDP_4A_S8": 396.64,
+            "IMAD_WIDE_RZ": 527.5,
+            "IMAD_WIDE_RC": 690.8,
+            "IMAD_WIDE_RC_DELTA": 179.89,
+            "IMAD_HI_RZ": 491.5,
+            "IMAD_HI_RC": 670.6,
+            "IMAD_HI_RC_DELTA": 173.10,
+            "POPC": 142.6,
+            "FLO": 104.2,
+            "BREV": 216.2,
+            "UPOPC": 2.53,
+            "UFLO": 3.13,
+            "UBREV": 9.33,
+            "UIMAD_WIDE": 14.57,
+        },
+        "sfu_bitops_lat_cy": 18.001,
+        "sfu_bitops_tput_per_cy_smsp": 0.125,
+        "udp_bitops_lat_cy": 4.25,
+        "udp_bitops_tput_per_cy_smsp": 0.481,
+        "udp_vs_sfu_tput_x": 3.85,
+        "udp_vs_sfu_pj_dyn_win_x_range": (23.2, 56.4),
+        "entropy_data_switch_frac_range": (0.627, 0.908),
+        "eeo_reuse_1hit_pj_dyn": -25.52,
+        "eeo_reuse_2hit_pj_dyn_range": (-70.79, -69.41),
+        "eeo_reuse_pj_per_lane_range": (0.80, 1.11),
+        "unified_sb_first_n_safe_limit": 53,
+        "unified_sb_last_n_hard_limit": 54,
+        "tmu_l2_promo_bytes": 128,
+        "sust_vs_stg_l2_148sm_gain_pct_range": (19.5, 34.5),
+        "sust_vs_stg_na_l2_pj_b_pct": -11.35,
+        "cctl_ivall_wipes_only_ldg_l1": True,
+    },
+    "sm120": {
+        "provenance": "explorer_only_sm120",
+        "p0_carry_iadd_to_iadd_x_or_iadd3_x_floor": 5,
+        "p0_carry_iadd_to_imad_x_floor": 4,
+        "p0_carry_iadd3_to_iadd3_x_floor": 4,
+        "imad_wide_bypass_cy": {"rd_to_rc": 4.24, "rd_lo_to_ra": 7.14, "rd_hi_to_ra": 9.14},
+        "imad_wide_rd_hi_min_stall": 4,
+        "imad_hi_even_rc_required": True,
+        "pj_dyn": {
+            "IADD": 325.2,
+            "IADD_64": 561.2,
+            "IADD3": 385.9,
+            "PRMT_DYN_DELTA": 66.8,
+            "BMSK_W_DELTA": 52.1,
+            "IMAD_WIDE_RC_DELTA": 153.0,
+            "IMAD_HI_RC_DELTA": 180.7,
+            "POPC": 111.2,
+            "FLO": 85.9,
+            "BREV": 178.9,
+            "UPOPC": 31.8,
+            "UFLO": 31.2,
+            "UBREV": 36.1,
+            "UIADD3_64": 37.7,
+            "UIMAD_WIDE": 44.9,
+        },
+        "udp_bitops_tput_per_cy_smsp": 0.955,
+        "udp_vs_sfu_tput_x": 7.64,
+        "ptxas_13286_udp_s01_y1_starves_sfu": True,
+        "entropy_data_switch_frac_range": (0.600, 0.721),
+        "eeo_reuse_1hit_pj_dyn": -26.5,
+        "eeo_reuse_2hit_pj_dyn_range": (-95.98, -79.98),
+        "eeo_reuse_pj_per_lane_range": (1.25, 1.50),
+        "unified_sb_first_n_safe_limit": 53,
+        "unified_sb_last_n_hard_limit": 54,
+        "tmu_l2_promo_bytes": 32,
+        "cctl_ivall_wipes_only_ldg_l1": True,
+    },
+}
+
+# RD14 (Wave 10: Front MM) Certified Unpadded `DFMA` & Red-Team-Corrected `.FTZ` / Special-Value Physics
+DFMA_PHYSICS: dict[str, dict[str, Any]] = {
+    "b300": {
+        "provenance": "blind_certified_b300",
+        "unpadded_lat_cy": 54.008,
+        "padded_ptxas_lat_cy": 63.848,
+        "c_port_equals_a_port": True,
+        "sm_wide_shared_pipe": True,
+        "tput_cy_per_wo": 16.000,
+        "unpadded_ilp8_w1_speedup_x": 2.72,
+        "unpadded_ilp8_w2_speedup_x": 1.97,
+        "dfma_to_ffma_pj_dyn_x": 5.57,
+        "dfma_norm50_pj_dyn": 2103.8,
+        "ffma_norm50_pj_dyn": 377.9,
+        "rounding_mode_overhead_null": True,
+        "ffma_sat_pure_gate_pct": -0.21,
+        "fp16x2_sat_pure_gate_pct": -0.43,
+        "bf16x2_relu_pure_gate_pct": 1.12,
+        "bf16x2_relu_pure_gate_pj": 3.83,
+        "ffma_ftz_sub_in_pct": -37.07,
+        "ffma_ftz_sub_in_pj": -125.15,
+        "ffma_ftz_sub_out_pct": -14.05,
+        "ffma_ftz_sub_out_pj": -39.93,
+        "ffma_ftz_zero_ac_rf_bus_pj": 26.46,
+        "ffma_ftz_zero_ac_mul24_pj": 31.85,
+        "fp16x2_ftz_sub_in_pct": -36.48,
+        "fp16x2_ftz_sub_out_pct": -11.53,
+        "dfma_sub_in_pct": -4.11,
+        "ffma_sub_in_pct": -10.66,
+        "ffma_fltmax_over_inf_pct": 1.81,
+        "ffma_fltmax_over_inf_pj": 4.39,
+        "bf16x2_vs_fp16x2_norm50_pct": -4.76,
+        "dfma_ovf_pct": -20.73,
+    },
+    "sm120": {
+        "provenance": "clean_room_gpu6_sm120",
+        "unpadded_lat_cy": 55.011,
+        "padded_ptxas_lat_cy": 63.976,
+        "tput_cy_per_wo": 16.002,
+        "rounding_mode_overhead_null": True,
+        "ffma_sat_pure_gate_null": True,
+        "ffma_ftz_sub_in_pct": -34.64,
+        "ffma_ftz_sub_in_no_ovf_pct": -41.87,
+        "ffma_ftz_sub_out_pct": -17.30,
+        "fp16x2_ftz_sub_in_pct": -30.69,
+        "fp16x2_ftz_sub_out_pct": -15.03,
+        "bf16x2_vs_fp16x2_norm50_pct": -6.78,
+        "dfma_norm50_pj_tot": 8584.3,
+        "dfma_norm50_pj_dyn_explorer_only": 2890.0,
+        "dfma_norm50_pj_dyn_provenance": "explorer_only_sm120",
+    },
+}
+
+# RD14 (Wave 10: Front MM + GPU 6 threeway_audit.log) Blackwell Gen-2 FP4 MMA Law
+# Refutes MM-S1's B300-divergence claim: live SM120 OMMA.SF == live B300 UTCOMMA != B200 (0 / 38,426 diffs!)
+FP4_MMA_GEN2_LAW: dict[str, Any] = {
+    "law_name": "Blackwell Gen-2 FP4 MMA Law (SM120 == B300 != B200)",
+    "alignment_formula": "q = max(S, raw_exp(C)) - 35",
+    "merge_group_k": 16,
+    "max_physical_r_minus_s": 12,
+    "min_accumulator_span_bits": 48,
+    "subnormal_c_raw_exp": -126,
+    "per_k16_subnormal_floor_exp": -174,
+    "sm120_equals_b300": True,
+    "b200_diverges_from_gen2": True,
+    "sm120_vs_b300_live_diffs": 0,
+    "sm120_vs_b300_live_vectors": 38426,
+    "identical_divergences_vs_b200": 206,
+    "b300": {
+        "provenance": "blind_certified_b300",
+        "opcode": "UTCOMMA",
+        "formats": ("mxf4_2x", "mxf4_k96", "nvfp4_4x"),
+        "cta_group_2_equals_1": True,
+        "cta_group_2_verified_words": 250839040,
+        "utcomma_54k_gen2_diffs": 0,
+    },
+    "sm120": {
+        "provenance": "clean_room_gpu6_sm120",
+        "opcode": "OMMA.SF",
+        "determinism_188sm_diffs": 0,
+        "determinism_188sm_checks": 15400960,
+        "qmma_e2m1_unmasked_bits10_quirk": "E2M3(byte & 0x3F)",
+    },
+}
+
 # Exact hardware MUFU.EX2 early-out comparator on BOTH SM120 & B300 (RedTeam-P #5)
 MUFU_EX2_EARLY_OUT_EXP: int = 0x86
 MUFU_EX2_EARLY_OUT_ABS_X: float = 128.0
@@ -1247,6 +1588,17 @@ def tma_g2s_port_b_per_cy(box_width_bytes: int, *, arch: str = "sm120") -> float
     return float(min(bw, 32)) * (31.8 / 32.0)
 
 
+def tile_quantized_stall_cycles(stall: int) -> float:
+    """RD14 KK-5 / KK-S4 exact `TILE (010, Y=0)` `W=1` stall quantizer: `4 * ceil(S / 4) + 0.44`."""
+    s = max(1, int(stall))
+    return float(4 * ((s + 3) // 4)) + 0.44
+
+
+def fp4_mma_gen2_trunc_exp(s_max_exp: int, c_raw_exp: int) -> int:
+    """RD14 MM-3 / GPU 6 Blackwell Gen-2 FP4 MMA Law (`SM120 == B300 != B200`): `q = max(S, raw_exp(C)) - 35`."""
+    return max(int(s_max_exp), int(c_raw_exp)) - 35
+
+
 def max_active_clusters(cluster_size: int, ctas_per_sm: int = 1, *, arch: str = "sm120") -> int:
     """Exact RD10 closed-form cluster capacity ``sum_{N_g >= C} floor(B * N_g / C)`` across SM120 / B300 domains."""
     akey = _norm_arch_key(arch)
@@ -1301,7 +1653,11 @@ def estimate_insn_pj_dyn(
     elif b == "SYNCS":
         e = float(tbl["MBAR"])
     elif b in PIPE_UDP:
-        if b in tbl:
+        if b == "UIMAD" and ".WIDE" in up and "UIMAD_WIDE" in tbl:
+            e = float(tbl["UIMAD_WIDE"])
+        elif b == "UIADD3" and ".64" in up and "UIADD3_64" in tbl:
+            e = float(tbl["UIADD3_64"])
+        elif b in tbl:
             e = float(tbl[b])
         else:
             e = float(tbl["LDCU"] if b == "LDCU" else tbl["UDP"])

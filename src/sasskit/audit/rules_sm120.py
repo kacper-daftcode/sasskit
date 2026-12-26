@@ -1,4 +1,4 @@
-"""SM120 (GB202 / RTX 5090 / PRO 6000) silicon-law audit rules S120-001 through S120-010 (RD1-RD13)."""
+"""SM120 (GB202 / RTX 5090 / PRO 6000) silicon-law audit rules S120-001 through S120-010 (RD1-RD14)."""
 
 from __future__ import annotations
 
@@ -847,7 +847,9 @@ def _is_raw_sm120_w128_word(ins: SassInsn) -> bool:
 
 
 def rule_s120_008_isa_trap715_guards(ctx: AuditContext) -> list[AuditFinding]:
-    """S120-008: P0 SM120 ISA Trap 715 & `MUFU.*.BF16x2` Silent-Alias Guards (RD10 Y1/X5, RD11 CC2b, RD13 HH-1d)."""
+    """S120-008: P0 SM120 ISA Trap 715 & `MUFU.*.BF16x2` Silent-Alias Guards (RD10 Y1/X5, RD11 CC2b, RD13 HH-1d, RD14 LL-11)."""
+    from sasskit.audit.rules_common import _extract_imad_hi_rc_gpr
+
     k = ctx.kernel
     if not k.insns:
         return []
@@ -859,6 +861,7 @@ def rule_s120_008_isa_trap715_guards(ctx: AuditContext) -> list[AuditFinding]:
     mufu_f16x2_idxs: list[int] = []
     mufu_bf16x2_idxs: list[int] = []
     w128_trap_idxs: list[int] = []
+    imad_hi_odd_rc_sites: list[dict[str, Any]] = []
 
     for ins in k.insns:
         if ins.guard == "@!PT":
@@ -910,6 +913,12 @@ def rule_s120_008_isa_trap715_guards(ctx: AuditContext) -> list[AuditFinding]:
             and (ins.has_modifier("W128") or (ins.has_modifier("3D") and ins.has_modifier("INVALID2")))
         ) or _is_raw_sm120_w128_word(ins):
             w128_trap_idxs.append(ins.idx)
+
+        # 8. RD14 LL-11: IMAD.HI* with odd non-RZ Rc throws unconditional Trap 715!
+        elif op == "IMAD" and ins.has_modifier("HI"):
+            rc = _extract_imad_hi_rc_gpr(ins)
+            if rc is not None and (rc % 2 == 1):
+                imad_hi_odd_rc_sites.append({"idx": ins.idx, "opcode": ins.opcode_full, "rc_reg": f"R{rc}"})
 
     findings: list[AuditFinding] = []
     if ufh_ftz_idxs:
@@ -1066,6 +1075,30 @@ def rule_s120_008_isa_trap715_guards(ctx: AuditContext) -> list[AuditFinding]:
                 estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
                 recommended_pass=None,
                 metadata={"kind": "sm120_utmaldg_w128_trap715", "count": len(w128_trap_idxs)},
+            )
+        )
+
+    if imad_hi_odd_rc_sites:
+        idxs = [int(s["idx"]) for s in imad_hi_odd_rc_sites]
+        s0 = imad_hi_odd_rc_sites[0]
+        findings.append(
+            AuditFinding(
+                rule_id="S120-008",
+                severity="critical",
+                arch=ctx.arch,
+                kernel=k.name,
+                window=(idxs[0], idxs[-1] + 1),
+                insn_indices=idxs,
+                title="P0 SM120 IMAD.HI* Odd Non-RZ Rc Unconditional Trap 715",
+                detail=(
+                    f"{len(idxs)} IMAD.HI* instruction(s) on SM120 pass an odd non-RZ Rc "
+                    f"(e.g. `{s0['opcode']}` with Rc={s0['rc_reg']} at insn {s0['idx']}). IMAD.HI.U32 "
+                    "requires an even Rc register pair R[c+1:c] or RZ and throws "
+                    "CUDA_ERROR_ILLEGAL_INSTRUCTION (715) on odd non-RZ Rc (RD14 LL-11; mirrors COM-031)."
+                ),
+                estimated_impact="Fatal Trap 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION)",
+                recommended_pass=None,
+                metadata={"kind": "imad_hi_odd_rc_trap715", "count": len(idxs), "sites": imad_hi_odd_rc_sites[:32]},
             )
         )
 
