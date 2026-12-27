@@ -103,6 +103,11 @@ _SPATIAL_MODE_ALIASES: dict[str, str] = {
     "trusted_spatial_mps": "trusted_spatial_mps",
     "trustedspatialmps": "trusted_spatial_mps",
     "mps": "trusted_spatial_mps",
+    "sfi_spatial_mps": "sfi_spatial_mps",
+    "sfi-spatial-mps": "sfi_spatial_mps",
+    "sfispatialmps": "sfi_spatial_mps",
+    "sfi_mps": "sfi_spatial_mps",
+    "sfi": "sfi_spatial_mps",
 }
 
 
@@ -360,6 +365,35 @@ class NvlTraydClient:
             req["path"] = str(path)
         return self.rpc(req)
 
+    def sass_hot_kernels(self, limit: int = 64) -> dict[str, Any]:
+        """Export captured hot-kernel records via ``TrayRequest::SassHotKernels``."""
+        return self.rpc({
+            "op": "sass_hot_kernels",
+            "limit": int(limit),
+        })
+
+    def jit_compile_nccl_bpf(
+        self,
+        policy_name: str,
+        *,
+        target_sm: int | None = None,
+        publish_to_job_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Compile and verify an ``NCCLbpf`` policy via ``TrayRequest::JitCompileNcclBpf``."""
+        req: dict[str, Any] = {
+            "op": "jit_compile_nccl_bpf",
+            "policy_name": str(policy_name),
+        }
+        if target_sm is not None:
+            req["target_sm"] = int(target_sm)
+        if publish_to_job_id is not None:
+            req["publish_to_job_id"] = int(publish_to_job_id)
+        return self.rpc(req)
+
+    def jit_cache_stats(self) -> dict[str, Any]:
+        """Fetch daemon-side ``nvl-jit`` compilation cache telemetry via ``TrayRequest::JitCacheStats``."""
+        return self.rpc({"op": "jit_cache_stats"})
+
 
 # ---------------------------------------------------------------------------
 # nvl-verify Binary & Table Discovery
@@ -399,11 +433,72 @@ def find_nvl_verify_bin(explicit: str | Path | None = None) -> Path:
     )
 
 
+_VERIFY_ARCH_SPECS: dict[str, tuple[tuple[str, ...], str, str, str]] = {
+    "sm_100a": (("sm100a.json.gz", "sm100a.json"), "dep_latency_sm103a.json", "NVL_SM100A_ISA_TABLE", "NVL_DEP_LATENCY"),
+    "sm_100": (("sm100a.json.gz", "sm100a.json"), "dep_latency_sm103a.json", "NVL_SM100A_ISA_TABLE", "NVL_DEP_LATENCY"),
+    "sm100a": (("sm100a.json.gz", "sm100a.json"), "dep_latency_sm103a.json", "NVL_SM100A_ISA_TABLE", "NVL_DEP_LATENCY"),
+    "sm100": (("sm100a.json.gz", "sm100a.json"), "dep_latency_sm103a.json", "NVL_SM100A_ISA_TABLE", "NVL_DEP_LATENCY"),
+    "100": (("sm100a.json.gz", "sm100a.json"), "dep_latency_sm103a.json", "NVL_SM100A_ISA_TABLE", "NVL_DEP_LATENCY"),
+    "sm_103a": (("sm103a.json.gz", "sm103a.json"), "dep_latency_sm103a.json", "NVL_ISA_TABLE", "NVL_DEP_LATENCY"),
+    "sm_103": (("sm103a.json.gz", "sm103a.json"), "dep_latency_sm103a.json", "NVL_ISA_TABLE", "NVL_DEP_LATENCY"),
+    "sm103a": (("sm103a.json.gz", "sm103a.json"), "dep_latency_sm103a.json", "NVL_ISA_TABLE", "NVL_DEP_LATENCY"),
+    "sm103": (("sm103a.json.gz", "sm103a.json"), "dep_latency_sm103a.json", "NVL_ISA_TABLE", "NVL_DEP_LATENCY"),
+    "103": (("sm103a.json.gz", "sm103a.json"), "dep_latency_sm103a.json", "NVL_ISA_TABLE", "NVL_DEP_LATENCY"),
+    "sm_120": (("sm120.json.gz", "sm120.json"), "dep_latency_sm120.json", "NVL_SM120_ISA_TABLE", "NVL_SM120_DEP_LATENCY"),
+    "sm_120a": (("sm120.json.gz", "sm120.json"), "dep_latency_sm120.json", "NVL_SM120_ISA_TABLE", "NVL_SM120_DEP_LATENCY"),
+    "sm120": (("sm120.json.gz", "sm120.json"), "dep_latency_sm120.json", "NVL_SM120_ISA_TABLE", "NVL_SM120_DEP_LATENCY"),
+    "sm120a": (("sm120.json.gz", "sm120.json"), "dep_latency_sm120.json", "NVL_SM120_ISA_TABLE", "NVL_SM120_DEP_LATENCY"),
+    "120": (("sm120.json.gz", "sm120.json"), "dep_latency_sm120.json", "NVL_SM120_ISA_TABLE", "NVL_SM120_DEP_LATENCY"),
+    "sm_121a": (("sm121a.json.gz", "sm121a.json"), "dep_latency_sm120.json", "NVL_SM121A_ISA_TABLE", "NVL_SM120_DEP_LATENCY"),
+    "sm_121": (("sm121a.json.gz", "sm121a.json"), "dep_latency_sm120.json", "NVL_SM121A_ISA_TABLE", "NVL_SM120_DEP_LATENCY"),
+    "sm121a": (("sm121a.json.gz", "sm121a.json"), "dep_latency_sm120.json", "NVL_SM121A_ISA_TABLE", "NVL_SM120_DEP_LATENCY"),
+    "sm121": (("sm121a.json.gz", "sm121a.json"), "dep_latency_sm120.json", "NVL_SM121A_ISA_TABLE", "NVL_SM120_DEP_LATENCY"),
+    "121": (("sm121a.json.gz", "sm121a.json"), "dep_latency_sm120.json", "NVL_SM121A_ISA_TABLE", "NVL_SM120_DEP_LATENCY"),
+}
+
+
 def default_verify_tables(
-    isa_path: str | Path | None = None,
+    arch: str | Path | None = "sm_103a",
     dep_path: str | Path | None = None,
+    *,
+    isa_path: str | Path | None = None,
 ) -> tuple[Path, Path]:
-    """Resolve ``(sm103a.json[.gz], dep_latency_sm103a.json)`` table paths."""
+    """Resolve ``(<arch>.json[.gz], dep_latency_sm{103a,120}.json)`` table paths.
+
+    Supports all 4 Blackwell architectures (``sm_100a``, ``sm_103a``, ``sm_120``/``sm_120a``,
+    ``sm_121a``) as well as explicit ``isa_path`` / ``dep_path`` overrides (including legacy
+    positional ``default_verify_tables(isa_path, dep_path)`` invocations).
+    """
+    eff_isa_path: str | Path | None = isa_path
+    eff_arch = "sm_103a"
+
+    if arch is None:
+        eff_arch = "sm_103a"
+    elif isinstance(arch, Path):
+        if eff_isa_path is None:
+            eff_isa_path = arch
+    else:
+        arch_str = str(arch).strip()
+        arch_key = arch_str.lower().replace("-", "_")
+        if arch_key in _VERIFY_ARCH_SPECS:
+            eff_arch = arch_key
+        elif (
+            eff_isa_path is None
+            and (
+                dep_path is not None
+                or os.sep in arch_str
+                or arch_str.endswith((".json", ".json.gz"))
+            )
+        ):
+            eff_isa_path = arch_str
+        else:
+            raise NvlVerifyError(
+                f"Unsupported Blackwell architecture {arch!r} "
+                "(supported: sm_100a, sm_103a, sm_120, sm_120a, sm_121a)"
+            )
+
+    isa_names, dep_filename, isa_env, dep_env = _VERIFY_ARCH_SPECS[eff_arch]
+
     table_dirs: list[Path] = []
     env_dir = os.environ.get("CUBIT_TABLES_DIR")
     if env_dir:
@@ -411,14 +506,23 @@ def default_verify_tables(
     repo_root = Path(__file__).resolve().parents[3]
     table_dirs.extend([
         repo_root.parent / "cubit" / "tables",
+        Path("/root/work/cubit/tables"),
         Path("/workspace/cubit/tables"),
         Path("/root/workspace/cubit/tables"),
+        Path("/opt/nvl-os/tables"),
     ])
 
-    resolved_isa: Path | None = Path(isa_path) if isa_path is not None else None
+    resolved_isa: Path | None = Path(eff_isa_path) if eff_isa_path is not None else None
+    if resolved_isa is None:
+        env_isa = os.environ.get(isa_env, "").strip()
+        if env_isa:
+            cand = Path(env_isa)
+            if not cand.is_file():
+                raise NvlVerifyError(f"{isa_env}={env_isa!r} does not exist or is not a regular file")
+            resolved_isa = cand
     if resolved_isa is None:
         for d in table_dirs:
-            for fname in ("sm103a.json.gz", "sm103a.json"):
+            for fname in isa_names:
                 cand = d / fname
                 try:
                     if cand.is_file():
@@ -431,8 +535,15 @@ def default_verify_tables(
 
     resolved_dep: Path | None = Path(dep_path) if dep_path is not None else None
     if resolved_dep is None:
+        env_dep = os.environ.get(dep_env, "").strip()
+        if env_dep:
+            cand = Path(env_dep)
+            if not cand.is_file():
+                raise NvlVerifyError(f"{dep_env}={env_dep!r} does not exist or is not a regular file")
+            resolved_dep = cand
+    if resolved_dep is None:
         for d in table_dirs:
-            cand = d / "dep_latency_sm103a.json"
+            cand = d / dep_filename
             try:
                 if cand.is_file():
                     resolved_dep = cand
@@ -442,11 +553,13 @@ def default_verify_tables(
 
     if resolved_isa is None or not resolved_isa.is_file():
         raise NvlVerifyError(
-            f"Could not locate sm103a ISA table (checked: {[str(d) for d in table_dirs]})"
+            f"Could not locate {eff_arch} ISA table ({', '.join(isa_names)}) "
+            f"(checked: {[str(d) for d in table_dirs]})"
         )
     if resolved_dep is None or not resolved_dep.is_file():
         raise NvlVerifyError(
-            f"Could not locate dep_latency_sm103a.json (checked: {[str(d) for d in table_dirs]})"
+            f"Could not locate {dep_filename} for {eff_arch} "
+            f"(checked: {[str(d) for d in table_dirs]})"
         )
     return resolved_isa, resolved_dep
 
@@ -463,6 +576,7 @@ class NvlVerifyDaemon:
         self,
         *,
         binary: str | Path | None = None,
+        arch: str = "sm_103a",
         isa_path: str | Path | None = None,
         dep_path: str | Path | None = None,
         startup_timeout: float = 30.0,
@@ -470,7 +584,10 @@ class NvlVerifyDaemon:
         auto_start: bool = True,
     ) -> None:
         self.binary = find_nvl_verify_bin(binary)
-        self.isa_path, self.dep_path = default_verify_tables(isa_path, dep_path)
+        self.arch = arch
+        self.isa_path, self.dep_path = default_verify_tables(
+            arch=arch, isa_path=isa_path, dep_path=dep_path
+        )
         self.startup_timeout = float(startup_timeout)
         self.request_timeout = float(request_timeout)
         self.load_ms: float | None = None
@@ -697,6 +814,7 @@ class NvlVerifyDaemon:
         *,
         trusted_pubkey: str | None = None,
         binary: str | Path | None = None,
+        arch: str = "sm_103a",
         isa_path: str | Path | None = None,
         dep_path: str | Path | None = None,
     ) -> dict[str, Any]:
@@ -705,6 +823,7 @@ class NvlVerifyDaemon:
             pkg_path,
             trusted_pubkey=trusted_pubkey,
             binary=binary,
+            arch=arch,
             isa_path=isa_path,
             dep_path=dep_path,
         )
@@ -808,6 +927,7 @@ def verify_package(
     *,
     trusted_pubkey: str | None = None,
     binary: str | Path | None = None,
+    arch: str = "sm_103a",
     isa_path: str | Path | None = None,
     dep_path: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -817,7 +937,7 @@ def verify_package(
     (``nvl-verify`` exits with code 2 after printing structured JSON on rejection).
     """
     exe = find_nvl_verify_bin(binary)
-    isa, dep = default_verify_tables(isa_path, dep_path)
+    isa, dep = default_verify_tables(arch=arch, isa_path=isa_path, dep_path=dep_path)
     cmd = [
         str(exe),
         "--isa",
